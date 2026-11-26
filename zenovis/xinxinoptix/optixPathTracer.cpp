@@ -2599,9 +2599,9 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     // Select the completed CLAS scene before uploading camera-relative root
     // transforms. A moving frame needs one root update, even when both change.
     if(viewMoving || clusterChanged || waterChanged || defaultScene.clusterRootDirty || defaultScene.waterRootDirty || useClusterViewTransform())updateRootIAS();
-    if(clusterChanged || waterChanged) {
-        OptixUtil::createPipeline(defaultScene.maxNodeDepth,false);
-    }
+    // Logical hierarchy edits can change depth without a CLAS/water update.
+    // The pipeline cache makes an unchanged depth/program set a no-op.
+    OptixUtil::createPipeline(defaultScene.maxNodeDepth,false);
     const double rootSetupMs=setupCheckpoint();
     auto* materials=debugView==0?defaultScene.clusterMaterials.get():nullptr;
     if(materials)materials->setFrozen(interactive&&runtimeOptions.get2<bool>("optix-test-freeze-textures",false));

@@ -1,6 +1,7 @@
 #pragma once 
 #include "optix.h"
 #include "raiicuda.h"
+#include "IASBuildPolicy.h"
 
 #include <algorithm>
 #include <chrono>
@@ -261,7 +262,7 @@ namespace xinxinoptix {
     inline void buildIAS(OptixDeviceContext& context, std::vector<OptixInstance, ALLOC<OptixInstance>>& instances, 
                          raii<CUdeviceptr>& bufferIAS, OptixTraversableHandle& handleIAS, bool update=false,
                          IASBuildWorkspace* workspace=nullptr, bool prefer_fast_build=false, bool compact=false,
-                         UploadFence* host_upload=nullptr)
+                         UploadFence* host_upload=nullptr, bool update_compacted=false)
     {
 
         if (instances.empty()) {
@@ -292,17 +293,8 @@ namespace xinxinoptix {
 
         OptixAccelBuildOptions accel_options{};
         accel_options.operation = update? OPTIX_BUILD_OPERATION_UPDATE : OPTIX_BUILD_OPERATION_BUILD;
-        // Dynamic IASes are rebuilt/refitted frequently, where compaction's
-        // blocking size readback and second build are a poor trade. Static
-        // hierarchy nodes keep compaction because they remain cached.
-        if (compact) {
-            accel_options.buildFlags = OPTIX_BUILD_FLAG_ALLOW_COMPACTION | OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
-        } else {
-            accel_options.buildFlags = OPTIX_BUILD_FLAG_ALLOW_UPDATE;
-            if (prefer_fast_build) {
-                accel_options.buildFlags |= OPTIX_BUILD_FLAG_PREFER_FAST_BUILD;
-            }
-        }
+        const IASBuildPolicy policy{!compact || update_compacted,prefer_fast_build,compact};
+        accel_options.buildFlags=policy.flags();
 
         const OptixAccelBufferSizes* cached_buffer_sizes = nullptr;
         if (workspace != nullptr) {
@@ -329,13 +321,11 @@ namespace xinxinoptix {
 
     template <template <class> class ALLOC, class Node>
     inline void buildIAS(OptixDeviceContext& context, std::vector<OptixInstance, ALLOC<OptixInstance>>& instances,
-                         Node& node, bool allow_update, bool prefer_fast_build=false, bool compact=false)
+                         Node& node, bool allow_update, bool prefer_fast_build=false, bool compact=false, bool update_compacted=false)
     {
         // Match the flags actually used by buildIAS above. Whether this call
         // may UPDATE is separate from whether the allocation supports UPDATE.
-        const unsigned requested_build_flags = compact?
-            OPTIX_BUILD_FLAG_ALLOW_COMPACTION | OPTIX_BUILD_FLAG_PREFER_FAST_TRACE :
-            OPTIX_BUILD_FLAG_ALLOW_UPDATE | (prefer_fast_build?OPTIX_BUILD_FLAG_PREFER_FAST_BUILD:0);
+        const unsigned requested_build_flags=IASBuildPolicy{!compact || update_compacted,prefer_fast_build,compact}.flags();
 
         if(instances.empty()) {
             node.handle=0;node.count=0;
@@ -343,6 +333,7 @@ namespace xinxinoptix {
         }
 
         const bool update = allow_update
+                   && (requested_build_flags & OPTIX_BUILD_FLAG_ALLOW_UPDATE)
                    && node.count == instances.size()
                    && node.buffer.handle != 0
                    && node.buffer.capacity > 0
@@ -352,10 +343,10 @@ namespace xinxinoptix {
         if constexpr (IsPinnedHostAllocator<ALLOC<OptixInstance>>::value) {
             buildIAS(context, instances, node.buffer, node.handle, update,
                      std::addressof(node.buildWorkspace), prefer_fast_build, compact,
-                     std::addressof(node.hostInstancesUpload));
+                     std::addressof(node.hostInstancesUpload),update_compacted);
         } else {
             buildIAS(context, instances, node.buffer, node.handle, update,
-                     std::addressof(node.buildWorkspace), prefer_fast_build, compact);
+                     std::addressof(node.buildWorkspace), prefer_fast_build, compact,static_cast<NoUploadFence*>(nullptr),update_compacted);
         }
 
         node.count = static_cast<uint32_t>(instances.size());

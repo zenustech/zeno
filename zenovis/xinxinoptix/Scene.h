@@ -925,9 +925,12 @@ public:
         } else {
             // Logical static placement does not imply immutable acceleration
             // bounds. Streamed descendants make their ancestors updateable.
-            const bool mutableAS=!isStatic || mutableGroups.count({isStatic,key})!=0;
+            // A changed authored-static parent is promoted once. Retain its
+            // update capability even after a streamed child is removed.
+            const auto policy=xinxinoptix::sceneIASPolicy(isStatic,mutableGroups.count({isStatic,key})!=0,node.buildFlags,node.count!=0);
+            const bool mutableAS=policy.updateable;
             const auto previousHandle=node.handle;
-            xinxinoptix::buildIAS(context,node.hostInstances,node,mutableAS && !node.gpuDirty && collector.canUpdate(),mutableAS,!mutableAS);
+            xinxinoptix::buildIAS(context,node.hostInstances,node,mutableAS && !node.gpuDirty && collector.canUpdate(),false,!mutableAS);
             node.gpuDirty=false;
             if(previousHandle!=node.handle)ownedGroupHandles.erase(previousHandle);
             if(node.handle && !ownedGroupHandles.count(node.handle))ownedGroupHandles.emplace(node.handle,OwnedGroup{&node,key,isStatic});
@@ -1064,7 +1067,7 @@ public:
         }
         // Child identity/layout decides UPDATE legality; bounds versions decide
         // whether it is necessary. Stable handles still require ancestor refits.
-        xinxinoptix::buildIAS(context,rootNode.hostInstances,rootNode,collector.canUpdate(),true);
+        xinxinoptix::buildIAS(context,rootNode.hostInstances,rootNode,collector.canUpdate(),false);
         collector.commit();rootNode.frame=frameid;rootNode.valid=true;rootCamera=camera;rootBoundsDirty=false;
         clusterRootDirty=false;waterRootDirty=false;
     }

@@ -1104,7 +1104,7 @@ struct GraphicsManager {
     }
 
     bool need_update_light(
-        const std::map<std::string, std::shared_ptr<zeno::IObject>>& lights) {
+        const std::map<std::string, std::shared_ptr<zeno::IObject>>& lights,bool commit=true) {
         std::vector<LightState> currentLightStates;
         currentLightStates.reserve(lights.size());
         for (const auto& [key, object] : lights) {
@@ -1133,7 +1133,7 @@ struct GraphicsManager {
 
         bool changelight = currentLightStates != loadedLightStates;
         if (scene->drawOptions->updateMatlOnly) changelight = false;
-        else loadedLightStates = std::move(currentLightStates);
+        else if(commit)loadedLightStates = std::move(currentLightStates);
 
         auto &ud = zeno::getSession().userData();
         bool show_background = ud.get2<bool>("optix_show_background", false);
@@ -1179,6 +1179,18 @@ struct GraphicsManager {
         }
 
         return light_names;
+    }
+
+    void apply_camera(zeno::CameraObject* camera) {
+            scene->camera->setCamera(camera->get());
+            auto& ud = camera->userData();
+            cameraHasSampleOverride = ud.has("aces");
+            if (cameraHasSampleOverride) scene->camera->setPhysicalCamera(
+                ud.get2<float>("aperture"), ud.get2<float>("shutter_speed"), ud.get2<float>("iso"),
+                zeno::getSession().userData().has("optix_image_path") ? 1 : ud.get2<int>("renderRatio"),
+                ud.get2<bool>("aces"), ud.get2<bool>("exposure"), ud.get2<bool>("panorama_camera"),
+                ud.get2<bool>("panorama_vr180"), ud.get2<float>("pupillary_distance"),
+                ud.get2<int>("num_samples"), ud.get2<int>("ray_bounce"), ud.get2<bool>("up2x"));
     }
 
     struct ObjectLoadResult {
@@ -1260,17 +1272,7 @@ struct GraphicsManager {
             pending.push_back({key, object, {}});
         }
         // Camera application and map insertion stay on the owner thread.
-        if (auto* camera = dynamicCamera ? dynamicCamera : staticCamera) {
-            scene->camera->setCamera(camera->get());
-            auto& ud = camera->userData();
-            cameraHasSampleOverride = ud.has("aces");
-            if (cameraHasSampleOverride) scene->camera->setPhysicalCamera(
-                ud.get2<float>("aperture"), ud.get2<float>("shutter_speed"), ud.get2<float>("iso"),
-                zeno::getSession().userData().has("optix_image_path") ? 1 : ud.get2<int>("renderRatio"),
-                ud.get2<bool>("aces"), ud.get2<bool>("exposure"), ud.get2<bool>("panorama_camera"),
-                ud.get2<bool>("panorama_vr180"), ud.get2<float>("pupillary_distance"),
-                ud.get2<int>("num_samples"), ud.get2<int>("ray_bounce"), ud.get2<bool>("up2x"));
-        }
+        if (auto* camera = dynamicCamera ? dynamicCamera : staticCamera) apply_camera(camera);
         for (auto& item : pending) if (item.key.find(":static:") != std::string::npos)
             item.graphic = std::make_unique<ZxxGraphic>(item.key, item.object);
         if (pending.size() == 1 && !pending.front().graphic) {
@@ -1447,8 +1449,8 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
     bool meshNeedUpdate = true;
     bool matNeedUpdate = true;
     bool staticNeedUpdate = true;
-    std::map<std::string,const zeno::IObject*> waterStaticObjects;
-    std::map<std::string,std::string> waterSceneDescriptors;
+    uint64_t resourceGeneration=0;
+    bool placementNeedUpdate=false;
     std::map<std::string,std::string> waterShaderBindings;
     bool hadWaterDescriptors = false;
     bool hadClusterDescriptors = false;
@@ -2120,7 +2122,104 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
     }
 
 
+    bool updateResourceChanges(const SceneChanges& changes) {
+        const unsigned allowed=(1u<<SceneChanges::Transform)|(1u<<SceneChanges::Camera)|
+            (1u<<SceneChanges::Metadata)|(1u<<SceneChanges::Hierarchy)|(1u<<SceneChanges::Water)|
+            (1u<<SceneChanges::Material)|(1u<<SceneChanges::Light);
+        if(!resourceGeneration || changes.generation!=resourceGeneration+1 || (changes.mask&~allowed) ||
+            lightNeedUpdate || meshNeedUpdate || matNeedUpdate || staticNeedUpdate ||
+            scene->objectsMan->needUpdateLight || scene->drawOptions->updateMatlOnly || scene->drawOptions->updateLightCameraOnly)
+            return false;
+        // A removed matrix/camera needs ordinary winner and visibility handling.
+        // Water replacement is safe only when the named material stays bound.
+        for(const auto& change:changes.removed)
+            if(change.kind!=SceneChanges::Metadata && change.kind!=SceneChanges::Water && change.kind!=SceneChanges::Hierarchy &&
+               change.kind!=SceneChanges::Camera && change.kind!=SceneChanges::Material && change.kind!=SceneChanges::Light)
+                return false;
+        // Real-time light producers can update the same carrier in place.
+        if(graphicsMan->need_update_light(scene->objectsMan->lightObjects,false))return false;
+        std::set<std::string> materialOwners;
+        for(const auto& change:changes.changed)if(change.kind==SceneChanges::Material) {
+            const auto owner=GraphicsManager::stable_object_key(change.key);
+            const auto previous=graphicsMan->materialStates.find(owner);
+            if(previous==graphicsMan->materialStates.end())return false;
+            auto* material=static_cast<zeno::MaterialObject*>(change.object);
+            if(material->userData().get2<std::string>("stamp-change","TotalChange")!="UnChanged" &&
+               material->serialize()!=previous->second.signature)return false;
+            materialOwners.insert(owner);
+        }
+        for(const auto& change:changes.removed)if(change.kind==SceneChanges::Material &&
+            !materialOwners.count(GraphicsManager::stable_object_key(change.key)))return false;
+        std::map<std::string,std::string> waterBindings=waterShaderBindings;
+        if(changes.mask&(1u<<SceneChanges::Water)) {
+            if(changes.counts[SceneChanges::Water]!=defaultScene.waterSettings.size())return false;
+            for(const auto& change:changes.changed)if(change.kind==SceneChanges::Water) {
+                const auto& ud=change.object->userData();
+                auto material=ud.get2<std::string>("mtlid","");
+                if(material.empty())material=ud.get2<std::string>("Material_0","");
+                const auto name=ud.get2<std::string>("ObjectName",GraphicsManager::stable_object_key(change.key));
+                const auto previous=waterBindings.find(name);
+                if(previous==waterBindings.end() || previous->second!=material)return false;
+            }
+        }
+        zeno::CameraObject* staticCamera=nullptr;zeno::CameraObject* dynamicCamera=nullptr;
+        for(const auto& change:changes.changed) {
+            if(change.kind==SceneChanges::Camera) {
+                auto* camera=static_cast<zeno::CameraObject*>(change.object);
+                if(change.key.find(":static:")!=std::string::npos)staticCamera=camera;else dynamicCamera=camera;
+            }
+            if(change.kind==SceneChanges::Transform)if(auto* batch=dynamic_cast<zeno::PreparedMatrixBatch*>(change.object)) {
+                const auto& previous=graphicsMan->loadedMatrixBatch;
+                if(!previous || previous->matrices.size()!=batch->matrices.size())return false;
+                for(size_t i=0;i<batch->matrices.size();++i)
+                    if(previous->matrices[i].second->matrixName!=batch->matrices[i].second->matrixName)return false;
+            }
+        }
+        if((changes.mask&(1u<<SceneChanges::Camera)) && !staticCamera && !dynamicCamera)return false;
+        xinxinoptix::optixBeginFrame();
+        for(const auto& change:changes.changed)if(change.kind==SceneChanges::Hierarchy)
+            defaultScene.preload_scene(change.object->userData().get2<std::string>("Scene",""));
+        const auto registered=defaultScene.finalizeSceneRegistration();
+        if(registered.bindings) {
+            // Registration has already consumed this publication. Preserve its
+            // dirty state when the ordinary content path takes over below.
+            meshNeedUpdate=true;matNeedUpdate=true;return false;
+        }
+        placementNeedUpdate|=registered.scene || registered.matrices;
+        std::vector<std::pair<std::string,zeno::IObject*>> metadata;
+        for(const auto& change:changes.changed) {
+            if(change.kind==SceneChanges::Metadata)metadata.emplace_back(change.key,change.object);
+            else if(change.kind==SceneChanges::Transform) {
+                if(auto* batch=dynamic_cast<zeno::PreparedMatrixBatch*>(change.object)) {
+                    for(const auto& [key,matrix]:batch->matrices)if(!matrix->unchanged)
+                        placementNeedUpdate|=defaultScene.load_matrix_primitive(matrix->matrixName,matrix.get());
+                    graphicsMan->loadedMatrixBatch=std::static_pointer_cast<zeno::PreparedMatrixBatch>(
+                        scene->objectsMan->objects.m_curr.m_curr.at(change.key));
+                } else {
+                    auto* matrix=dynamic_cast<zeno::PrimitiveObject*>(change.object);
+                    if(!matrix)return false;
+                    placementNeedUpdate|=defaultScene.load_matrix_primitive(matrix->userData().get2<std::string>("ObjectName",change.key),matrix);
+                }
+            } else if(change.kind==SceneChanges::Water) {
+                graphicsMan->graphics.m_curr[change.key]=std::make_unique<GraphicsManager::ZxxGraphic>(change.key,change.object);
+            }
+        }
+        if(auto* camera=dynamicCamera?dynamicCamera:staticCamera)graphicsMan->apply_camera(camera);
+        for(const auto& change:changes.removed)if(change.kind==SceneChanges::Water || change.kind==SceneChanges::Camera)
+            graphicsMan->graphics.m_curr.erase(change.key);
+        update_json(metadata);
+        defaultScene.finalizeClusterAssetRegistration();defaultScene.finalizeWaterRegistration();
+        if(!defaultScene.modified_xfroms.empty()) {
+            replace_with_modified_matrix();placementNeedUpdate=true;
+        }
+        publishOutline();
+        return true;
+    }
+
     void update() override {
+        const auto& changes=scene->objectsMan->changes;
+        const zeno::scope_exit commit([&]{resourceGeneration=changes.generation;});
+        if(updateResourceChanges(changes))return;
         const auto registeredObjects=scene->objectsMan->pairs();
         unsigned int clusterDescriptors=0;
         unsigned int waterDescriptors=0;
@@ -2134,58 +2233,18 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 zeno::log_error("{}",message);throw std::runtime_error(message);
             }
         }
-        std::map<std::string,std::string> waterBindings;
         std::map<std::string,std::string> nextWaterShaderBindings;
-        std::map<std::string,std::string> sceneDescriptors;
-        std::map<std::string,const zeno::IObject*> staticObjects;
-        // Comparing water-only animation is useful only while water exists.
-        // In ordinary scenes, do not copy the potentially huge SceneTree JSON
-        // or populate comparison maps for a fast path that cannot be taken.
-        if(waterDescriptors)for(const auto& [key,object]:registeredObjects) {
+        for(const auto& [key,object]:registeredObjects) {
             const auto* primitive=dynamic_cast<const zeno::PrimitiveObject*>(object);
-            if(primitive && primitive->userData().get2<std::string>("ResourceType","")=="WaterSurface") {
-                const auto& ud=primitive->userData();
-                auto material=ud.get2<std::string>("mtlid","");
-                if(material.empty())material=ud.get2<std::string>("Material_0","");
-                nextWaterShaderBindings[ud.get2<std::string>("ObjectName",GraphicsManager::stable_object_key(key))]=material;
-                waterBindings[key]=std::move(material);
-            } else {
-                const auto resource=object?object->userData().get2<std::string>("ResourceType",""):std::string{};
-                if(resource=="SceneTree" || resource=="SceneDescriptor" || resource=="DeletedSceneDescriptor") {
-                    // MakeSceneNode emits fresh metadata objects each frame.
-                    // Compare their content, not their allocation addresses.
-                    const auto& ud=object->userData();
-                    sceneDescriptors[key]=resource+"\n"+ud.get2<std::string>(
-                        resource=="SceneTree"?"json":"Scene","")+"\n"+ud.get2<std::string>("SceneTreeType","");
-                } else {
-                    const auto previous=waterStaticObjects.find(key);
-                    const bool unchangedMatrix=resource=="Matrixes" && previous!=waterStaticObjects.end() &&
-                        object->userData().get2<std::string>("stamp-change","")=="UnChanged";
-                    staticObjects.emplace(key,unchangedMatrix?previous->second:object);
-                }
-            }
+            if(!primitive || primitive->userData().get2<std::string>("ResourceType","")!="WaterSurface")continue;
+            const auto& ud=primitive->userData();auto material=ud.get2<std::string>("mtlid","");
+            if(material.empty())material=ud.get2<std::string>("Material_0","");
+            nextWaterShaderBindings[ud.get2<std::string>("ObjectName",GraphicsManager::stable_object_key(key))]=std::move(material);
         }
-        const bool waterOnly=waterDescriptors && hadWaterDescriptors && !defaultScene.waterSettings.empty() &&
-            waterBindings==defaultScene.waterMaterialNames && sceneDescriptors==waterSceneDescriptors && staticObjects==waterStaticObjects &&
-            !lightNeedUpdate && !meshNeedUpdate && !matNeedUpdate && !staticNeedUpdate &&
-            !scene->objectsMan->needUpdateLight && !scene->drawOptions->updateMatlOnly &&
-            !scene->drawOptions->updateLightCameraOnly;
         const bool megaShaderChanged=(hadWaterDescriptors!=(waterDescriptors!=0)) ||
             (hadClusterDescriptors!=(clusterDescriptors!=0)) || waterShaderBindings!=nextWaterShaderBindings;
         waterShaderBindings=std::move(nextWaterShaderBindings);hadClusterDescriptors=clusterDescriptors!=0;
-        waterStaticObjects=std::move(staticObjects);hadWaterDescriptors=waterDescriptors!=0;
-        waterSceneDescriptors=std::move(sceneDescriptors);
-        if(waterOnly) {
-            // Timeline playback replaces only tiny water descriptors. Preserve
-            // the existing camera, lights, SBT, CLAS asset and texture workers.
-            // Keep both insertion passes so removal/replacement has the same
-            // lifetime rules as an ordinary scene update.
-            graphicsMan->load_objects(registeredObjects);
-            defaultScene.finalizeSceneRegistration();
-            defaultScene.finalizeClusterAssetRegistration();
-            defaultScene.finalizeWaterRegistration();
-            return;
-        }
+        hadWaterDescriptors=waterDescriptors!=0;
         xinxinoptix::optixBeginFrame();
 //        zeno::log_error("update");
         update_json(registeredObjects);
@@ -2830,6 +2889,8 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
             meshNeedUpdate = false;
             staticNeedUpdate = false;
 
+        if(placementNeedUpdate){xinxinoptix::prepareScene();placementNeedUpdate=false;}
+
 #ifdef OPTIX_BASE_GL
         int targetFBO = 0;
         CHECK_GL(glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &targetFBO));
@@ -2864,7 +2925,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
         meshNeedUpdate=matNeedUpdate=staticNeedUpdate=lightNeedUpdate=true;
         required_shader_names.clear();
         waterShaderBindings.clear();hadClusterDescriptors=false;
-        waterStaticObjects.clear();waterSceneDescriptors.clear();hadWaterDescriptors=false;
+        resourceGeneration=0;placementNeedUpdate=false;hadWaterDescriptors=false;
         editorMetadata.clear();
         topoMap.clear();
         defaultScene = {};
@@ -2894,7 +2955,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
     void cleanupAssets() override {
         graphicsMan->clear_cached_objects();
         waterShaderBindings.clear();hadClusterDescriptors=false;
-        waterStaticObjects.clear();waterSceneDescriptors.clear();hadWaterDescriptors=false;
+        resourceGeneration=0;placementNeedUpdate=false;hadWaterDescriptors=false;
         editorMetadata.invalidateOutline();
         cached_shaders = {};
         OptixUtil::rtMaterialShaders.clear();

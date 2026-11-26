@@ -2,6 +2,8 @@
 #include <zeno/types/UserData.h>
 #include <zeno/types/PrimitiveObject.h>
 #include <zeno/types/PreparedFrame.h>
+#include <zeno/types/MaterialObject.h>
+#include <zeno/types/CameraObject.h>
 #include <zenovis/bate/IGraphic.h>
 #include <zeno/core/IObject.h>
 #include <zeno/utils/log.h>
@@ -13,6 +15,32 @@ ObjectsManager::ObjectsManager() = default;
 ObjectsManager::~ObjectsManager() = default;
 
 bool ObjectsManager::load_objects(std::map<std::string, std::shared_ptr<zeno::IObject>> const &objs, std::string& runtype, bool packMatrices) {
+    changes.begin();
+    auto kind=[](const zeno::IObject* object) {
+        if(dynamic_cast<const zeno::PreparedMatrixBatch*>(object))return SceneChanges::Transform;
+        if(dynamic_cast<const zeno::CameraObject*>(object))return SceneChanges::Camera;
+        if(dynamic_cast<const zeno::MaterialObject*>(object))return SceneChanges::Material;
+        const auto& ud=object->userData();
+        if(ud.has("ShaderAttributes") || ud.has("ShaderUniforms"))return SceneChanges::Geometry;
+        if(ud.get2<int>("isRealTimeObject",0))return SceneChanges::Light;
+        const auto type=ud.get2<std::string>("ResourceType","");
+        if(type=="Matrixes" && !ud.has("ShaderUniforms"))return SceneChanges::Transform;
+        if(type=="SceneTree" || type=="DeletedSceneDescriptor")return SceneChanges::Metadata;
+        if(type=="SceneDescriptor")return SceneChanges::Hierarchy;
+        if(type=="WaterSurface")return SceneChanges::Water;
+        if(type=="ClusterAsset")return SceneChanges::Asset;
+        return SceneChanges::Geometry;
+    };
+    auto publish=[&](const std::string& key,zeno::IObject* object) {
+        const auto type=kind(object);
+        const auto inserted=resourceKinds.emplace(key,type);
+        if(inserted.second)++changes.counts[type];
+        else if(inserted.first->second!=type) {
+            changes.touch({key,nullptr,inserted.first->second},true);
+            --changes.counts[inserted.first->second];++changes.counts[type];inserted.first->second=type;
+        }
+        changes.touch({key,object,type});
+    };
     const std::string batchKey="__zeno_optix_prepared_matrices";
     const auto previous=objects.m_curr.find(batchKey);
     auto oldBatch=previous==objects.m_curr.end()?nullptr:std::dynamic_pointer_cast<zeno::PreparedMatrixBatch>(previous->second);
@@ -28,27 +56,54 @@ bool ObjectsManager::load_objects(std::map<std::string, std::shared_ptr<zeno::IO
                 batch->matrices.emplace_back(key,std::move(matrix));continue;
             }
         }
-        if(auto* primitive=dynamic_cast<zeno::PrimitiveObject*>(obj.get())) {
+        auto* primitive=dynamic_cast<zeno::PrimitiveObject*>(obj.get());
+        if(primitive) {
             if(primitive->userData().get2<int>("isRealTimeObject",0))nextLights.emplace(key,obj);
         }
-        if(!ins.may_emplace(key))continue;
+        if(!ins.may_emplace(key)) {
+            // Ordinary descriptors/matrices may be edited in place. Prepared
+            // playback snapshots are immutable; other carriers retain their
+            // existing value-comparison fallback even when the key is stable.
+            if(primitive) {
+                const auto previous=resourceKinds.find(key);
+                if(previous!=resourceKinds.end() && (previous->second==SceneChanges::Hierarchy ||
+                    (previous->second==SceneChanges::Metadata && !dynamic_cast<zeno::PreparedSceneTree*>(primitive)) ||
+                    (previous->second==SceneChanges::Transform && !dynamic_cast<zeno::PreparedMatrix*>(primitive) &&
+                     primitive->userData().get2<std::string>("stamp-change","TotalChange")!="UnChanged")))
+                    publish(key,objects.m_next.m_curr.at(key).get());
+            }
+            continue;
+        }
         const auto& ud=obj->userData();
         if(ud.get2<std::string>("ResourceType","")=="Mesh" && ud.has<std::string>("ObjectName"))
             cached_mesh[ud.get2<std::string>("ObjectName")]=obj;
         ins.try_emplace(key,obj);inserted=true;
+        publish(key,obj.get());
     }
     if(!batch->matrices.empty()) {
         if(oldBatch && batch->matrices==oldBatch->matrices)batch=oldBatch;
         if(ins.may_emplace(batchKey))ins.try_emplace(batchKey,batch);
         else objects.m_next.m_curr[batchKey]=batch;
         inserted|=batch!=oldBatch;
+        if(batch!=oldBatch)publish(batchKey,batch.get());
     } else inserted|=oldBatch!=nullptr;
+    // Retained pointers were moved into m_next by may_emplace. Only the
+    // remaining non-null entries need removal lookup and publication.
+    for(const auto& [key,object]:objects.m_curr.m_curr)if(object) {
+        const auto previous=resourceKinds.find(key);
+        if(previous==resourceKinds.end() || objects.m_next.m_curr.count(key))continue;
+        changes.touch({key,nullptr,previous->second},true);
+        --changes.counts[previous->second];resourceKinds.erase(previous);
+    }
     if(runtype=="LoadAsset" || runtype=="RunAll" || runtype=="RunLightCamera")lightObjects=std::move(nextLights);
     else for(auto& [key,obj]:nextLights)lightObjects[key]=std::move(obj);
     return inserted;
 }
 
 void ObjectsManager::clear_objects() {
+    changes.begin();
+    for(const auto& [key,type]:resourceKinds)changes.touch({key,nullptr,type},true);
+    resourceKinds.clear();changes.counts.fill(0);
     objects.clear();
     lightObjects.clear();
 }
