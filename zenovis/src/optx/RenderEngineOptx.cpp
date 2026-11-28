@@ -47,12 +47,14 @@
 #include <string>
 #include <string_view>
 #include <random>
+#include <cstdlib>
 
 #include <curve/Hair.h>
 #include <curve/optixCurve.h>
 
 #include "ShaderBuffer.h"
 #include <zeno/extra/ShaderNode.h>
+#include <zeno/funcs/ObjectCodec.h>
 static bool recordedSimpleRender = false;
 namespace zenovis::optx {
 
@@ -1360,6 +1362,11 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
     bool meshNeedUpdate = true;
     bool matNeedUpdate = true;
     bool staticNeedUpdate = true;
+    std::vector<std::vector<char>> dlssLightState;
+    bool dlssLightStateValid = false;
+    bool dlssShowBackground = false;
+    bool dlssTracking = false;
+    std::map<std::string, std::vector<char>> dlssMaterialState;
     void outlineInit(Json const &in_msg) override {
 //        zeno::log_error("MessageType: {}", in_msg.dump());
         if (in_msg["MessageType"] == "Init") {
@@ -2064,6 +2071,39 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
 //        zeno::log_error("update");
         update_json(scene->objectsMan->pairs());
 
+        // need_update_light also fires for geometry-only frame loads. Compare
+        // the actual light contents so animation can retain RR history while
+        // real lighting changes (including removal of the last light) reset it.
+        auto &dlssUserData = zeno::getSession().userData();
+        const char *dlssBackend = std::getenv("ZENO_OPTIX_DENOISER");
+        dlssTracking = scene->drawOptions->denoise && (dlssUserData.get2<bool>("optix-dlss", false) ||
+            (dlssBackend && std::string_view(dlssBackend) == "dlss"));
+        if (dlssTracking) {
+            std::vector<std::vector<char>> lights;
+            bool encoded = true;
+            for (const auto &[key, object] : scene->objectsMan->lightObjects) {
+                // Cache stamps describe how an object was loaded, not its
+                // radiance. TotalChange advances stamp-base on every frame,
+                // even when an HDRSky (or finite light) is unchanged.
+                auto light = object->clone();
+                if (!light) { encoded = false; continue; }
+                light->userData().del("stamp-base");
+                light->userData().del("stamp-change");
+                light->userData().del("stamp-dataChange-hint");
+                lights.emplace_back();
+                encoded &= zeno::encodeObject(light.get(), lights.back());
+            }
+            std::sort(lights.begin(), lights.end());
+            const bool background = dlssUserData.get2<bool>("optix_show_background", false);
+            if (!encoded || !dlssLightStateValid || lights != dlssLightState || background != dlssShowBackground) {
+                xinxinoptix::resetDlssHistory();
+                if (const char *d = std::getenv("ZENO_DLSS_DIAGNOSTICS"); d && d[0] == '1') std::clog << "DLSS history: lighting changed\n";
+            }
+            dlssLightState = std::move(lights);
+            dlssLightStateValid = encoded;
+            dlssShowBackground = background;
+        } else dlssLightStateValid = false;
+
         if(graphicsMan->need_update_light(scene->objectsMan->pairs())
             || scene->objectsMan->needUpdateLight)
         {
@@ -2211,6 +2251,9 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
         }
 
 
+        // Preserve the viewport target when interaction renders fewer input pixels.
+        zeno::getSession().userData().set2("optix-dlss-output-width", cam.m_nx);
+        zeno::getSession().userData().set2("optix-dlss-output-height", cam.m_ny);
         if (sizeNeedUpdate) {
             zeno::log_debug("[zeno-optix] updating resolution");
             auto scale = zeno::getSession().userData().has("optix_image_path")?1:cam.zOptixCameraSettingInfo.renderRatio;
@@ -2613,6 +2656,29 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 ShaderDirty |= refresh;
 
                 if (ShaderDirty) {
+                    // Fresh frame-cache objects mark identical materials dirty
+                    // too. Compare the selected materials' rendering contents.
+                    if (dlssTracking) {
+                        std::map<std::string, std::vector<char>> materials;
+                        for (const auto &[name, source] : matMap) {
+                            zeno::MaterialObject material;
+                            material.mtlidkey = source->mtlidkey;
+                            material.frag = source->shader;
+                            material.common = source->common;
+                            material.extensions = source->extensions;
+                            material.parameters = source->parameters;
+                            material.tex2Ds = source->tex2Ds;
+                            material.tex3Ds = source->tex3Ds;
+                            auto &data = materials[name];
+                            data.resize(material.serializeSize());
+                            material.serialize(data.data());
+                        }
+                        if (materials != dlssMaterialState) {
+                            xinxinoptix::resetDlssHistory();
+                            if (const char *d = std::getenv("ZENO_DLSS_DIAGNOSTICS"); d && d[0] == '1') std::clog << "DLSS history: material changed\n";
+                        }
+                        dlssMaterialState = std::move(materials);
+                    }
                     xinxinoptix::updateShaders(allShaders, 
                                                     requireTriangObj, requireTriangLight, 
                                                     requireSphereObj, requireSphereLight, 
@@ -2639,6 +2705,9 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 defaultScene.updateMeshMaterials();
                 xinxinoptix::prepareScene();
             }
+
+            if (scene->drawOptions->updateMatlOnly)
+                xinxinoptix::resetDlssHistory();
 
             lightNeedUpdate = false;
            

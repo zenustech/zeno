@@ -46,6 +46,7 @@ private:
     QDoubleSpinBox* m_pViewportPointSizeScaleSpinBox;
     QSpinBox* m_pViewportSampleNumber;
     QCheckBox* m_pDenoise;
+    QComboBox* m_pDenoiserBackend;
     QSpinBox* m_pMaxBounce;
     QCheckBox* m_pEnableSharc;
     QPushButton* m_pSharcResetCache;

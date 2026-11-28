@@ -171,6 +171,7 @@ private:
 
     QComboBox* m_cbRes;
     QAction* m_pFocus;
+    QAction* m_pDenoise = nullptr;
     QAction *m_pOrigin;
     QAction *m_front;
     QAction *m_back;

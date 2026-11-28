@@ -25,6 +25,7 @@ public:
     void setSafeFrames(bool bLock, int nx, int ny);
     void setNumSamples(int samples);
     void resetSharcCache();
+    void setDenoise(bool enabled);
     void setRayTracingSettings(
         bool denoise,
         int maxBounce,

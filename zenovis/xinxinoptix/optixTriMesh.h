@@ -36,6 +36,7 @@ struct MeshDat {
 };
 
 struct MeshObject {
+    uint64_t motionRevision{};
     MeshDat dat;
     uint8_t dirty;
     std::string matid;

@@ -95,6 +95,8 @@ using namespace zeno::ChiefDesignerEXR;
 
 #include "zeno/utils/image_proc.h"
 #include "OptiXDenoiser.h"
+#include "DlssDenoiser.h"
+#include "DenoiserDisplay.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -132,6 +134,7 @@ typedef Record<HitGroupData> HitGroupRecord;
 typedef Record<EmptyData>   CallablesRecord;
 
 std::optional<sutil::CUDAOutputBuffer<uchar4>> output_buffer_o;
+std::optional<sutil::CUDAOutputBuffer<uchar4>> dlss_output_buffer_o;
 using Vertex = float3;
 
 struct PathTracerState
@@ -150,6 +153,17 @@ struct PathTracerState
     raii<CUdeviceptr> accum_buffer_m;
 
     OptiXDenoiser denoiser;
+    std::unique_ptr<DlssDenoiser> dlss;
+    std::unique_ptr<DenoiserDisplay> denoiserDisplay;
+    bool dlssReset = true;
+    bool dlssFailed = false;
+    bool dlssOutputActive = false;
+    unsigned dlssTargetWidth = 0, dlssTargetHeight = 0;
+    bool dlssWasRequested = false;
+    bool dlssWasActive = false;
+    int dlssRequestedPreset = 5;
+    bool dlssSharcEnabled = false;
+    unsigned dlssMaxBounce = 0;
     raii<CUdeviceptr> denoised_buffer;
     
     raii<CUdeviceptr> pick_buffer;
@@ -552,8 +566,8 @@ static void displaySubframe( sutil::CUDAOutputBuffer<uchar4>& output_buffer, sut
     // Display
     int framebuf_res_x = 0;  // The display's resolution (could be HDPI res)
     int framebuf_res_y = 0;  //
-    framebuf_res_x = (int)state.params.width;
-    framebuf_res_y = (int)state.params.height;
+    framebuf_res_x = output_buffer.width();
+    framebuf_res_y = output_buffer.height();
     //glfwGetFramebufferSize( window, &framebuf_res_x, &framebuf_res_y );
     gl_display.display(
             output_buffer.width(),
@@ -1979,8 +1993,50 @@ void configPipeline(bool shaderDirty) {
     configPipeline(shaderDirty, shaderDirty);
 }
 
+void resetDlssHistory() { state.dlssReset = true; }
+
+bool getDlssGuideFrame(DlssGuideFrame &frame)
+{
+    if (!state.params.dlss.enabled || state.dlssFailed) return false;
+    frame.width = state.params.width; frame.height = state.params.height;
+    frame.camera = state.params.cam; frame.previousCamera = state.params.dlss_previous_camera;
+    frame.jitter = state.params.dlss.jitter;
+    frame.historyValid = state.params.dlss.historyValid != 0;
+    frame.reflectionMotion = state.params.dlss.reflectionMotion != 0;
+    const size_t count = size_t(frame.width)*frame.height;
+    frame.motion.resize(count); frame.depth.resize(count);
+    CUDA_CHECK(cudaMemcpy(frame.motion.data(), state.params.dlss.motion, count*sizeof(float2), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(frame.depth.data(), state.params.dlss.depth, count*sizeof(float), cudaMemcpyDeviceToHost));
+    if (frame.includeInputs) {
+        const auto copy = [count](auto &destination, const auto *source) {
+            destination.resize(count);
+            CUDA_CHECK(cudaMemcpy(destination.data(), source, count*sizeof(*source), cudaMemcpyDeviceToHost));
+        };
+        copy(frame.color, state.params.dlss.color);
+        const auto copyHalf = [count](std::vector<float4> &destination, const ushort4 *source) {
+            std::vector<ushort4> packed(count);
+            CUDA_CHECK(cudaMemcpy(packed.data(), source, count*sizeof(ushort4), cudaMemcpyDeviceToHost));
+            destination.resize(count);
+            for (size_t i=0; i<count; ++i) destination[i] = denoiserUnpack4(packed[i]);
+        };
+        copyHalf(frame.diffuse, state.params.dlss.diffuse);
+        copyHalf(frame.specular, state.params.dlss.specular);
+        state.dlss->readNormalGuide(frame.normal);
+        frame.roughness.resize(count);
+        for (size_t i=0; i<count; ++i) frame.roughness[i] = frame.normal[i].w;
+        if(frame.reflectionMotion){
+            std::vector<ushort2> packed(count);
+            CUDA_CHECK(cudaMemcpy(packed.data(),state.params.dlss.specularHitDistance,count*sizeof(ushort2),cudaMemcpyDeviceToHost));
+            frame.specularMotion.resize(count);frame.specularHitDistance.clear();
+            for(size_t i=0;i<count;++i)frame.specularMotion[i]=denoiserUnpackMotion(packed[i]);
+        } else {copy(frame.specularHitDistance,state.params.dlss.specularHitDistance);frame.specularMotion.clear();}
+    }
+    return true;
+}
+
 void prepareScene()
 {
+    defaultScene.dlssSceneChanged = true;
     rebuildSceneAndBenchmark();
     state.params.handle = defaultScene.rootNode.handle;
     state.params.subframe_index = 0;
@@ -2116,12 +2172,24 @@ std::vector<float> optixgetimg_extra2(std::string name, int w, int h) {
         cudaMemcpy(tex_data.data(), (void*)state.accum_buffer_p.handle, sizeof(float) * tex_data.size(), cudaMemcpyDeviceToHost);
     }
     else if (name == "albedo") {
-        const float* _albedo_buffer = reinterpret_cast<float*>(state.albedo_buffer_p.handle);
-        cudaMemcpy(tex_data.data(), _albedo_buffer, sizeof(float) * tex_data.size(), cudaMemcpyDeviceToHost);
+        std::vector<ushort3> albedos(size_t(w) * h);
+        CUDA_CHECK(cudaMemcpy(albedos.data(), (void*)state.albedo_buffer_p.handle,
+                              albedos.size()*sizeof(ushort3), cudaMemcpyDeviceToHost));
+        for (size_t i=0; i<albedos.size(); ++i) {
+            const auto c = denoiserUnpack3(albedos[i]);
+            tex_data[3*i] = c.x; tex_data[3*i+1] = c.y; tex_data[3*i+2] = c.z;
+        }
     }
     else if (name == "normal") {
-        const float* _normal_buffer = reinterpret_cast<float*>(state.normal_buffer_p.handle);
-        cudaMemcpy(tex_data.data(), _normal_buffer, sizeof(float) * tex_data.size(), cudaMemcpyDeviceToHost);
+        std::vector<ushort4> normals(size_t(w) * h);
+        CUDA_CHECK(cudaMemcpy(normals.data(), (void*)state.normal_buffer_p.handle,
+                              normals.size() * sizeof(ushort4), cudaMemcpyDeviceToHost));
+        for (size_t i=0; i<normals.size(); ++i) {
+            const auto n = denoiserUnpack4(normals[i]);
+            tex_data[3*i] = n.x;
+            tex_data[3*i+1] = n.y;
+            tex_data[3*i+2] = n.z;
+        }
     }
     else {
         throw std::runtime_error("invalid optixgetimg_extra name: " + name);
@@ -2279,6 +2347,7 @@ static void updateRayGen(bool aov, bool denoise) {
     auto new_config = std::tuple {aov, denoise};
     if (new_config == raygen_config) return;
     raygen_config = new_config;
+    state.params.subframe_index = 0;
 
     auto source = sutil::lookupIncFile("PTKernel.cu");
     std::vector<std::string> macros {
@@ -2308,50 +2377,111 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         resize_dirty = true;
     }
     state.params.needAOV = enable_output_aov;
+    auto& ud = zeno::getSession().userData();
+    if (ud.get2<bool>("optix-dlss-reset",false)) {
+        state.dlssReset=true;
+        ud.set2("optix-dlss-reset",false);
+    }
+    if (samples <= 0 || ud.get2<bool>("viewport-optix-pause", false)) return;
+    const char* backend = std::getenv("ZENO_OPTIX_DENOISER");
+    const bool requested = denoise && !ud.has("optix_image_path") &&
+        (ud.get2<bool>("optix-dlss", false) || (backend && std::string_view(backend)=="dlss"));
+    const int requestedPreset = ud.get2<int>("optix-dlss-preset", 5);
+    if (requested != state.dlssWasRequested || requestedPreset != state.dlssRequestedPreset) {
+        state.dlssFailed = false;
+        state.dlssReset = true;
+        state.dlssWasRequested = requested;
+        state.dlssRequestedPreset = requestedPreset;
+    }
+    // Perspective guides do not describe panorama, tilted lenses, or DoF.
+    const auto& cam = state.params.cam;
+    const bool supportedCamera = !state.params.physical_camera_panorama_camera &&
+        cam.pitch==0.f && cam.yaw==0.f && (cam.aperture<.05f || cam.aperture>24.f);
+    const unsigned renderWidth = state.params.width, renderHeight = state.params.height;
+    const int viewportWidth = ud.get2<int>("optix-dlss-output-width", renderWidth);
+    const int viewportHeight = ud.get2<int>("optix-dlss-output-height", renderHeight);
+    // Reconstruct only an already reduced viewport render. Native-resolution
+    // RR stays at 1:1, and other denoisers keep their existing display behavior.
+    const bool upscaleDlss = requested && supportedCamera &&
+        viewportWidth >= int(renderWidth) && viewportHeight >= int(renderHeight) &&
+        (viewportWidth > int(renderWidth) || viewportHeight > int(renderHeight));
+    const unsigned targetWidth = upscaleDlss ? unsigned(viewportWidth) : renderWidth;
+    const unsigned targetHeight = upscaleDlss ? unsigned(viewportHeight) : renderHeight;
+    if(resize_dirty || targetWidth!=state.dlssTargetWidth || targetHeight!=state.dlssTargetHeight){
+        state.dlssFailed=false; state.dlssReset=true;
+        state.dlssTargetWidth=targetWidth; state.dlssTargetHeight=targetHeight;
+    }
+    state.dlssOutputActive=false;
+    bool useDlss = requested && supportedCamera && !state.dlssFailed;
+    std::string dlssReason;
+    if (useDlss) {
+        if (!state.dlss) state.dlss=std::make_unique<DlssDenoiser>();
+        useDlss=state.dlss->prepare(state.params.width,state.params.height,dlssReason,requestedPreset,targetWidth,targetHeight);
+        if (!useDlss) {
+            state.dlssFailed=true;
+            zeno::log_warn("DLSS RR unavailable; using OptiX denoising: {}",dlssReason);
+        }
+    }
+    if (!useDlss && state.dlssWasActive) {
+        state.params.subframe_index=0;
+        defaultScene.dlssMotion.clear();
+        defaultScene.dlssSceneChanged=true;
+    }
+    state.dlssWasActive=useDlss;
+    if (!useDlss) {
+        // Keep NGX initialized for this renderer context. Repeated SDK
+        // shutdown/init cycles during viewport toggles are not reliable.
+        if (state.dlss) state.dlss->suspend();
+        state.params.dlss={};
+        state.dlssReset=true;
+    }
     updateRayGen(enable_output_aov, denoise);
     updateState( *output_buffer_o, state.params, enable_output_aov );
     finalizeLightSelectionWeights(state);
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
     bool sharc_enabled = prepareSharc(state);
+    state.dlssReset |= sharc_enabled != state.dlssSharcEnabled;
+    state.dlssSharcEnabled = sharc_enabled;
 #endif
 
     if (denoise) {
         auto w = state.params.width;
         auto h = state.params.height;
-        size_t byte_size = sizeof(float3) * w * h;
+        size_t byte_size = sizeof(ushort3) * w * h;
         state.albedo_buffer_p.resize(byte_size);
-        state.normal_buffer_p.resize(byte_size);
+        state.normal_buffer_p.resize(sizeof(ushort4) * w * h);
     } else {
         state.albedo_buffer_p.reset();
         state.normal_buffer_p.reset();
     }
-    state.params.albedo_buffer = (float3*)state.albedo_buffer_p.handle;
-    state.params.normal_buffer = (float3*)state.normal_buffer_p.handle;
+    state.params.albedo_buffer = (ushort3*)state.albedo_buffer_p.handle;
+    state.params.normal_buffer = (ushort4*)state.normal_buffer_p.handle;
 
-    auto &ud = zeno::getSession().userData();
     state.params.max_bounce = static_cast<unsigned int>(std::clamp(
         ud.get2<int>("optix-max-bounce", 4), 1, 255));
-    auto pause = ud.get2<bool>("viewport-optix-pause", false);
-
+    if (useDlss) {
+        state.dlssReset |= !defaultScene.prepareDlssMotion(state.params.cam,state.params.dlss);
+        state.dlss->beginFrame(state.params.cam,
+            state.dlssReset || state.dlssMaxBounce!=state.params.max_bounce,
+            state.params.dlss,state.params.dlss_previous_camera);
+        state.dlssReset=false;
+        state.dlssMaxBounce=state.params.max_bounce;
+    }
     const int max_samples_once = 1;
     uchar4* result_buffer_data = output_buffer_o->map();
-
-    if (pause) {
-        return;
-    }
 
     if (ud.has("optix_image_path")) {
         state.params.frame_time = 0;
     }
-    state.params.pause = pause;
+    state.params.pause = false;
 
-    const bool up2x = ud.get2("optix_render_up2x", false);
+    const bool up2x = !useDlss && ud.get2("optix_render_up2x", false);
     if (denoise) {
         auto w = state.params.width;
         auto h = state.params.height;
 
-        int output_w = up2x ? 2 * w: w;
-        int output_h = up2x ? 2 * h: h;
+        int output_w = useDlss ? targetWidth : up2x ? 2*w : w;
+        int output_h = useDlss ? targetHeight : up2x ? 2*h : h;
         state.denoised_buffer.resize(output_w * output_h * sizeof(float)*3);
 
         OptiXDenoiser::Data data {};
@@ -2363,13 +2493,16 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         data.normal    = state.normal_buffer_p.handle;
         data.outputs.push_back( state.denoised_buffer );
         
-        auto& denoiser = state.denoiser;
-        denoiser.init(OptixUtil::context, data, 
-            0, 0, false, false, false, 
-            OPTIX_DENOISER_ALPHA_MODE_COPY, false);
+        if (!useDlss) {
+            state.denoiser.init(OptixUtil::context, data,
+                0, 0, false, false, false,
+                OPTIX_DENOISER_ALPHA_MODE_COPY, false);
+        } else {
+            if (!state.denoiser.empty()) state.denoiser.reset();
+        }
         state.params.denoised_buffer = (float3*)state.denoised_buffer.handle;
     } else {
-        state.denoiser = {};
+        if (!state.denoiser.empty()) state.denoiser.reset();
         state.params.denoised_buffer = 0;
     }
     timer.tick();
@@ -2384,11 +2517,55 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
             }
         }
 #endif
+        state.params.dlss.sampleIndex = static_cast<unsigned>(f);
         launchSubframe( result_buffer_data, state, denoise);
         state.params.subframe_index++;
     }
     if (denoise) {
-        state.denoiser.exec();
+        const auto w=state.params.width, h=state.params.height;
+        if (useDlss && !state.dlss->evaluate(state.params.cam, state.params.normal_buffer,
+                reinterpret_cast<float3*>(state.denoised_buffer.handle),dlssReason)) {
+            zeno::log_warn("DLSS RR evaluation failed; falling back to OptiX: {}",dlssReason);
+            state.dlssFailed=true;
+            state.dlssReset=true;
+            // The raw frame and OptiX guides were generated by the same launch.
+            OptiXDenoiser::Data data={};
+            data.width=w; data.height=h;
+            data.color=state.accum_buffer_p.handle;
+            data.albedo=state.albedo_buffer_p.handle;
+            data.normal=state.normal_buffer_p.handle;
+            data.outputs.push_back(state.denoised_buffer);
+            state.denoiser.init(OptixUtil::context,data,0,0,false,false,false,
+                               OPTIX_DENOISER_ALPHA_MODE_COPY,false);
+            useDlss=false;
+        }
+        if (useDlss) {
+            defaultScene.dlssMotion.commit();
+            defaultScene.dlssSceneChanged = false;
+        } else state.denoiser.exec();
+        if (!state.denoiserDisplay) state.denoiserDisplay=std::make_unique<DenoiserDisplay>();
+        // OptiX input is already exposed. RR input/output is scene-linear.
+        float exposure=1.f;
+        if (useDlss && state.params.physical_camera_exposure) {
+            const float aperture=std::clamp(state.params.cam.aperture,0.f,100.f);
+            const float a=aperture<.0001f?state.params.physical_camera_aperture:aperture;
+            exposure=.18f*state.params.physical_camera_iso*state.params.physical_camera_shutter_speed/
+                ((1000.f/65.f)*a*a);
+        }
+        if(useDlss && (targetWidth!=w || targetHeight!=h)){
+            if(!dlss_output_buffer_o)dlss_output_buffer_o.emplace(sutil::CUDAOutputBufferType::CUDA_DEVICE,targetWidth,targetHeight);
+            else if(dlss_output_buffer_o->width()!=targetWidth || dlss_output_buffer_o->height()!=targetHeight)
+                dlss_output_buffer_o->resize(targetWidth,targetHeight);
+            auto* pixels=dlss_output_buffer_o->map();
+            state.denoiserDisplay->display(reinterpret_cast<float3*>(state.denoised_buffer.handle),
+                pixels,targetWidth,targetHeight,exposure,state.params.physical_camera_aces,state.params.frame_time);
+            dlss_output_buffer_o->unmap();
+            state.dlssOutputActive=true;
+        } else {
+            state.denoiserDisplay->display(reinterpret_cast<float3*>(state.denoised_buffer.handle),
+                result_buffer_data,w,h,exposure,state.params.physical_camera_aces,
+                state.params.frame_time,up2x?2u:1u);
+        }
     }
     output_buffer_o->unmap();
     timer.tock();
@@ -2430,7 +2607,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     }
 
 #ifdef OPTIX_BASE_GL
-    displaySubframe( *output_buffer_o, *gl_display_o, state, fbo );
+    displaySubframe( state.dlssOutputActive ? *dlss_output_buffer_o : *output_buffer_o, *gl_display_o, state, fbo );
 #endif
     if (ud.has("optix_image_path")) {
         auto path = ud.get2<std::string>("optix_image_path");
@@ -2508,9 +2685,9 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
 }
 
 void *optixgetimg(int &w, int &h) {
-    w = output_buffer_o->width();
-    h = output_buffer_o->height();
-    return output_buffer_o->getHostPointer();
+    auto& pixels=state.dlssOutputActive ? *dlss_output_buffer_o : *output_buffer_o;
+    w = pixels.width(); h = pixels.height();
+    return pixels.getHostPointer();
 }
 
 //void optixsaveimg(const char *outfile) {
@@ -2581,6 +2758,10 @@ void optixDestroy() {
     }
 
     try {
+        if (!state.denoiser.empty()) state.denoiser.reset();
+        state.dlss.reset();
+        state.denoiserDisplay.reset();
+        dlss_output_buffer_o.reset(); state.dlssOutputActive=false;
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
         // SHARC owns CUDA allocations and a CUDA module in the primary
         // context; release them before OptixUtil destroys that context.

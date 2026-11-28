@@ -6,6 +6,9 @@
 #include "LightBounds.h"
 #include "LightSelection.h"
 #include "SharcLaunchParameters.h"
+#include "DlssLaunchParameters.h"
+#include "DenoiserGuides.h"
+#include "RenderCamera.h"
 #include <zeno/types/LightObject.h>
 
 #define TRI_PER_MESH (1<<29) //2^29
@@ -140,24 +143,6 @@ struct GenericLight
 };
 
 
-struct CameraInfo
-{
-    //all distance in meters;
-    float3 eye; //lens center position
-    float3 right;   //lens right direction
-    float3 front;   //lens front direction, so call optical axis
-    float3 up;  //lens up direction
-    float horizontal_shift;
-    float vertical_shift;
-    float pitch;
-    float yaw;
-    float focal_length;    //lens focal length
-    float aperture;     //diameter of aperture
-    float focal_distance;   //distance from focal plane center to lens plane
-    float width;    //sensor physical width
-    float height;   //sensor physical height
-};
-
 struct PickInfo {
     float3 pos;
     uint4 meta;
@@ -178,8 +163,8 @@ struct Params
     PickInfo*    pick_buffer;
 
     float3*      denoised_buffer;
-    float3*      albedo_buffer;
-    float3*      normal_buffer;
+    ushort3*     albedo_buffer; // FP16 OptiX albedo
+    ushort4*     normal_buffer; // shared FP16 world normal (xyz), RR roughness (w)
     
     float4* d_uniforms;
     void** global_buffers;
@@ -194,6 +179,8 @@ struct Params
     unsigned int max_bounce;
 
     CameraInfo cam;
+    CameraInfo dlss_previous_camera;
+    DlssLaunchParameters dlss;
 
     uint32_t num_lights;
     GenericLight *lights;
