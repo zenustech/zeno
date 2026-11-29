@@ -6,6 +6,7 @@ endif()
 
 set(OPTIX_PATH ${CMAKE_CURRENT_SOURCE_DIR})
 target_sources(zenovis PRIVATE
+  ${CMAKE_SOURCE_DIR}/zeno/include/zeno/types/AlternativeAttribute.h
   ChiefDesignerEXR.cpp
   ChiefDesignerEXR.h
   optixPathTracer.cpp
@@ -41,6 +42,9 @@ target_sources(zenovis PRIVATE
   optixCommon.h
   Portal.h
   Shape.h
+  EllipseShape.h
+  SphericalEllipse.h
+  SphericalEllipseLut.h
   XAS.h
   BCX.h
 
@@ -324,7 +328,8 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/SDK/@sutil/vec_math.h
     ${CMAKE_CURRENT_SOURCE_DIR}/SDK/@sutil/Preprocessor.h
     #include <zeno/types/LightObject.h>
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../zeno/include/@zeno/types/LightObject.h
+    ${CMAKE_SOURCE_DIR}/zeno/include/@zeno/types/LightObject.h
+    ${CMAKE_SOURCE_DIR}/zeno/include/@zeno/types/AlternativeAttribute.h
 
     ${CMAKE_CURRENT_SOURCE_DIR}/@optixPathTracer.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@DlssLaunchParameters.h
@@ -365,6 +370,9 @@ set(FILE_LIST
 
     ${CMAKE_CURRENT_SOURCE_DIR}/@Sampling.h    
     ${CMAKE_CURRENT_SOURCE_DIR}/@Shape.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@EllipseShape.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@SphericalEllipse.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@SphericalEllipseLut.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@Light.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/@Light.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@volume.cu
