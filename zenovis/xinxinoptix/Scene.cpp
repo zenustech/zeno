@@ -12,6 +12,49 @@
 #include <vector>
 #include <zeno/utils/orthonormal.h>
 
+bool OptixScene::prepareDlssMotion(const CameraInfo &camera, DlssLaunchParameters &launch)
+{
+    if (!dlssSceneChanged) return dlssMotion.prepare({}, camera, false, launch);
+    std::vector<xinxinoptix::DlssSceneMotion::Instance> instances;
+    SceneNode scratch;
+    InstanceCollector collector(scratch);
+    bool complete = true;
+    for (const std::string category : {"Dynamic", "Static"}) {
+        const auto groups = sceneJson.find(category + "RenderGroups");
+        const auto entries = sceneJson.find(category + "Entries");
+        if (groups == sceneJson.end() || entries == sceneJson.end()) continue;
+        std::function<void(const std::string&, const m3r4c&, const std::string&, unsigned)> visit;
+        visit = [&](const std::string &key, const m3r4c &world, const std::string &path, unsigned depth) {
+            if (depth > 32) { complete = false; return; }
+            auto candidate = candidates.find(key);
+            if (candidate != candidates.end()) {
+                if (!candidate->second.handle) return;
+                const auto geometry = sceneJson[brikey][key]["Geom"].get<std::string>();
+                auto mesh = _meshes_.find(geometry);
+                instances.push_back({path, candidate->second.handle, world,
+                    mesh == _meshes_.end() ? nullptr : mesh->second});
+                return;
+            }
+            auto group = groups->find(key);
+            if (group == groups->end()) return;
+            forEachGroupChildInstance(*group, collector,
+                [&](const std::string &child, const m3r4c &local, uint32_t, const std::string &identity) {
+                    visit(child, composeAffine(world, local), path + "/" + child + "[" + identity + "]", depth + 1);
+                });
+        };
+        for (const auto &entry : entries->items()) {
+            for (const auto &matrixKey : entry.value()) {
+                const auto key = matrixKey.get<std::string>();
+                auto matrices = matrix_map.find(key);
+                if (matrices == matrix_map.end()) continue;
+                for (size_t i = 0; i < matrices->second.size(); ++i)
+                    visit(entry.key(), matrices->second[i], category + "/" + entry.key() + "[" + key + ":" + std::to_string(i) + "]", 0);
+            }
+        }
+    }
+    return dlssMotion.prepare(std::move(instances), camera, dlssSceneChanged, launch) && complete;
+}
+
 void OptixScene::preload_mesh(const std::string &key, const std::string &mtlid, 
     const std::vector<std::string> &matNames, const int *matIndex,
     const float *verts, size_t numverts, const uint *tris, size_t numtris,
@@ -76,6 +119,7 @@ void OptixScene::preload_mesh(const std::string &key, const std::string &mtlid,
 
     mesh.vertices.assign((float3*)verts, (float3*)verts + numverts);
     mesh.indices.assign((uint3*)tris, (uint3*)tris + numtris);
+    ++mesh.motionRevision;
 
     uniqueMatsForMesh.insert(mtlid);
     for(auto& s : matNames) {

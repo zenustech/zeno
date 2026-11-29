@@ -118,8 +118,10 @@ struct RadiancePRD : CommonPRD {
     float3       direction;
 
 
-    float3 tmp_albedo {};
-    float3 tmp_normal {};
+    // Shared primary-hit guides. RR-specific guides go directly to their
+    // pixel buffers and do not travel through every subsequent path segment.
+    ushort3 denoiser_albedo {};
+    ushort3 denoiser_normal {};
     
     float        minSpecRough;
 

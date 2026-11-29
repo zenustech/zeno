@@ -792,6 +792,13 @@ void DisplayWidget::resetSharcCache()
     }
 }
 
+void DisplayWidget::setDenoise(bool enabled)
+{
+    if (!m_bGLView) {
+        m_optixView->setDenoise(enabled);
+    }
+}
+
 void DisplayWidget::setRayTracingSettings(
     bool denoise,
     int maxBounce,

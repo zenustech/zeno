@@ -67,6 +67,15 @@ QVariant ZenoSettingsManager::getValue(const QString& zsName) const
     }
 }
 
+QString ZenoSettingsManager::rayTracingDenoiser() const
+{
+    const QString choice = getValue(zsRayTracingDenoiser).toString();
+    if (QStringList{"optix", "dlss-d", "dlss-e", "dlss-f"}.contains(choice))
+        return choice;
+    // Preserve the previous backend preference; existing DLSS users get E.
+    return getValue(zsRayTracingDlss).toBool() ? "dlss-e" : "optix";
+}
+
 const int ZenoSettingsManager::getShortCut(const QString &key) 
 {
     ShortCutInfo info;

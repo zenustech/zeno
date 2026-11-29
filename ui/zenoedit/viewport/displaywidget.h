@@ -83,6 +83,7 @@ public slots:
     void onSetBackground(bool bShowBackground);
     void setSampleNumber(int sample_number);
     void resetSharcCache();
+    void setDenoise(bool enabled);
     void setRayTracingSettings(
         bool denoise,
         int maxBounce,

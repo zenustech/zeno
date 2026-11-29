@@ -683,8 +683,8 @@ extern "C" __global__ void __closesthit__radiance_volume()
         prd->samplePdf = pdf;
         prd->direction = normalize(new_dir);
         if (prd->denoise) {
-            prd->tmp_normal = normalize(-ray_dir + new_dir);
-            prd->tmp_albedo = vout.albedo;
+            prd->denoiser_normal = denoiserPack3(normalize(-ray_dir + new_dir));
+            prd->denoiser_albedo = denoiserPack3(vout.albedo);
         }
     // }
     

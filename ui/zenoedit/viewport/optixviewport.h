@@ -75,6 +75,7 @@ public slots:
     void onSetBackground(bool bShowBg);
     void onSetSampleNumber(int sample_number);
     void onResetSharcCache();
+    void onSetDenoise(bool enabled);
     void onSetRayTracingSettings(
         bool denoise,
         int maxBounce,
@@ -126,6 +127,7 @@ public:
     void showBackground(bool bShow);
     void setSampleNumber(int sample_number);
     void resetSharcCache();
+    void setDenoise(bool enabled);
     void setRayTracingSettings(
         bool denoise,
         int maxBounce,
@@ -182,6 +184,7 @@ signals:
     void sig_setBackground(bool bShowBg);
     void sig_setSampleNumber(int sample_number);
     void sig_resetSharcCache();
+    void sig_setDenoise(bool enabled);
     void sig_setRayTracingSettings(
         bool denoise,
         int maxBounce,

@@ -247,6 +247,7 @@ void optixinit(int argc, char* argv[]);
 void optixupdatebegin();
 
 void prepareScene();
+void resetDlssHistory();
 void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders, 
                     bool requireTriangObj, bool requireTriangLight, 
                     bool requireSphereObj, bool requireSphereLight, 

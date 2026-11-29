@@ -27,6 +27,15 @@
 #include "tinygltf/json.hpp"
 using Json = nlohmann::json;
 
+static void applyDenoiserSettings()
+{
+    const QString choice = ZenoSettingsManager::GetInstance().rayTracingDenoiser();
+    auto& userData = zeno::getSession().userData();
+    userData.set2("optix-dlss", choice != "optix");
+    // NGX's RR preset IDs: D=4, E=5, F=6.
+    userData.set2("optix-dlss-preset", choice == "dlss-d" ? 4 : choice == "dlss-f" ? 6 : 5);
+}
+
 static void add_set_node_xform(
         ZENO_HANDLE hGraph
         , std::optional<std::string> &cur_output_uuid
@@ -109,6 +118,7 @@ OptixWorker::OptixWorker(Zenovis *pzenoVis)
     };
     scene->drawOptions->denoise = settingOr(zsRayTracingDenoise, false).toBool();
     auto& userData = zeno::getSession().userData();
+    applyDenoiserSettings();
     userData.set2("optix-max-bounce", settingOr(zsRayTracingMaxBounce, 4).toInt());
     userData.set2("optix-sharc", settingOr(zsEnableSharc, true).toBool());
     userData.set2("optix-sharc-update-spacing", settingOr(zsSharcDownscaleFactor, 5).toInt());
@@ -199,6 +209,11 @@ void OptixWorker::updateFrame()
 
 void OptixWorker::onPlayToggled(bool bToggled)
 {
+    if (bToggled && !m_zenoVis->isPlaying()) {
+        // Start animation with the same clean RR history as a preset switch,
+        // instead of carrying reconstruction from a converged static view.
+        zeno::getSession().userData().set2("optix-dlss-reset", true);
+    }
     m_zenoVis->startPlay(bToggled);
     if (bToggled) {
         m_pTimer->start(m_slidFeq);
@@ -520,6 +535,7 @@ void OptixWorker::onSetSampleNumber(int sample_number) {
 void OptixWorker::onResetSharcCache()
 {
     zeno::getSession().userData().set2("optix-sharc-reset", true);
+    zeno::getSession().userData().set2("optix-dlss-reset", true);
     if (m_zenoVis) {
         if (auto session = m_zenoVis->getSession()) {
             if (auto scene = session->get_scene()) {
@@ -527,6 +543,20 @@ void OptixWorker::onResetSharcCache()
             }
         }
     }
+    updateFrame();
+}
+
+void OptixWorker::onSetDenoise(bool enabled)
+{
+    ZASSERT_EXIT(m_zenoVis);
+    auto scene = m_zenoVis->getSession()->get_scene();
+    ZASSERT_EXIT(scene);
+    if (scene->drawOptions->denoise == enabled) {
+        return;
+    }
+    scene->drawOptions->denoise = enabled;
+    scene->drawOptions->needRefresh = true;
+    zeno::getSession().userData().set2("optix-dlss-reset", true);
     updateFrame();
 }
 
@@ -554,6 +584,8 @@ void OptixWorker::onSetRayTracingSettings(
     scene->drawOptions->needRefresh = true;
 
     auto& userData = zeno::getSession().userData();
+    applyDenoiserSettings();
+    userData.set2("optix-dlss-reset",true);
     userData.set2("optix-max-bounce", maxBounce);
     userData.set2("optix-sharc", enableSharc);
     if (sharcResetCache) {
@@ -813,6 +845,7 @@ ZOptixViewport::ZOptixViewport(QWidget* parent)
     connect(this, &ZOptixViewport::sig_setBackground, m_worker, &OptixWorker::onSetBackground);
     connect(this, &ZOptixViewport::sig_setSampleNumber, m_worker, &OptixWorker::onSetSampleNumber);
     connect(this, &ZOptixViewport::sig_resetSharcCache, m_worker, &OptixWorker::onResetSharcCache);
+    connect(this, &ZOptixViewport::sig_setDenoise, m_worker, &OptixWorker::onSetDenoise);
     connect(this, &ZOptixViewport::sig_setRayTracingSettings, m_worker, &OptixWorker::onSetRayTracingSettings);
     connect(this, &ZOptixViewport::sig_setdata_on_optix_thread, m_worker, &OptixWorker::onSetData);
 
@@ -1051,6 +1084,11 @@ void ZOptixViewport::setSampleNumber(int sample_number)
 void ZOptixViewport::resetSharcCache()
 {
     emit sig_resetSharcCache();
+}
+
+void ZOptixViewport::setDenoise(bool enabled)
+{
+    emit sig_setDenoise(enabled);
 }
 
 void ZOptixViewport::setRayTracingSettings(
