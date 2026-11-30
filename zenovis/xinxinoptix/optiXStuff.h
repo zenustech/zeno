@@ -25,6 +25,9 @@
 #include <sutil/PPMLoader.h>
 #include <optix_stack_size.h>
 #include "NvrtcWorker.h"
+#include "AllocatorBudget.h"
+#include "VideoMemoryProbe.h"
+#include "ClusterRuntime.h"
 #include "optixVolume.h"
 #include "optix_types.h"
 #include "raiicuda.h"
@@ -220,14 +223,57 @@ inline void configureAsyncMemoryPool()
     size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
 
-    // Retain up to half of the VRAM currently available to this process. This
-    // is a release threshold, not an eager allocation: the pool only keeps
-    // memory that cudaMallocAsync has actually used.
-    uint64_t release_threshold = static_cast<uint64_t>(free_bytes) / 2ull;
+    uint64_t used = 0;
+    CUDA_CHECK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used));
+    uint64_t release_threshold = used + zeno::gpu_memory::DefaultCacheLimit;
     CUDA_CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &release_threshold));
-    zeno::log_info("CUDA async pool release threshold: {:.2f} GiB (50% of {:.2f} GiB currently free)",
+    zeno::log_info("CUDA async pool release threshold: {:.2f} GiB (live allocations plus bounded cache; {:.2f} GiB free)",
         static_cast<double>(release_threshold) / (1024.0 * 1024.0 * 1024.0),
         static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0));
+}
+
+inline void maintainAllocatorBudgets(zeno::cluster::Runtime* residency)
+{
+    using namespace zeno::gpu_memory;
+    static auto nextCheck = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now < nextCheck) return;
+    nextCheck = now + std::chrono::milliseconds(50);
+    int device = 0;
+    cudaMemPool_t pool{};
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetDefaultMemPool(&pool, device));
+    size_t free{}, total{};
+    CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    PoolUsage ordinary, streamed;
+    CUDA_CHECK(cudaMemPoolGetAttribute(pool,cudaMemPoolAttrReservedMemCurrent,&ordinary.reserved));
+    CUDA_CHECK(cudaMemPoolGetAttribute(pool,cudaMemPoolAttrUsedMemCurrent,&ordinary.used));
+    if (residency) {
+        const auto values=residency->residencyMemory();
+        streamed={values[0],values[1]};
+    }
+    static thread_local std::unique_ptr<zeno::cluster::VideoMemoryProbe> budgetProbe;
+    static thread_local int probeDevice = -1;
+    if (!budgetProbe || probeDevice != device) {
+        budgetProbe = std::make_unique<zeno::cluster::VideoMemoryProbe>();
+        probeDevice = device;
+    }
+    const auto physical = budgetProbe->sample();
+    const auto pressure = memoryPressure(total,free,ordinary.cached()+streamed.cached(),
+        physical.valid ? physical.budget : 0, physical.used);
+    rendererMemoryPressure.store(pressure,std::memory_order_relaxed);
+    if (physical.valid && physical.budget)
+        free = std::min<uint64_t>(free,physical.budget>physical.used ? physical.budget-physical.used : 0);
+    auto budgets=cacheBudgets(total,free,ordinary,streamed,residency?residency->allocatorCacheLimit():0);
+    if (pressure > .85f) budgets = {};
+    uint64_t threshold=ordinary.used+budgets.ordinary;
+    CUDA_CHECK(cudaMemPoolSetAttribute(pool,cudaMemPoolAttrReleaseThreshold,&threshold));
+    if (residency) residency->setAllocatorCacheBudget(budgets.residency);
+    // On WDDM, a release hint alone can leave several GiB reserved across the
+    // independent build/ray streams. Reclaim completed frees without waiting
+    // for outstanding work; CUDA leaves live or pending allocations intact.
+    if (ordinary.reserved > threshold + 128 * MiB)
+        CUDA_CHECK(cudaMemPoolTrimTo(pool,size_t(threshold)));
 }
 
 inline bool CachedClusteredGeometry = false;
@@ -450,6 +496,7 @@ inline int nvrtcSplitCompileThreadCount(CompileModuleKind kind)
 {
     switch (kind) {
         case CompileModuleKind::Callable: return 1;
+        case CompileModuleKind::CoreShader: return 4;
         default: return 1;
     }
 }
@@ -1703,6 +1750,7 @@ struct OptixShaderCore {
     std::string _shadingEntry;
     std::string _occlusionEntry;
     bool opaqueOcclusionClosestHit=false;
+    bool materialOcclusionClosestHit=false;
 
     OptixShaderCore() {}
     ~OptixShaderCore() {
@@ -1749,7 +1797,8 @@ struct OptixShaderCore {
             createRTProgramGroups(context, module, 
                 "OPTIX_PROGRAM_GROUP_KIND_ANYHITGROUP", 
                 _occlusionEntry, _hittingEntry, moduleIS, m_occlusion_hit_group,
-                opaqueOcclusionClosestHit?"__closesthit__shadow_opaque":nullptr);
+                materialOcclusionClosestHit?"__closesthit__shadow_material":
+                    opaqueOcclusionClosestHit?"__closesthit__shadow_opaque":nullptr);
 
             markPipelineProgramGroupsDirty();
             //_c_group.wait();

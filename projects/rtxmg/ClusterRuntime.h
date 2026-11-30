@@ -22,6 +22,7 @@ struct RuntimeSettings {
 struct LodControl {
     bool adaptive = true;
     float pixelError = 0.f; // Zero uses the asset node's requested error.
+    float memoryLoad = 0.f; // Optional physical-memory pressure, using the .70/.85 LOD thresholds.
 };
 struct RuntimeStats {
     uint64_t geometryBytes{}, clasBytes{}, loads{}, evictions{};
@@ -29,7 +30,7 @@ struct RuntimeStats {
     uint64_t updates{}, plans{}, staticSkips{}, gasBuilds{}, iasBuilds{}, renderTriangles{};
     uint32_t residentGroups{}, renderClusters{}, pendingGroups{}, minLod{}, maxLod{};
     float effectivePixelError{};
-    float requestedPixelError{}, poolLoad{}, smoothedPoolLoad{};
+    float requestedPixelError{}, poolLoad{}, smoothedPoolLoad{}, memoryLoad{};
     bool adaptiveLod = true, qualityLimited{};
     double updateMs{}, planningMs{}, loadingMs{}, accelerationMs{};
     double syncMs{}, pageReadMs{};
@@ -80,7 +81,10 @@ class Runtime {
     // Profiling isolation: drain current preparation once, retain the complete
     // published cut, then skip updates until resumed. No quality setting changes.
     void setFrozen(bool frozen);
-    // Physical allocator counters, queried only at explicit resource snapshots.
+    // Only unused allocator backing is governed; live residency is unchanged.
+    uint64_t allocatorCacheLimit() const;
+    void setAllocatorCacheBudget(uint64_t bytes);
+    // Physical allocator counters for budget checks and resource snapshots.
     std::array<uint64_t,2> residencyMemory() const; // Reserved, used bytes.
     std::vector<ReferenceCut> referenceCut() const;
     void validateCut() const;

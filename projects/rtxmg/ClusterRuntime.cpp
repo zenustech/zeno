@@ -1,3 +1,4 @@
+#include "OtkGeometryPool.h"
 #include "ClusterRuntime.h"
 #include "ClusterAdaptiveLod.h"
 #include "ClusterGpu.h"
@@ -98,6 +99,11 @@ struct Event {
         const auto start = Clock::now();
         if(backgroundEventQueriesEnabled()) {
             while(!ready())pauseBackgroundEventQuery();
+            // Querying a completed event does not acknowledge stream-ordered
+            // frees for CUDA pool reclamation. Synchronize only after ready()
+            // succeeded: preserve background polling without a new GPU wait,
+            // and let release thresholds return unused backing under pressure.
+            check(cudaEventSynchronize(value));
         } else check(cudaEventSynchronize(value));
         if (renderStats) {
             ++renderStats->syncCalls;
@@ -114,22 +120,35 @@ double milliseconds(const Event &a, const Event &b) {
 struct Buffer {
     CUdeviceptr p{};
     uint64_t bytes{};
-    Buffer() = default;
+    std::shared_ptr<zeno::gpu_memory::OtkGeometryPool> owner;
+    bool dedicatedScratch = false;
+    explicit Buffer(bool scratch = false) : dedicatedScratch(scratch) {}
     Buffer(const Buffer &) = delete;
     ~Buffer() {
-        if (p)
+        if (p && owner) owner->releaseDrained(p, bytes);
+        else if (p)
             cudaFree(ptr<void>(p));
     }
     bool reserve(uint64_t n, cudaStream_t stream) {
         if (bytes >= n)
             return false;
         n = align(std::max(n, bytes + bytes / 2), 256);
-        void *next{};
-        check(cudaMallocAsync(&next, n, stream));
-        if (p)
+        CUdeviceptr next{};
+        auto allocationOwner = owner;
+        if (zeno::gpu_memory::useOtkGeometryPool(zeno::gpu_memory::GeometryPoolKind::Baked)) {
+            if (!allocationOwner) allocationOwner = zeno::gpu_memory::defaultOtkGeometryPool(stream, dedicatedScratch);
+            next = allocationOwner->allocate(n, stream);
+        } else {
+            void* address{};check(cudaMallocAsync(&address, n, stream));
+            next = reinterpret_cast<CUdeviceptr>(address);
+        }
+        if (p && owner) owner->release(p, bytes, stream);
+        else if (p)
             check(cudaFreeAsync(ptr<void>(p), stream));
-        p = reinterpret_cast<CUdeviceptr>(next);
+        p = next;
         bytes = n;
+        owner = std::move(allocationOwner);
+        if(owner)owner->trim(0); // Retain free backing in CUDA's existing cache.
         return true;
     }
 };
@@ -266,9 +285,11 @@ struct UploadJob {
 // can be returned without relocating any live geometry or acceleration data.
 struct ResidencyHeap {
     cudaMemPool_t memory{};
+    std::shared_ptr<zeno::gpu_memory::OtkGeometryPool> otk;
     uint64_t committed{};
     uint64_t cacheBytes{};
-    void init(uint64_t reuseBytes) {
+    std::atomic<uint64_t> cacheAllowance{UINT64_MAX};
+    void init(uint64_t reuseBytes, cudaStream_t stream) {
         // Reuse recently retired backing instead of trimming and remapping
         // replacement GAS storage at each display synchronization. This is
         // free allocator cache, separate from live residency budgets.
@@ -284,21 +305,39 @@ struct ResidencyHeap {
         props.location.type=cudaMemLocationTypeDevice;
         props.location.id=device;
         check(cudaMemPoolCreate(&memory,&props));
+        if(zeno::gpu_memory::useOtkGeometryPool(zeno::gpu_memory::GeometryPoolKind::Baked))
+            otk=std::make_shared<zeno::gpu_memory::OtkGeometryPool>(memory,stream);
     }
     void updateReleaseThreshold() {
         // CUDA's threshold includes live allocations, rather than just cache.
-        uint64_t threshold=committed+cacheBytes;
+        uint64_t threshold=committed+std::min(cacheBytes,cacheAllowance.load(std::memory_order_relaxed));
+        if(otk)otk->trim(std::min(cacheBytes,cacheAllowance.load(std::memory_order_relaxed)));
+        check(cudaMemPoolSetAttribute(memory,cudaMemPoolAttrReleaseThreshold,&threshold));
+    }
+    void setCacheBudget(uint64_t bytes) {
+        bytes=std::min(bytes,cacheBytes);
+        cacheAllowance.store(bytes,std::memory_order_relaxed);
+        if(!memory)return;
+        // committed belongs to the preparation thread. Query the allocator
+        // instead of locking that thread or racing its accounting here.
+        uint64_t used{};
+        check(cudaMemPoolGetAttribute(memory,cudaMemPoolAttrUsedMemCurrent,&used));
+        if(otk)used=otk->logicalUsed();
+        uint64_t threshold=used+bytes;
         check(cudaMemPoolSetAttribute(memory,cudaMemPoolAttrReleaseThreshold,&threshold));
     }
     CUdeviceptr allocate(uint64_t bytes,cudaStream_t stream) {
-        void* address{};check(cudaMallocFromPoolAsync(&address,bytes,memory,stream));
+        CUdeviceptr address{};
+        if(otk)address=otk->allocate(bytes,stream);
+        else {void* data{};check(cudaMallocFromPoolAsync(&data,bytes,memory,stream));address=reinterpret_cast<CUdeviceptr>(data);}
         committed+=bytes;
         try { updateReleaseThreshold(); }
-        catch(...) { committed-=bytes;cudaFreeAsync(address,stream);throw; }
-        return reinterpret_cast<CUdeviceptr>(address);
+        catch(...) { committed-=bytes;if(otk)otk->release(address,bytes,stream);else cudaFreeAsync(ptr<void>(address),stream);throw; }
+        return address;
     }
     void release(CUdeviceptr address,uint64_t bytes,cudaStream_t stream) {
-        check(cudaFreeAsync(ptr<void>(address),stream));
+        if(otk)otk->release(address,bytes,stream);
+        else check(cudaFreeAsync(ptr<void>(address),stream));
         committed-=bytes;updateReleaseThreshold();
     }
 };
@@ -368,7 +407,7 @@ struct GasToken {
 };
 struct Scene {
     Buffer work, counts, offsets, scan, slots, handles, ranges, wanted, result, requests;
-    Buffer args, gasHandles, instances, ias, scratch, hashes, sortedHashes, ids, sortedIDs, canonical, same,
+    Buffer args, gasHandles, instances, ias, scratch{true}, hashes, sortedHashes, ids, sortedIDs, canonical, same,
         reuse, tokens, newTokens;
     Event phaseDone, lastUse, uploadBegin{true}, uploadEnd{true}, clasBegin{true}, clasEnd{true},
         lodBegin{true}, lodEnd{true}, gasBegin{true}, gasEnd{true}, iasBegin{true}, iasEnd{true};
@@ -474,7 +513,7 @@ struct Runtime::Impl {
     std::vector<uint32_t> freeGasTokens;
     Buffer groups, refined, geometries, placements, placementOrder, residentList, groupSlots, slotHandles,
         descriptors, stamps, slotRefinement, primaryRequests;
-    Buffer clasSizes, clasDest, clasScratch, clasStatus, clasCount;
+    Buffer clasSizes, clasDest, clasScratch{true}, clasStatus, clasCount;
     Arena upload;
     Scene scenes[2];
     Buffer requestKeys,sortedRequestKeys,requestSortScratch;
@@ -555,6 +594,7 @@ struct Runtime::Impl {
         geometryPool.chunks.clear();
         clasPool.chunks.clear();
         if(buildStream)cudaStreamSynchronize(buildStream);
+        residencyHeap.otk.reset();
         if(residencyHeap.memory)cudaMemPoolDestroy(residencyHeap.memory);
         if (uploadStream)
             cudaStreamDestroy(uploadStream);
@@ -625,7 +665,7 @@ struct Runtime::Impl {
         // movement does not repeatedly return/reacquire its physical backing.
         // This is lazy retention, not an eager allocation of that capacity.
         const uint64_t gasBankBytes=std::max<uint64_t>(1ull<<30,settings.geometryBytes/2);
-        residencyHeap.init(std::min<uint64_t>(gasBankBytes,2ull<<30));
+        residencyHeap.init(std::min<uint64_t>(gasBankBytes,2ull<<30),buildStream);
         geometryPool.init(settings.geometryBytes, buildStream,&residencyHeap);
         clasPool.init(settings.clasBytes, buildStream,&residencyHeap);
         for (auto &pool : gasPools)
@@ -1680,8 +1720,9 @@ struct Runtime::Impl {
                          float(double(clasPool.used)/settings.clasBytes),
                          float(double(descriptorPool.used)/(uint64_t(slotCount)*128))});
     }
+    float pressureLoad() const { return std::max(poolLoad(), lodControl.memoryLoad); }
     bool policyPending() const {
-        const float load = poolLoad();
+        const float load = pressureLoad();
         return (budgetBlocked && !retired.empty()) ||
             (unusedGroups && load > (error > requestedError ? .70f : .85f)) ||
             adaptive.pending(requestedError, load, lodControl.adaptive,
@@ -1695,7 +1736,7 @@ struct Runtime::Impl {
         bool changed = finishCandidate(ctx, blocking);
         if (candidate >= 0)
             return changed;
-        const float load = poolLoad();
+        const float load = pressureLoad();
         if (allocationPressure || load > (error > requestedError ? .70f : .85f))
             chooseEvictions();
         const bool reclaiming = !pendingRemoval.empty() || !retired.empty();
@@ -1831,6 +1872,8 @@ bool Runtime::update(OptixDeviceContext ctx, uint32_t sbt, const std::array<floa
         throw std::runtime_error("Invalid CLAS view");
     if (!(control.pixelError >= 0.f) || !std::isfinite(control.pixelError))
         throw std::runtime_error("Invalid requested CLAS pixel error");
+    if (!(control.memoryLoad >= 0.f) || !std::isfinite(control.memoryLoad))
+        throw std::runtime_error("Invalid CLAS memory pressure");
     for(const auto& view:instanceViews) {
         if(!(view.projection>0.f) || !std::isfinite(view.projection))throw std::runtime_error("Invalid instanced CLAS projection");
         for(float v:view.eye)if(!std::isfinite(v))throw std::runtime_error("Invalid instanced CLAS camera");
@@ -1875,6 +1918,7 @@ bool Runtime::update(OptixDeviceContext ctx, uint32_t sbt, const std::array<floa
         s.budgetBlocked = s.allocationPressure = false;
         s.traversedResidency = ~0ull;
     }
+    s.lodControl.memoryLoad = control.memoryLoad;
     // A new view may recover beyond the discrete-LOD limit learned for the
     // previous view. Keep its effective error; recover gradually with headroom.
     if (!s.hasRequestedView || camera != s.requestedCamera || projection != s.requestedProjection || zoom != s.requestedZoom || instanceViews!=s.requestedInstanceViews) {
@@ -1914,6 +1958,7 @@ bool Runtime::update(OptixDeviceContext ctx, uint32_t sbt, const std::array<floa
         s.counters.requestedPixelError = s.requestedError;
         s.counters.adaptiveLod = s.lodControl.adaptive;
         s.counters.poolLoad = s.poolLoad();
+        s.counters.memoryLoad = s.lodControl.memoryLoad;
         s.counters.smoothedPoolLoad = s.adaptive.load();
         s.counters.qualityLimited = s.budgetBlocked || s.error > s.requestedError * 1.0001f;
         if (!interactive && s.budgetBlocked)
@@ -2035,6 +2080,8 @@ std::array<uint64_t,2> Runtime::residencyMemory() const {
     }
     return bytes;
 }
+uint64_t Runtime::allocatorCacheLimit() const {return impl->residencyHeap.cacheBytes;}
+void Runtime::setAllocatorCacheBudget(uint64_t bytes) {impl->residencyHeap.setCacheBudget(bytes);}
 std::vector<ReferenceCut> Runtime::referenceCut() const { return impl->referenceCuts(); }
 void Runtime::validateCut() const { impl->validateCut(); }
 } // namespace zeno::cluster

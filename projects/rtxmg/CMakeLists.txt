@@ -85,13 +85,40 @@ target_compile_options(zeno_cluster_runtime PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-
 target_include_directories(zeno_cluster_runtime PUBLIC
   "${ZENO_CLUSTER_ROOT}/zenovis/xinxinoptix/include")
 target_link_libraries(zeno_cluster_runtime PUBLIC zeno_cluster_cache zeno_decoded_geometry_cache CUDA::cudart_static CUDA::cuda_driver)
+target_link_libraries(zeno_cluster_runtime PRIVATE OptiXToolkit::Memory)
 target_compile_definitions(zeno_cluster_runtime PUBLIC NOMINMAX)
 add_library(zeno_water_surface STATIC WaterSurface.cu WaterScene.cpp)
 target_compile_features(zeno_water_surface PUBLIC cxx_std_17)
 set_target_properties(zeno_water_surface PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
   CUDA_ARCHITECTURES "75-real;89-real;75-virtual")
-target_link_libraries(zeno_water_surface PUBLIC zeno_cluster_runtime CUDA::cufft)
+target_link_libraries(zeno_water_surface PUBLIC zeno_cluster_runtime CUDA::cufft PRIVATE OptiXToolkit::Memory)
 target_compile_options(zeno_water_surface PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--generate-line-info>)
+
+# Immutable control topology is prepared once by Far. Evaluation and adaptive
+# structured-cluster generation are CUDA work, including animated characters.
+add_library(zeno_mega_surface STATIC MegaSceneSource.cpp MegaSurfaceTopology.cpp
+  MegaSurfaceTextures.cpp MegaSurface.cu MegaSurfaceScene.cpp)
+target_compile_features(zeno_mega_surface PUBLIC cxx_std_17)
+set_target_properties(zeno_mega_surface PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+  CUDA_ARCHITECTURES "75-real;89-real;75-virtual")
+target_include_directories(zeno_mega_surface PRIVATE
+  "${ZENO_CLUSTER_ROOT}/projects/MeshSubdiv/OpenSubdiv"
+  "${ZENO_CLUSTER_ROOT}/zenovis/xinxinoptix/SDK")
+target_link_libraries(zeno_mega_surface PUBLIC zeno_cluster_runtime PRIVATE OptiXToolkit::Memory)
+if(TARGET osd_dynamic_cpu)
+  target_link_libraries(zeno_mega_surface PRIVATE osd_dynamic_cpu)
+  target_compile_definitions(zeno_mega_surface PRIVATE ZENO_MEGA_SUBDIV_ENABLED=1)
+elseif(TARGET osd_static_cpu)
+  target_link_libraries(zeno_mega_surface PRIVATE osd_static_cpu)
+  target_compile_definitions(zeno_mega_surface PRIVATE ZENO_MEGA_SUBDIV_ENABLED=1)
+elseif(ZENO_WITH_MeshSubdiv)
+  # MeshSubdiv is registered later by the parent project.
+  target_link_libraries(zeno_mega_surface PRIVATE osd_static_cpu)
+  target_compile_definitions(zeno_mega_surface PRIVATE ZENO_MEGA_SUBDIV_ENABLED=1)
+else()
+  target_compile_definitions(zeno_mega_surface PRIVATE ZENO_MEGA_SUBDIV_ENABLED=0)
+endif()
+target_compile_options(zeno_mega_surface PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--generate-line-info>)
 add_executable(zeno_cluster_smoke ClusterSmoke.cpp)
 target_link_libraries(zeno_cluster_smoke PRIVATE zeno_cluster_runtime CUDA::nvrtc)
 target_compile_definitions(zeno_cluster_smoke PRIVATE

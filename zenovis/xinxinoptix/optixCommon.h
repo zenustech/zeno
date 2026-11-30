@@ -116,6 +116,7 @@ struct SceneNodeT {
     bool valid=false; // Viewport frame -1 is valid input, never a dirty sentinel.
     bool gpuDirty=false; // A fused root can retain its local layout without building a second IAS.
     uint8_t depth{};
+    uint64_t revision{}, builds{}, updates{};
     std::optional<OptixInstance> singleChild;
 };
 

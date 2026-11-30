@@ -54,6 +54,7 @@
 #include "ClusterRuntime.h"
 #include "ClusterMaterials.h"
 #include "WaterScene.h"
+#include "MegaSurface.h"
 #include "ScenePlacements.h"
 #include "SceneDependencies.h"
 
@@ -153,6 +154,7 @@ private:
     bool lightIasDirty = false;
     
 public:
+    using GeometryShaderSet = std::set<shader_key_t, ByShaderKey>;
     std::shared_ptr<zeno::cluster::Runtime> clusterAsset;
     std::unique_ptr<zeno::cluster::Materials> clusterMaterials;
     std::string clusterAssetKey, clusterAssetManifest, clusterAssetRevision;
@@ -171,6 +173,27 @@ public:
     std::set<std::string> waterUnloadPending;
     std::unique_ptr<zeno::water::SceneRuntime> water;
     bool waterRootDirty=false;
+    std::map<std::string,zeno::mega::SurfaceSettings> megaSurfaceSettings;
+    std::map<std::string,std::string> megaSurfaceNames,megaSurfaceMaterials;
+    std::map<std::string,std::vector<m3r4c>> megaSurfacePlacements;
+    std::set<std::string> megaSurfaceUnloadPending;
+    std::unique_ptr<zeno::mega::SurfaceScene> megaSurfaces;
+    bool megaSurfaceRootDirty=false;
+    void preloadMegaSurface(const std::string& key,const Json& json,const std::string& material,const std::string& name) {
+        zeno::mega::SurfaceSettings s;s.source=json.at("source");s.frame=json.at("frame");s.edgePixels=json.at("edgePixels");
+        s.budgetMiB=json.at("budgetMiB");s.subdivision=json.at("subdivision");s.sourceMaterials=json.at("sourceMaterials").get<bool>()&&material.empty();
+        s.playback=zeno::mega::playbackMode(json.value("playback",json.value("loop",true)?"Loop":"Hold"));
+        if(json.contains("instances"))for(const auto& instance:json.at("instances"))
+            s.instances.push_back({instance.at("transform").get<zeno::mega::Matrix>(),instance.value("frameOffset",0.f)});
+        const std::lock_guard<std::mutex> guard(registrationMutex());
+        if(!megaSurfaceNames.count(key)||megaSurfaceNames.at(key)!=name)placementsDirty=true;
+        megaSurfaceSettings[key]=std::move(s);megaSurfaceNames[key]=name;megaSurfaceMaterials[key]=material;megaSurfaceUnloadPending.erase(key);
+    }
+    void finalizeMegaSurfaceRegistration() {
+        for(const auto& key:megaSurfaceUnloadPending){megaSurfaceSettings.erase(key);megaSurfaceNames.erase(key);megaSurfaceMaterials.erase(key);placementsDirty=true;}
+        megaSurfaceUnloadPending.clear();
+        if(megaSurfaceSettings.empty()&&megaSurfaces){megaSurfaces.reset();megaSurfaceRootDirty=true;}
+    }
     void preloadWater(const std::string& key,const Json& json,const std::string& material,const std::string& objectName) {
         zeno::water::Settings s;
         s.center=json.at("center").get<std::array<float,3>>();s.size=json.at("size").get<std::array<float,2>>();
@@ -195,13 +218,15 @@ public:
         waterUnloadPending.clear();
         std::vector<std::string> removed;
         for(const auto& [name,_]:streamedGeometry)if(name!=clusterObjectName &&
-            std::none_of(waterObjectNames.begin(),waterObjectNames.end(),[&](const auto& item){return item.second==name;}))removed.push_back(name);
+            std::none_of(waterObjectNames.begin(),waterObjectNames.end(),[&](const auto& item){return item.second==name;}) &&
+            std::none_of(megaSurfaceNames.begin(),megaSurfaceNames.end(),[&](const auto& item){return item.second==name;}))removed.push_back(name);
         for(const auto& name:removed)removePublishedGeometry(name);
         if(waterSettings.empty() && water){water.reset();waterRootDirty=true;waterVisible=false;}
     }
     bool isStreamedGeometry(const std::string& name) const {
         if(clusterAsset && name==clusterObjectName)return true;
         for(const auto& [_,waterName]:waterObjectNames)if(waterName==name)return true;
+        for(const auto& [_,surfaceName]:megaSurfaceNames)if(surfaceName==name)return true;
         return false;
     }
     bool streamedGeometryInScene(const std::string& name) const {return sceneDependencies.references(name);}
@@ -222,6 +247,7 @@ public:
         std::set<std::string> names;
         if(clusterAsset)names.insert(clusterObjectName);
         for(const auto& [_,name]:waterObjectNames)names.insert(name);
+        for(const auto& [_,name]:megaSurfaceNames)names.insert(name);
         const auto resolved=zeno::mega::resolvePlacements(sceneJson,names,[&](const std::string& key)->const std::vector<m3r4c>* {
             const auto found=matrix_map.find(key);return found==matrix_map.end()?nullptr:&found->second;
         });
@@ -230,6 +256,9 @@ public:
         std::map<std::string,std::vector<m3r4c>> nextWater;
         for(const auto& [key,name]:waterObjectNames)nextWater[key]=resolved.at(name).world;
         if(nextWater!=waterPlacements){waterPlacements=std::move(nextWater);streamPlacementsChanged=true;}
+        std::map<std::string,std::vector<m3r4c>> nextSurfaces;
+        for(const auto& [key,name]:megaSurfaceNames)nextSurfaces[key]=resolved.at(name).world;
+        if(nextSurfaces!=megaSurfacePlacements){megaSurfacePlacements=std::move(nextSurfaces);streamPlacementsChanged=true;}
     }
     const std::vector<m3r4c>& clusterScenePlacements() {resolveStreamPlacements();return clusterPlacements;}
     bool consumeStreamPlacementChanges() {const auto changed=streamPlacementsChanged;streamPlacementsChanged=false;return changed;}
@@ -264,6 +293,20 @@ public:
             waterVisible|=source.handle!=0;
         }
         waterRootDirty|=changed;return changed;
+    }
+    bool updateMegaSurfaces(const Params& params,bool interactive,bool deferBuild=false) {
+        if(megaSurfaceSettings.empty())return false;resolveStreamPlacements();
+        std::vector<zeno::mega::SceneSurface> settings;unsigned maxSbt=0;
+        for(const auto& [key,value]:megaSurfaceSettings){auto s=value;s.sbt=shader_indice_table.at(std::make_tuple(zeno::mega::surfaceShaderKey(megaSurfaceMaterials.at(key)),ShaderMark::Mesh));maxSbt=std::max(maxSbt,s.sbt);s.placements=megaSurfacePlacements.at(key);settings.push_back({megaSurfaceNames.at(key),std::move(s),!megaSurfacePlacements.at(key).empty()});}
+        if(!megaSurfaces)megaSurfaces=std::make_unique<zeno::mega::SurfaceScene>();
+        const auto& camera=params.cam;const float projection=params.physical_camera_panorama_camera?float(params.height)/3.14159265358979323846f:float(params.height)*camera.focal_length/std::max(camera.height,.001f);
+        zeno::water::View view{{camera.eye.x,camera.eye.y,camera.eye.z},projection};view.right={camera.right.x,camera.right.y,camera.right.z};view.up={camera.up.x,camera.up.y,camera.up.z};view.front={camera.front.x,camera.front.y,camera.front.z};
+        const bool changed=megaSurfaces->update(OptixUtil::context,maxSbt,settings,view,interactive,deferBuild);
+        for(const auto& source:megaSurfaces->publications())publishGeometry(source.key,source.handle,source.version,uint8_t(source.depth));
+        megaSurfaceRootDirty|=changed;return changed;
+    }
+    void prepareMegaSurfaces() {
+        if(megaSurfaces)megaSurfaces->prepare(OptixUtil::context);
     }
     bool canUseOpaqueClusterShadows() const {
         // Legacy geometry can require node-graph opacity, custom intersections
@@ -916,12 +959,12 @@ public:
         });
         node.singleChild.reset();
         if(collapseDynamicSingleChildIAS && node.hostInstances.size()==1) {
-            node.singleChild=node.hostInstances.front();node.depth=childDepth;
+            node.singleChild=node.hostInstances.front();node.depth=childDepth;++node.revision;
         } else if(skipFusedRootBuild && &node==fusedRootGroup) {
             // This local instance layout is copied into root with its outer
             // transform. Keep its world-space GPU cache lazy until it is needed
             // as an actual child again (for example, after adding a root light).
-            node.gpuDirty=true;node.depth=node.hostInstances.empty()?0:childDepth+1;
+            node.gpuDirty=true;node.depth=node.hostInstances.empty()?0:childDepth+1;++node.revision;
         } else {
             // Logical static placement does not imply immutable acceleration
             // bounds. Streamed descendants make their ancestors updateable.
@@ -1023,7 +1066,7 @@ public:
         for(const auto& [name,source]:streamedGeometry)if(source.handle && !streamedGeometryInScene(name))
             maxNodeDepth=std::max(maxNodeDepth,uint8_t(source.depth+1));
         if(fusedRootGroup)maxNodeDepth=fusedRootGroup->depth;
-        rootBoundsDirty|=clusterRootDirty || waterRootDirty;
+        rootBoundsDirty|=clusterRootDirty || waterRootDirty || megaSurfaceRootDirty;
         if(!rootBoundsDirty && rootCamera && *rootCamera==camera)return;
         InstanceCollectorT<CudaPinnedAllocator> collector(rootNode);
         collector.reserveAdditional(4+clusterPlacements.size()+waterSettings.size());
@@ -1069,7 +1112,7 @@ public:
         // whether it is necessary. Stable handles still require ancestor refits.
         xinxinoptix::buildIAS(context,rootNode.hostInstances,rootNode,collector.canUpdate(),false);
         collector.commit();rootNode.frame=frameid;rootNode.valid=true;rootCamera=camera;rootBoundsDirty=false;
-        clusterRootDirty=false;waterRootDirty=false;
+        clusterRootDirty=false;waterRootDirty=false;megaSurfaceRootDirty=false;
     }
 
     uint8_t maxNodeDepth = 1;
@@ -1095,6 +1138,7 @@ public:
 
     void unload_object(std::string const &key) {
         if(waterSettings.count(key))waterUnloadPending.insert(key);
+        if(megaSurfaceSettings.count(key))megaSurfaceUnloadPending.insert(key);
         if(clusterAssetKey==key) {
             clusterUnloadPending=true;
         }
@@ -1134,18 +1178,26 @@ public:
     void preload_sphere(const std::string &key, const glm::mat4& transform);
     void preload_sphere_group(const std::string& key, std::vector<zeno::vec3f>& centerV, std::vector<float>& radiusV, std::vector<zeno::vec3f>& colorV);
 
-    auto prepareShaderSet() {
+    auto prepareShaderSet(GeometryShaderSet* geometryShaders = nullptr) {
 
         finalizeSceneRegistration();
 
         std::map<std::string, std::set<ShaderMark>> shader_key_set;
 
-        uniqueMatsForMesh.insert("");
+        if (geometryShaders) geometryShaders->clear();
+        // Retain the default material as a template for structured geometry,
+        // without treating that template as an ordinary triangle hit program.
+        shader_key_set[""].insert(ShaderMark::Mesh);
+        if (geometryShaders && !_meshes_.empty())
+            geometryShaders->insert(std::make_tuple(std::string{}, ShaderMark::Mesh));
         for (auto& mat : uniqueMatsForMesh) {
             auto& cached = shader_key_set[mat];
             cached.insert( ShaderMark::Mesh );
+            if (geometryShaders) geometryShaders->insert(std::make_tuple(mat, ShaderMark::Mesh));
         }
         for(const auto& [_,material]:waterMaterialNames)
+            shader_key_set[material].insert(ShaderMark::Mesh);
+        for(const auto& [_,material]:megaSurfaceMaterials)
             shader_key_set[material].insert(ShaderMark::Mesh);
 
         if (sceneJson.contains(brikey)) {
@@ -1164,6 +1216,7 @@ public:
                     shader_key_set[material_str] = std::set<ShaderMark>();
                 }
                 shader_key_set[material_str].insert(geo_type);
+                if (geometryShaders) geometryShaders->insert(material_key);
             }
         }
 

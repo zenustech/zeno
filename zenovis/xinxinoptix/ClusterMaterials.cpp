@@ -1,4 +1,5 @@
 #include "ClusterMaterials.h"
+#include "RasterImage.h"
 #include "CompletedTextureUpload.h"
 #include "ClusterProfiling.h"
 #include "ClusterCache.h"
@@ -156,6 +157,7 @@ class KtxImage final:public imageSource::ImageSourceBase {
     imageSource::TextureInfo info{};
     std::vector<Level> levels;
     uint32_t blockBytes=0,scheme=0,imageId=0;
+    bool raster=false,rasterSrgb=false;
     uint32_t componentMapping=0x03020100u,orientation=0;
     std::unique_ptr<texturecache::Reader> tileCache;
     std::filesystem::path tileRoot;
@@ -165,10 +167,29 @@ class KtxImage final:public imageSource::ImageSourceBase {
     mutable std::mutex statsMutex;
     uint64_t reads=0,bytesRead=0;
     template<class T>static T at(const char* p){T v;std::memcpy(&v,p,sizeof(v));return v;}
-    MipCache::Lease mip(uint32_t level) {
+    struct MipView {
+        MipCache::Lease storage;
+        size_t offset,bytes;
+        const char* data() const{return storage.data()+offset;}
+        size_t size() const{return bytes;}
+    };
+    MipView mip(uint32_t level) {
         if(level>=levels.size())throw std::runtime_error("KTX mip index out of bounds");
         const auto l=levels[level];
-        return cache->get(path.u8string()+":"+std::to_string(level),size_t(l.decoded),[&](char* dst){
+        if(raster) {
+            const auto key=path.u8string()+":raster:"+std::to_string(rasterSrgb);
+            const auto bytes=levels.back().offset+levels.back().decoded;
+            auto chain=cache->get(key,size_t(bytes),[&](char* destination) {
+                auto pixels=zeno::mega::readRaster(path,{info.width,info.height});std::memcpy(destination,pixels.data(),pixels.size());
+                for(unsigned i=1;i<levels.size();++i)
+                    zeno::mega::downsampleRaster(reinterpret_cast<const unsigned char*>(destination+levels[i-1].offset),std::max(info.width>>(i-1),1u),std::max(info.height>>(i-1),1u),reinterpret_cast<unsigned char*>(destination+levels[i].offset),rasterSrgb);
+                cache->sourceBytes.fetch_add(std::filesystem::file_size(path));cache->decodedBytes.fetch_add(bytes);cache->mipLoads.fetch_add(levels.size());
+            });
+            // One allocation and one cache lease avoid nested workspace waits
+            // between a requested mip and the parent needed to generate it.
+            return {std::move(chain),size_t(l.offset),size_t(l.decoded)};
+        }
+        auto data=cache->get(path.u8string()+":"+std::to_string(level),size_t(l.decoded),[&](char* dst){
             const auto readStart=Clock::now();
             std::ifstream input(path,std::ios::binary);input.seekg(l.offset);
             if(scheme==0)input.read(dst,l.bytes);
@@ -187,9 +208,17 @@ class KtxImage final:public imageSource::ImageSourceBase {
             cache->decodedBytes.fetch_add(l.decoded,std::memory_order_relaxed);
             std::lock_guard<std::mutex> lock(statsMutex);bytesRead+=l.bytes;
         });
+        return {std::move(data),0,size_t(l.decoded)};
     }
 public:
-    KtxImage(std::filesystem::path file,std::shared_ptr<MipCache> pool,const std::filesystem::path& tileRoot):path(std::move(file)),cache(std::move(pool)) {
+    KtxImage(std::filesystem::path file,std::shared_ptr<MipCache> pool,const std::filesystem::path& tileRoot,bool srgb=false):path(std::move(file)),cache(std::move(pool)) {
+        auto extension=path.extension().u8string();std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char c){return char(std::tolower(c));});
+        if(extension==".jpg"||extension==".jpeg"||extension==".png") {
+            const auto size=zeno::mega::rasterInfo(path);raster=true;rasterSrgb=srgb;info.width=size.width;info.height=size.height;info.format=CU_AD_FORMAT_UNSIGNED_INT8;info.numChannels=4;
+            uint64_t offset=0;
+            for(unsigned w=info.width,h=info.height;;w=std::max(w/2,1u),h=std::max(h/2,1u)){const uint64_t bytes=uint64_t(w)*h*4;levels.push_back({offset,0,bytes});offset+=bytes;if(w==1&&h==1)break;}
+            info.numMipLevels=unsigned(levels.size());info.isValid=true;info.isTiled=true;imageId=cache->registerImage(offset);return;
+        }
         std::ifstream stream(path,std::ios::binary);char header[80]{};stream.read(header,80);
         const unsigned char magic[]={0xab,0x4b,0x54,0x58,0x20,0x32,0x30,0xbb,0x0d,0x0a,0x1a,0x0a};
         if(!stream||std::memcmp(header,magic,12))throw std::runtime_error("Expected KTX2 texture: "+path.u8string());
@@ -251,6 +280,12 @@ public:
     const imageSource::TextureInfo& getInfo() const override{return info;}
     CUmemorytype getFillType() const override{return CU_MEMORYTYPE_HOST;}
     bool readTile(char* dest,unsigned int level,const imageSource::Tile& tile,CUstream) override {
+        if(raster) {
+            if(level>=levels.size())throw std::runtime_error("Raster tile mip out of range");const auto source=mip(level);
+            const auto width=std::max(info.width>>level,1u),height=std::max(info.height>>level,1u),x=tile.x*tile.width,y=tile.y*tile.height;
+            std::memset(dest,0,size_t(tile.width)*tile.height*4);if(x<width&&y<height)for(unsigned row=0;row<std::min(tile.height,height-y);++row)std::memcpy(dest+size_t(row)*tile.width*4,source.data()+(size_t(y+row)*width+x)*4,size_t(std::min(tile.width,width-x))*4);
+            cache->deliveredBytes.fetch_add(size_t(tile.width)*tile.height*4);std::lock_guard<std::mutex> lock(statsMutex);++reads;return true;
+        }
         if(tile.width%4||tile.height%4)throw std::runtime_error("BC tile must align to blocks");
         if(level>=levels.size())throw std::runtime_error("KTX tile mip out of range");
         cache->deliveredBytes.fetch_add(size_t(tile.width/4)*(tile.height/4)*blockBytes,std::memory_order_relaxed);
@@ -318,6 +353,7 @@ public:
     bool readMipLevel(char* dest,unsigned int level,unsigned int width,unsigned int height,CUstream) override {
         if(level>=levels.size()||width!=std::max(info.width>>level,1u)||height!=std::max(info.height>>level,1u))
             throw std::runtime_error("KTX mip dimensions do not match CUDA array");
+        if(raster){auto source=mip(level);std::memcpy(dest,source.data(),size_t(levels[level].decoded));return true;}
         if(!scheme||levels[level].decoded>cache->totalBudget) {
             const auto l=levels[level];
             const auto s=readTextureBlockTile(path,l.offset,l.bytes,l.decoded,scheme,width,height,blockBytes,0,0,(width+3)&~3u,(height+3)&~3u,
@@ -335,6 +371,7 @@ public:
     }
     std::vector<std::vector<char>> readCoarseMips(unsigned int first) {
         if(first>=levels.size())throw std::runtime_error("KTX coarse mip index out of bounds");
+        if(raster){std::vector<std::vector<char>> result;for(size_t level=first;level<levels.size();++level){auto data=mip(unsigned(level));result.emplace_back(data.data(),data.data()+data.size());}return result;}
         // KTX2 normally stores the small mips together, smallest first. Read
         // that short range once per file instead of reopening it per mip.
         // Keep unusual, noncontiguous layouts bounded with individual reads.
@@ -438,12 +475,13 @@ public:
             if(deviceBytes+requirements.size+(16ull<<20)>budget)
                 throw std::runtime_error("Texture budget cannot hold the permanent coarse mips and a 16 MiB streaming pool");
             check(cuMipmappedArrayCreate(&g.array,&g.arrayDesc,g.levels));deviceBytes+=requirements.size;
-            const auto blockBytes=g.arrayDesc.Format==CU_AD_FORMAT_BC4_UNORM?8u:16u;
+            const bool compressed=imageSource::isBcFormat(g.arrayDesc.Format);
+            const auto blockBytes=compressed?(g.arrayDesc.Format==CU_AD_FORMAT_BC4_UNORM?8u:16u):g.arrayDesc.NumChannels;
             std::vector<std::vector<std::vector<char>>> layers;
             for(const auto& item:g.items)layers.push_back(item.image->readCoarseMips(item.first));
             for(unsigned int level=0;level<g.levels;++level) {
                 const auto w=std::max(unsigned(g.arrayDesc.Width)>>level,1u),h=std::max(unsigned(g.arrayDesc.Height)>>level,1u);
-                const size_t pitch=size_t((w+3)/4)*blockBytes,rows=(h+3)/4,stride=pitch*rows;
+                const size_t pitch=compressed?size_t((w+3)/4)*blockBytes:size_t(w)*blockBytes,rows=compressed?(h+3)/4:h,stride=pitch*rows;
                 std::vector<char> bytes(stride*g.items.size());
                 for(size_t layer=0;layer<g.items.size();++layer) {
                     if(layers[layer][level].size()!=stride)throw std::runtime_error("KTX coarse mip size mismatch");
@@ -582,7 +620,7 @@ struct Materials::Impl {
         stagedUploads=stageRequested&&!boundedSubmissionWindow;
         if(stagedUploads)configurePreparedTextureUploads(loader.get());
         std::map<std::pair<size_t,bool>,TextureBinding> textureIds;
-        std::map<std::filesystem::path,std::shared_ptr<KtxImage>> images;
+        std::map<std::pair<std::filesystem::path,bool>,std::shared_ptr<KtxImage>> images;
         auto binding=[&](const Json& info,bool color=false)->TextureBinding {
             TextureBinding b;
             if(info.is_null()||!info.contains("index"))return b;
@@ -595,11 +633,11 @@ struct Materials::Impl {
                 const auto& texture=gltf.at("textures").at(index);
                 const auto& image=gltf.at("images").at(texture.at("source").get<size_t>());
                 const auto imagePath=assetUriPath(source.parent_path(),image.at("uri").get<std::string>());
-                auto& reader=images[imagePath];
-                if(!reader)reader=std::make_shared<KtxImage>(imagePath,cache,tileRoot);
+                auto& reader=images[{imagePath,color}];
+                if(!reader)reader=std::make_shared<KtxImage>(imagePath,cache,tileRoot,color);
                 demandLoading::TextureDescriptor desc;desc.filterMode=FILTER_BILINEAR;
                 if(color) {
-                    if(reader->getInfo().format!=CU_AD_FORMAT_BC7_UNORM)throw std::runtime_error("Color KTX2 bindings currently require BC7");
+                    if(reader->getInfo().format!=CU_AD_FORMAT_BC7_UNORM && !(reader->getInfo().format==CU_AD_FORMAT_UNSIGNED_INT8&&reader->getInfo().numChannels==4))throw std::runtime_error("Color bindings require BC7 or RGBA8 images");
                     desc.flags|=CU_TRSF_SRGB;
                 }
                 const auto samplers=gltf.value("samplers",Json::array());

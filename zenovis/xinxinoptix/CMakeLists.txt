@@ -8,6 +8,7 @@ set(OPTIX_PATH ${CMAKE_CURRENT_SOURCE_DIR})
 add_subdirectory(${CMAKE_SOURCE_DIR}/projects/rtxmg rtxmg)
 target_link_libraries(zenovis PRIVATE zeno_cluster_runtime)
 target_link_libraries(zenovis PRIVATE zeno_water_surface)
+target_link_libraries(zenovis PRIVATE zeno_mega_surface)
 target_link_libraries(zenovis PRIVATE zeno_texture_cache)
 target_link_libraries(zenovis PRIVATE zeno_host_texture_cache)
 target_link_libraries(zenovis PRIVATE zeno_texture_feedback)
@@ -226,13 +227,6 @@ if (DEFINED CMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit)
     set(_zeno_had_disable_find_cudatoolkit TRUE)
 endif()
 set(CMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit FALSE)
-# Zeno configures its bundled OpenEXR later through Alembic. Provide a
-# local forwarding target now, so OTK needs no package from a previous build.
-# Keep this imported target local; Alembic defines the real global alias later.
-if(ZENO_WITH_Alembic AND NOT ZENO_SYSTEM_ALEMBIC AND NOT TARGET OpenEXR::OpenEXR)
-    add_library(OpenEXR::OpenEXR INTERFACE IMPORTED)
-    set_target_properties(OpenEXR::OpenEXR PROPERTIES INTERFACE_LINK_LIBRARIES OpenEXR)
-endif()
 add_subdirectory(${CMAKE_SOURCE_DIR}/projects/optix-toolkit otk EXCLUDE_FROM_ALL)
 target_link_libraries(zeno_texture_feedback PUBLIC OptiXToolkit::DemandLoading)
 include(cmake/OtkBlockMipCompat.cmake)
@@ -319,9 +313,13 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@PathSamplingLaunch.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@PathSampling.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterDevice.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@MegaSurfaceDevice.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@MegaSurfaceSampling.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterSampling.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@WaterGeometry.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@WaterHitShader.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/@MegaSurfaceGeometry.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@MegaSurfaceHitShader.cu
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@ClusterDevice.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@ClusterMaterialDevice.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@TextureDelivery.h

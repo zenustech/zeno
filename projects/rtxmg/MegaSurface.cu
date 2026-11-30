@@ -1,0 +1,1586 @@
+#include "ClusterRuntime.h"
+#include "MegaSurface.h"
+#include "MegaSurfaceResources.h"
+#include "MegaSurfaceSampling.h"
+#include "MegaSurfaceTopology.h"
+#include "ScenePlacements.h"
+#include <algorithm>
+#include <chrono>
+#include <cub/cub.cuh>
+#include <map>
+#include <mutex>
+#include <optix_stubs.h>
+#include <set>
+#include <sutil/vec_math.h>
+#include <tuple>
+#define OSD_PATCH_BASIS_CUDA
+// clang-format off
+#include <opensubdiv/osd/patchBasisCommonTypes.h>
+#include <opensubdiv/osd/patchBasisCommon.h>
+#include <opensubdiv/osd/patchBasisCommonEval.h>
+// clang-format on
+
+namespace zeno::mega {
+using namespace surface;
+using namespace zeno_mega_surface;
+bool SurfaceSettings::operator==(const SurfaceSettings &b) const {
+  return std::tie(source, frame, edgePixels, budgetMiB, sbt, subdivision,
+                  sourceMaterials, playback, instances, placements) ==
+         std::tie(b.source, b.frame, b.edgePixels, b.budgetMiB, b.sbt,
+                  b.subdivision, b.sourceMaterials, b.playback, b.instances, b.placements);
+}
+namespace {
+using Clock = std::chrono::steady_clock;
+enum CountFlags : unsigned { RateCapped = 1u, RatesChanged = 2u };
+struct Counts {
+  uint64_t clusters = 0, vertices = 0, triangles = 0, clasBytes = 0;
+  unsigned maxRate = 0, flags = 0, changedFaces = 0;
+  __host__ __device__ Counts operator+(const Counts &b) const {
+    return {clusters + b.clusters,
+            vertices + b.vertices,
+            triangles + b.triangles,
+            clasBytes + b.clasBytes,
+            maxRate > b.maxRate ? maxRate : b.maxRate,
+            flags | b.flags,
+            changedFaces + b.changedFaces};
+  }
+};
+struct StencilGPU {
+  Buffer offsets, indices, weights;
+  unsigned count = 0;
+  void upload(const Stencils &s, cudaStream_t stream) {
+    count = unsigned(s.size());
+    offsets.upload(s.offsets, stream);
+    indices.upload(s.indices, stream);
+    weights.upload(s.weights, stream);
+  }
+};
+struct MeshGPU {
+  std::shared_ptr<const MeshSource> mesh;
+  SurfaceTopology topology;
+  Buffer frames, faces, patches, nodes, indices, materials;
+  StencilGPU quadrangulation, refinement;
+  bool linear = false, haveMaterials = false;
+  std::vector<Material> materialSource;
+  MeshGPU(std::shared_ptr<const MeshSource> source, bool subd,
+          cudaStream_t stream)
+      : mesh(std::move(source)), linear(!subd || mesh->bilinear) {
+    topology = linear ? makeLinearTopology(*mesh) : makeSurfaceTopology(*mesh);
+    if (topology.faces.empty())
+      throw std::runtime_error("Mega surface contains no renderable faces");
+    const auto bytes = mesh->frames[0].size() * sizeof(float3);
+    frames.reserve(bytes * mesh->frames.size(), stream);
+    for (size_t f = 0; f < mesh->frames.size(); ++f)
+      check(cudaMemcpyAsync(ptr<char>(frames.p) + f * bytes,
+                            mesh->frames[f].data(), bytes,
+                            cudaMemcpyHostToDevice, stream));
+    faces.upload(topology.faces, stream);
+    patches.upload(topology.patches, stream);
+    nodes.upload(topology.nodes, stream);
+    indices.upload(topology.patchIndices, stream);
+    quadrangulation.upload(topology.quadrangulation, stream);
+    refinement.upload(topology.refinement, stream);
+  }
+};
+struct Evaluation {
+  const Face *faces;
+  const Patch *patches;
+  const Node *nodes;
+  const int *indices;
+  const float3 *points;
+  const Material *materials;
+  bool linear, animated, displace;
+};
+struct CornerSample {
+  float3 position, normal;
+};
+__device__ int cornerIndex(float2 uv) {
+  return uv.x == 0 ? (uv.y == 0 ? 0 : uv.y == 1 ? 3 : -1)
+       : uv.x == 1 ? (uv.y == 0 ? 1 : uv.y == 1 ? 2 : -1) : -1;
+}
+__device__ float3 project(const float *m, float3 p) {
+  return make_float3(m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3],
+                     m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
+                     m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]);
+}
+__device__ void evaluate(Evaluation e, unsigned face, float2 uv,
+                         float3 &position, float3 &normal) {
+  const auto f = e.faces[face];
+  float3 du{}, dv{};
+  position = make_float3(0);
+  if (e.linear) {
+    const auto a = e.points[f.vertices[0]], b = e.points[f.vertices[1]],
+               c = e.points[f.vertices[2]], d = e.points[f.vertices[3]];
+    position = (1 - uv.x) * (1 - uv.y) * a + uv.x * (1 - uv.y) * b +
+               uv.x * uv.y * c + (1 - uv.x) * uv.y * d;
+    du = (1 - uv.y) * (b - a) + uv.y * (c - d);
+    dv = (1 - uv.x) * (d - a) + uv.x * (c - b);
+    normal = normalize(cross(b - a, c - a));
+    const auto n = (1 - uv.x) * (1 - uv.y) * f.normal[0] +
+                   uv.x * (1 - uv.y) * f.normal[1] + uv.x * uv.y * f.normal[2] +
+                   (1 - uv.x) * uv.y * f.normal[3];
+    if (!e.animated && dot(n, n) > 1.e-12f)
+      normal = normalize(n);
+  } else {
+    int n = int(f.root);
+    float u = fminf(uv.x, .99999994f), v = fminf(uv.y, .99999994f);
+    for (unsigned level = 0; level < 16 && e.nodes[n].patch < 0; ++level) {
+      const unsigned quadrant = (u >= .5f ? 1u : 0u) | (v >= .5f ? 2u : 0u);
+      n = e.nodes[n].children[quadrant];
+      if (n < 0) {
+        position = make_float3(0);
+        normal = make_float3(0, 1, 0);
+        return;
+      }
+      u = u * 2.f - floorf(u * 2.f);
+      v = v * 2.f - floorf(v * 2.f);
+    }
+    const auto p = e.patches[e.nodes[n].patch];
+    const auto param = OsdPatchParamInit(p.field0, p.field1, 0);
+    float w[20], wu[20], wv[20], wuu[20], wuv[20], wvv[20];
+    const int count = OsdEvaluatePatchBasis(p.type, param, uv.x, uv.y, w, wu,
+                                            wv, wuu, wuv, wvv);
+    for (int k = 0; k < count; ++k) {
+      const auto q = e.points[e.indices[p.offset + k]];
+      position += w[k] * q;
+      du += wu[k] * q;
+      dv += wv[k] * q;
+    }
+    const auto nrm = cross(du, dv);
+    normal = dot(nrm, nrm) > 1.e-20f ? normalize(nrm) : make_float3(0, 1, 0);
+  }
+  if (e.displace && e.materials) {
+    const auto m = e.materials[f.material];
+    position += zeno_mega_surface::displacement(m, authoredUV(f, uv)) * normal;
+  }
+}
+__global__ void evaluateCorners(Evaluation e, unsigned count,
+                                 CornerSample *corners) {
+  const unsigned face = blockIdx.x * 32 + threadIdx.x / 4;
+  const unsigned corner = threadIdx.x & 3;
+  if (face >= count)
+    return;
+  auto &sample = corners[size_t(face) * 4 + corner];
+  if (e.faces[face].hole) {
+    sample = {make_float3(0), make_float3(0, 1, 0)};
+    return;
+  }
+  evaluate(e, face, edgeUV(corner, 0), sample.position, sample.normal);
+}
+__device__ void evaluateCached(Evaluation e, unsigned face, float2 uv,
+                                const CornerSample *corners,
+                                float3 &position, float3 &normal) {
+  const int corner = cornerIndex(uv);
+  if (corners && corner >= 0 && !e.faces[face].hole) {
+    const auto sample = corners[size_t(face) * 4 + unsigned(corner)];
+    position = sample.position;
+    normal = sample.normal;
+  } else {
+    evaluate(e, face, uv, position, normal);
+  }
+}
+__global__ void animate(const float3 *frames, unsigned count, unsigned a,
+                        unsigned b, float blend, float3 *output) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count)
+    output[i] = (1 - blend) * frames[size_t(a) * count + i] +
+                blend * frames[size_t(b) * count + i];
+}
+__global__ void stencils(unsigned count, const int *offsets, const int *indices,
+                         const float *weights, const float3 *source,
+                         float3 *target) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  float3 value{};
+  for (int k = offsets[i]; k < offsets[i + 1]; ++k)
+    value += weights[k] * source[indices[k]];
+  target[i] = value;
+}
+__global__ void selectRates(Evaluation e, unsigned count,
+                            const CornerSample *corners,
+                            const float *transforms, unsigned placements,
+                            float3 eye, float projection, float pixels,
+                            unsigned *rates) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  if (e.faces[i].hole) {
+    rates[i] = 0;
+    return;
+  }
+  if (e.linear) {
+    rates[i] = 1;
+    return;
+  }
+  const auto f = e.faces[i];
+  float3 center{};
+  float radius = 0, edge = 0;
+  float3 p[4];
+  for (unsigned k = 0; k < 4; ++k) {
+    p[k] = corners[size_t(i) * 4 + k].position;
+    center += .25f * p[k];
+  }
+  for (unsigned k = 0; k < 4; ++k) {
+    radius = fmaxf(radius, length(p[k] - center));
+    edge = fmaxf(edge, length(p[k] - p[(k + 1) & 3]));
+  }
+  float demand = 1;
+  for (unsigned instance = 0; instance < placements; ++instance) {
+    const auto m = transforms + instance * 12;
+    const auto world = project(m, center);
+    float scale = 0;
+    for (int k = 0; k < 3; ++k)
+      scale = fmaxf(scale, length(make_float3(m[k], m[4 + k], m[8 + k])));
+    const float distance = fmaxf(length(world - eye) - radius * scale, 1.e-4f);
+    demand = fmaxf(demand, projection * edge * scale / (distance * pixels));
+  }
+  unsigned rate = 1;
+  for (unsigned edge = 0; edge < 4; ++edge)
+    if (f.edgeCounts[edge] > 1)
+      rate = 2;
+  while (float(rate) < demand && rate < MaxSegmentRate)
+    rate *= 2;
+  rates[i] = rate | (demand > MaxSegmentRate ? 0x80000000u : 0u);
+}
+__global__ void countFaces(const unsigned *rates, const unsigned *templateSizes,
+                           unsigned count, Counts *counts,
+                           const unsigned *previousRates) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  const auto n = rates[i] & 0x7fffffffu;
+  const unsigned changed = previousRates && rates[i] != previousRates[i]
+                               ? RatesChanged : 0u;
+  if (!n) {
+    counts[i] = {};
+    counts[i].flags = changed;
+    counts[i].changedFaces = changed != 0;
+    return;
+  }
+  const auto side = (n + 7) / 8, segments = min(n, 8u), clusters = side * side;
+  counts[i] = {
+      clusters,  clusters * (segments + 1) * (segments + 1),
+      n * n * 2, uint64_t(clusters) * templateSizes[__ffs(int(segments)) - 1],
+      n,         (rates[i] >> 31) | changed, changed != 0};
+}
+__global__ void describeClusters(unsigned faceCount, const unsigned *rates,
+                                 const Counts *prefix,
+                                 const CUdeviceptr *templates, unsigned idBase,
+                                 unsigned sbt, float3 *positions,
+                                 Cluster *clusters,
+                                 OptixClusterAccelBuildInputTemplatesArgs *args,
+                                 const unsigned *templateSizes,
+                                 CUdeviceptr clas, CUdeviceptr *destinations) {
+  const unsigned face = blockIdx.x * blockDim.x + threadIdx.x;
+  if (face >= faceCount)
+    return;
+  const auto rate = rates[face] & 0x7fffffffu;
+  if (!rate)
+    return;
+  const auto begin = face ? prefix[face - 1] : Counts{};
+  const unsigned width = min(rate, 8u), side = (rate + 7) / 8,
+                 vertices = (width + 1) * (width + 1);
+  for (unsigned tile = 0; tile < side * side; ++tile) {
+    const unsigned id = begin.clusters + tile,
+                   base = begin.vertices + tile * vertices;
+    clusters[id] = {base, face, tile, static_cast<unsigned short>(width),
+                    static_cast<unsigned short>(rate)};
+    OptixClusterAccelBuildInputTemplatesArgs a{};
+    a.clusterIdOffset = idBase + id;
+    a.sbtIndexOffset = sbt;
+    a.clusterTemplate = templates[__ffs(int(width)) - 1];
+    a.vertexBuffer = reinterpret_cast<CUdeviceptr>(positions + base);
+    a.vertexStrideInBytes = sizeof(float3);
+    args[id] = a;
+    destinations[id] = clas + begin.clasBytes +
+                       uint64_t(tile) * templateSizes[__ffs(int(width)) - 1];
+  }
+}
+__global__ void describeTriangles(unsigned faceCount, unsigned idBase,
+                                  unsigned sbt, CUdeviceptr indices,
+                                  float3 *positions, Cluster *clusters,
+                                  OptixClusterAccelBuildInputTrianglesArgs *args,
+                                  CUdeviceptr clas, size_t clasStride,
+                                  CUdeviceptr *destinations) {
+  const unsigned id = blockIdx.x * blockDim.x + threadIdx.x;
+  const unsigned face = id * RawClusterTriangles;
+  if (face >= faceCount)
+    return;
+  const unsigned count = min(RawClusterTriangles, faceCount - face);
+  clusters[id] = {3 * face, face, count, 0, 1};
+  OptixClusterAccelBuildInputTrianglesArgs a{};
+  a.clusterId = idBase + id;
+  a.triangleCount = count;
+  a.vertexCount = 3 * count;
+  a.indexFormat = OPTIX_CLUSTER_ACCEL_INDICES_FORMAT_8BIT;
+  a.basePrimitiveInfo.sbtIndex = sbt;
+  a.basePrimitiveInfo.primitiveFlags =
+      OPTIX_CLUSTER_ACCEL_PRIMITIVE_FLAG_DISABLE_TRIANGLE_FACE_CULLING;
+  a.indexBuffer = indices;
+  a.vertexBuffer = reinterpret_cast<CUdeviceptr>(positions + 3 * face);
+  a.vertexBufferStrideInBytes = sizeof(float3);
+  args[id] = a;
+  destinations[id] = clas + size_t(id) * clasStride;
+}
+__global__ void fillTrianglePoints(Evaluation e, unsigned faceCount,
+                                    float3 *positions, Vertex *attributes) {
+  const unsigned vertex = blockIdx.x * blockDim.x + threadIdx.x;
+  if (vertex >= 3 * faceCount)
+    return;
+  float3 position, normal;
+  evaluate(e, vertex / 3, edgeUV(vertex % 3, 0), position, normal);
+  positions[vertex] = position;
+  attributes[vertex].normal = normal;
+}
+template <unsigned Lanes>
+__global__ void fillClusterPoints(Evaluation e, unsigned count,
+                                  const CornerSample *corners,
+                                  const unsigned *rates,
+                                  const Cluster *clusters, float3 *positions,
+                                  Vertex *attributes) {
+  // A small grid needs only four or nine vertices. Subgroups keep those
+  // common grids from leaving most of a warp idle, while larger grids loop.
+  const unsigned id = blockIdx.x * blockDim.y + threadIdx.y;
+  if (id >= count)
+    return;
+  const auto cluster = clusters[id];
+  const unsigned face = cluster.face, base = cluster.vertexOffset,
+                 width = cluster.segments, rate = cluster.rate,
+                 side = (rate + 7) / 8, vertices = (width + 1) * (width + 1),
+                 tile = cluster.tile;
+  const auto f = e.faces[face];
+  for (unsigned v = threadIdx.x; v < vertices; v += Lanes) {
+    const auto x = (tile % side) * 8 + v % (width + 1),
+               y = (tile / side) * 8 + v / (width + 1);
+    const auto uv = snappedUV(f, rates, x, y, rate);
+    float3 position, normal;
+    evaluateCached(e, face, uv, corners, position, normal);
+    if (!e.linear) {
+      const int corner = cornerIndex(uv);
+      if (corner >= 0) {
+        float3 ignored;
+        evaluateCached(e, f.cornerFace[corner], f.cornerUV[corner], corners,
+                        position, ignored);
+      } else {
+        const int edge = uv.y == 0   ? 0
+                         : uv.x == 1 ? 1
+                         : uv.y == 1 ? 2
+                         : uv.x == 0 ? 3
+                                     : -1;
+        if (edge >= 0) {
+          const float t = edge == 0   ? uv.x
+                          : edge == 1 ? uv.y
+                          : edge == 2 ? 1 - uv.x
+                                      : 1 - uv.y;
+          const auto segment = boundary(f, unsigned(edge), t);
+          if (segment.neighbor >= 0 && unsigned(segment.neighbor) < face) {
+            const float other =
+                segment.neighborBegin +
+                (t - segment.begin) / (segment.end - segment.begin) *
+                    (segment.neighborEnd - segment.neighborBegin);
+            float3 ignored;
+            evaluateCached(e, unsigned(segment.neighbor),
+                            edgeUV(unsigned(segment.edge), other), corners,
+                            position, ignored);
+          }
+        }
+      }
+    }
+    positions[base + v] = position;
+    attributes[base + v] = {normal};
+  }
+}
+__global__ void
+templateSizeArguments(const CUdeviceptr *templates,
+                      OptixClusterAccelBuildInputTemplatesArgs *args) {
+  const unsigned i = threadIdx.x;
+  if (i < 4) {
+    OptixClusterAccelBuildInputTemplatesArgs value{};
+    value.clusterTemplate = templates[i];
+    args[i] = value;
+  }
+}
+struct HandleCopy {
+  CUdeviceptr source = 0, destination = 0;
+  unsigned count = 0;
+};
+__global__ void copyHandles(const HandleCopy *copies) {
+  const auto copy = copies[blockIdx.y];
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < copy.count)
+    reinterpret_cast<CUdeviceptr *>(copy.destination)[i] =
+        reinterpret_cast<const CUdeviceptr *>(copy.source)[i];
+}
+__global__ void gatherHandles(const CUdeviceptr *sources, CUdeviceptr *handles,
+                              unsigned count) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count)
+    handles[i] = *reinterpret_cast<const CUdeviceptr *>(sources[i]);
+}
+__global__ void instanceHandles(OptixInstance *instances,
+                                const unsigned *models,
+                                const CUdeviceptr *handles, unsigned count) {
+  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count)
+    instances[i].traversableHandle = handles[models[i]];
+}
+void evalStencils(const StencilGPU &s, const Buffer &input, Buffer &output,
+                  size_t offset, cudaStream_t stream) {
+  if (s.count)
+    stencils<<<(s.count + 127) / 128, 128, 0, stream>>>(
+        s.count, ptr<int>(s.offsets.p), ptr<int>(s.indices.p),
+        ptr<float>(s.weights.p), ptr<float3>(input.p),
+        ptr<float3>(output.p) + offset);
+}
+} // namespace
+struct SurfaceRuntime::Impl {
+  struct ModelBank;
+  struct PoseCorners {
+    Buffer samples;
+    FrameSample sample{};
+    bool valid = false, sourceMaterials = false;
+  };
+  struct Model {
+    std::shared_ptr<MeshGPU> mesh;
+    float offset = 0;
+    std::vector<Matrix> transforms;
+    std::shared_ptr<ModelBank> snapshots[2];
+    std::unique_ptr<PoseCorners> corners;
+  };
+  struct ModelBank {
+    Buffer control, quad, refined, rates, counts, prefix, scan, transforms, storage;
+    struct Span {
+      CUdeviceptr p = 0;
+      size_t bytes = 0;
+    } attributes, clusters, clas, clasHandles, gas;
+    size_t requiredStorage = 0;
+    Counts total;
+    OptixAccelBufferSizes gasSizes{};
+    unsigned allocatedClusters = 0, sbtLimit = ~0u;
+    std::vector<float> transformUpload;
+    unsigned placementCount = 0;
+    Buffer gasHandle;
+    Event read, auxiliary;
+    bool wasRead = false, wasAuxiliary = false;
+    static bool excessStorage(size_t capacity, size_t required) {
+      return zeno::gpu_memory::excessCapacity(capacity, required) ||
+          (zeno::gpu_memory::rendererMemoryPressure.load(std::memory_order_relaxed) > .70f &&
+           capacity > required && capacity - required >= zeno::gpu_memory::MiB);
+    }
+    void layout() {
+      size_t bytes = 0;
+      const auto place = [&](Span &span, size_t size) {
+        bytes = (bytes + OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT - 1) &
+                ~(OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT - 1);
+        span = {CUdeviceptr(bytes), size};
+        bytes += size;
+      };
+      place(attributes, size_t(total.vertices) * sizeof(Vertex));
+      place(clusters, size_t(total.clusters) * sizeof(Cluster));
+      place(clasHandles, size_t(total.clusters) * sizeof(CUdeviceptr));
+      place(clas, size_t(total.clasBytes));
+      place(gas, gasSizes.outputSizeInBytes);
+      requiredStorage = bytes;
+    }
+    void allocate(cudaStream_t stream, BuildPool* pool) {
+      // Retire a whole pose together. Separately resized arrays can pin large
+      // partially free pool blocks after an animation or a close-up.
+      storage.resizeForBuild(requiredStorage, stream, pool);
+      for (auto *span : {&attributes, &clusters, &clasHandles, &clas, &gas})
+        span->p += storage.p;
+    }
+    void releaseExcess(const ModelBank &front, cudaStream_t stream) {
+      if (excessStorage(storage.bytes, front.requiredStorage))
+        storage.release(stream);
+    }
+  };
+  struct AccelBatch {
+    Buffer args, destinations, copies;
+    std::vector<HandleCopy> copyUpload;
+    std::vector<OptixClusterAccelBuildInputClustersArgs> gasUpload;
+    std::vector<CUdeviceptr> destinationUpload;
+    void clear() {
+      copyUpload.clear();
+      gasUpload.clear();
+      destinationUpload.clear();
+    }
+    size_t bytes() const {
+      return args.bytes + destinations.bytes + copies.bytes;
+    }
+    void release(cudaStream_t stream) {
+      args.release(stream);
+      destinations.release(stream);
+      copies.release(stream);
+    }
+  };
+  struct Bank {
+    std::vector<std::shared_ptr<ModelBank>> models;
+    std::vector<bool> reused, compareRates, evaluated;
+    Buffer gasHandles, handleSources, instances, instanceModels, ias, temp{true};
+    AccelBatch clasBuild, triangleBuild, gasBuild;
+    std::vector<CUdeviceptr> handleSourceUpload;
+    OptixTraversableHandle handle = 0;
+    Pinned<Counts> totals;
+    Pinned<CUdeviceptr> singleHandle;
+    Event deferredEvaluateBegin{true}, deferredEvaluateEnd{true};
+    bool deferredEvaluation = false;
+    Event selected{true}, selectBegin{true}, done, read, auxiliary, begin{true}, evaluateEnd{true},
+        selectEnd{true}, tessellateEnd{true}, clasEnd{true}, gasEnd{true},
+        iasEnd{true};
+    bool wasRead = false, wasAuxiliary = false;
+    SurfaceStats stats;
+    uint64_t requestedUpdate = 0, poseGeneration = 0;
+    float frame = 0;
+    Playback playback = Playback::Loop;
+    bool isIAS = false;
+    std::vector<Object> objects;
+    std::vector<OptixInstance> instanceUpload;
+  };
+  cudaStream_t stream{};
+  // Keep transient construction data out of the ray-visible allocation pool.
+  // Otherwise small persistent allocations can strand GiB of free build data
+  // in the same physical backing pages after a close-up or animation playback.
+  BuildPool buildPool;
+  // Back-bank resizes must not make renderer allocations in the default pool
+  // wait for an unrelated tessellation/build through allocator reuse fences.
+  BuildPool outputPool{128 * zeno::gpu_memory::MiB};
+  SourceScene prototype, source;
+  std::vector<InstancePlacement> authoredInstances;
+  std::vector<Model> models;
+  std::vector<unsigned> instanceModels;
+  unsigned firstSlot = 0;
+  Bank banks[2];
+  int active = -1, pending = -1;
+  uint64_t revision = 0;
+  uint64_t updates = 0, evaluatedPoses = 0, comparedFaces = 0,
+           changedFaces = 0, rebuiltClusters = 0;
+  uint64_t poseGeneration = 0;
+  float requestedFrame = 0;
+  Playback requestedPlayback = Playback::Loop;
+  unsigned maxSbt = ~0u;
+  Buffer buildPositions, templateData, templateHandles, templateArgs, templateSizes,
+      templateSizeArgs, scratch, rawIndices;
+  std::vector<unsigned char> rawIndexUpload;
+  size_t rawClusterBytes = 0;
+  Pinned<OptixClusterAccelBuildInputGridsArgs> templateUpload;
+  Textures textures;
+  SurfaceSettings planned;
+  water::View plannedView{};
+  bool havePlan = false;
+  struct Selection {
+    int bank = -1;
+    unsigned maxSbt = 0, attempt = 0;
+    float effective = 2;
+    double submitMs = 0;
+    SurfaceSettings settings;
+    water::View view{};
+  } selection;
+  Evaluation evaluation(const Bank &, size_t, bool) const;
+  CornerSample *cornerSamples(size_t) const;
+  void evaluatePose(Bank &, size_t, const SurfaceSettings &, bool);
+  void queueSelection();
+  void finishSelection(OptixDeviceContext, bool wait = true);
+  explicit Impl(const std::string &path, bool subdivision, unsigned slot,
+                const std::vector<InstancePlacement> &instances)
+      : prototype(readScene(std::filesystem::u8path(path))),
+        source(instanceScene(prototype, instances)), authoredInstances(instances), firstSlot(slot) {
+    // Keep OptiX scratch in separate arenas from build arguments and vertices.
+    scratch.dedicatedScratch = true;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    std::map<const MeshSource *, std::shared_ptr<MeshGPU>> meshes;
+    for (const auto &instance : source.instances) {
+      auto &mesh = meshes[instance.mesh.get()];
+      if (!mesh)
+        mesh = std::make_shared<MeshGPU>(instance.mesh, subdivision, stream);
+      unsigned index = 0;
+      for (; index < models.size(); ++index)
+        if (models[index].mesh == mesh &&
+            models[index].offset == instance.frameOffset)
+          break;
+      if (index == models.size())
+        models.push_back({mesh, instance.frameOffset, {}});
+      models[index].transforms.push_back(instance.transform);
+      instanceModels.push_back(index);
+    }
+    if (firstSlot + models.size() > MaxObjects)
+      throw std::runtime_error(
+          "Mega surfaces exceed their cluster-ID directory");
+    // Resolve shared texture roles before loading any table. A height map
+    // also used for shading must retain the complete mip chain.
+    for (const auto& [_, mesh] : meshes)
+      textures.prepare(mesh->mesh->materialTable);
+    check(cudaStreamSynchronize(stream));
+  }
+  ~Impl() {
+    if (stream)
+      cudaStreamSynchronize(stream);
+    for (auto &b : banks) {
+      if (b.wasRead)
+        cudaEventSynchronize(b.read.event);
+      if (b.wasAuxiliary)
+        cudaEventSynchronize(b.auxiliary.event);
+    }
+    models.clear();
+    if (stream)
+      cudaStreamDestroy(stream);
+  }
+  bool needsIAS() const {
+    return source.instances.size() != 1 ||
+           source.instances.front().transform != Identity;
+  }
+  void build(OptixDeviceContext context, OptixClusterAccelBuildInput input,
+             CUdeviceptr args, Buffer &output, CUdeviceptr handles,
+             const OptixAccelBufferSizes *cached = nullptr) {
+    OptixAccelBufferSizes sizes{};
+    if (cached)
+      sizes = *cached;
+    else
+      check(optixClusterAccelComputeMemoryUsage(
+          context, OPTIX_CLUSTER_ACCEL_BUILD_MODE_IMPLICIT_DESTINATIONS, &input,
+          &sizes));
+    output.reserve(sizes.outputSizeInBytes, stream);
+    scratch.reserve(sizes.tempSizeInBytes, stream, &buildPool);
+    OptixClusterAccelBuildModeDesc mode{};
+    mode.mode = OPTIX_CLUSTER_ACCEL_BUILD_MODE_IMPLICIT_DESTINATIONS;
+    mode.implicitDest.outputBuffer = output.p;
+    mode.implicitDest.outputBufferSizeInBytes = output.bytes;
+    mode.implicitDest.tempBuffer = scratch.p;
+    mode.implicitDest.tempBufferSizeInBytes = scratch.bytes;
+    mode.implicitDest.outputHandlesBuffer = handles;
+    check(optixClusterAccelBuild(context, stream, &mode, &input, args, 0, 0));
+  }
+  void templates(OptixDeviceContext context, unsigned sbt) {
+    if (templateData.p && sbt == maxSbt)
+      return;
+    templateUpload.reserve(4);
+    for (unsigned i = 0; i < 4; ++i) {
+      auto &a = templateUpload.data[i];
+      a = {};
+      a.dimensions[0] = a.dimensions[1] = 1u << i;
+      a.basePrimitiveInfo.primitiveFlags =
+          OPTIX_CLUSTER_ACCEL_PRIMITIVE_FLAG_DISABLE_TRIANGLE_FACE_CULLING;
+    }
+    templateArgs.reserve(4 * sizeof(*templateUpload.data), stream);
+    templateHandles.reserve(4 * sizeof(CUdeviceptr), stream);
+    check(cudaMemcpyAsync(ptr<void>(templateArgs.p), templateUpload.data,
+                          4 * sizeof(*templateUpload.data),
+                          cudaMemcpyHostToDevice, stream));
+    OptixClusterAccelBuildInput input{};
+    input.type = OPTIX_CLUSTER_ACCEL_BUILD_TYPE_TEMPLATES_FROM_GRIDS;
+    input.grids.flags = OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
+    input.grids.maxArgCount = 4;
+    input.grids.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+    input.grids.maxWidth = input.grids.maxHeight = 8;
+    input.grids.maxSbtIndexValue = sbt;
+    build(context, input, templateArgs.p, templateData, templateHandles.p);
+    // Template instantiation sizes are topology dependent. Query four grid
+    // sizes once, then use their exact sizes for every animated instance.
+    templateSizes.reserve(4 * sizeof(unsigned), stream);
+    templateSizeArgs.reserve(
+        4 * sizeof(OptixClusterAccelBuildInputTemplatesArgs), stream);
+    templateSizeArguments<<<1, 4, 0, stream>>>(
+        ptr<CUdeviceptr>(templateHandles.p),
+        ptr<OptixClusterAccelBuildInputTemplatesArgs>(templateSizeArgs.p));
+    input = {};
+    input.type = OPTIX_CLUSTER_ACCEL_BUILD_TYPE_CLUSTERS_FROM_TEMPLATES;
+    input.triangles.flags = OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
+    input.triangles.maxArgCount = 4;
+    input.triangles.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+    input.triangles.maxSbtIndexValue = sbt;
+    input.triangles.maxUniqueSbtIndexCountPerArg = 1;
+    input.triangles.maxTriangleCountPerArg = 128;
+    input.triangles.maxVertexCountPerArg = 81;
+    OptixAccelBufferSizes sizes{};
+    check(optixClusterAccelComputeMemoryUsage(
+        context, OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES, &input, &sizes));
+    scratch.reserve(sizes.tempSizeInBytes, stream, &buildPool);
+    OptixClusterAccelBuildModeDesc mode{};
+    mode.mode = OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES;
+    mode.getSize.outputSizesBuffer = templateSizes.p;
+    mode.getSize.outputSizesStrideInBytes = sizeof(unsigned);
+    mode.getSize.tempBuffer = scratch.p;
+    mode.getSize.tempBufferSizeInBytes = scratch.bytes;
+    check(optixClusterAccelBuild(context, stream, &mode, &input,
+                                 templateSizeArgs.p, 0, 0));
+    // All raw clusters use the same immutable face-local indexed topology.
+    // Size the full cluster conservatively; the final partial cluster can use
+    // the same allocation stride without a per-animation sizing readback.
+    if (!rawIndices.p) {
+      rawIndexUpload.resize(3 * RawClusterTriangles);
+      for (unsigned i = 0; i < rawIndexUpload.size(); ++i)
+        rawIndexUpload[i] = static_cast<unsigned char>(i);
+      rawIndices.upload(rawIndexUpload, stream);
+    }
+    input = triangleInput(1, RawClusterTriangles, 3 * RawClusterTriangles, sbt);
+    check(optixClusterAccelComputeMemoryUsage(
+        context, OPTIX_CLUSTER_ACCEL_BUILD_MODE_IMPLICIT_DESTINATIONS, &input, &sizes));
+    rawClusterBytes = (sizes.outputSizeInBytes + OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT - 1) &
+                      ~(size_t(OPTIX_ACCEL_BUFFER_BYTE_ALIGNMENT) - 1);
+    maxSbt = sbt;
+  }
+  static OptixClusterAccelBuildInput triangleInput(unsigned count, unsigned triangles,
+                                                   unsigned vertices, unsigned sbt) {
+    OptixClusterAccelBuildInput input{};
+    input.type = OPTIX_CLUSTER_ACCEL_BUILD_TYPE_CLUSTERS_FROM_TRIANGLES;
+    auto &t = input.triangles;
+    t.flags = OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
+    t.maxArgCount = count;
+    t.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+    t.maxSbtIndexValue = sbt;
+    t.maxUniqueSbtIndexCountPerArg = 1;
+    t.maxTriangleCountPerArg = RawClusterTriangles;
+    t.maxVertexCountPerArg = 3 * RawClusterTriangles;
+    t.maxTotalTriangleCount = triangles;
+    t.maxTotalVertexCount = vertices;
+    return input;
+  }
+  void buildBatch(OptixDeviceContext context,
+                  const OptixClusterAccelBuildInput &input, AccelBatch &batch) {
+    if (batch.copyUpload.empty())
+      return;
+    OptixAccelBufferSizes sizes{};
+    check(optixClusterAccelComputeMemoryUsage(
+        context, OPTIX_CLUSTER_ACCEL_BUILD_MODE_EXPLICIT_DESTINATIONS, &input,
+        &sizes));
+    scratch.reserve(sizes.tempSizeInBytes, stream, &buildPool);
+    OptixClusterAccelBuildModeDesc mode{};
+    mode.mode = OPTIX_CLUSTER_ACCEL_BUILD_MODE_EXPLICIT_DESTINATIONS;
+    mode.explicitDest.tempBuffer = scratch.p;
+    mode.explicitDest.tempBufferSizeInBytes = scratch.bytes;
+    mode.explicitDest.destAddressesBuffer = batch.destinations.p;
+    // The destination array becomes the handles array, matching optix-subd.
+    mode.explicitDest.destAddressesStrideInBytes = sizeof(CUdeviceptr);
+    mode.explicitDest.outputHandlesBuffer = batch.destinations.p;
+    mode.explicitDest.outputHandlesStrideInBytes = sizeof(CUdeviceptr);
+    check(optixClusterAccelBuild(context, stream, &mode, &input, batch.args.p,
+                                 0, 0));
+    // Copies preserve per-pose ownership. Reused static poses can retain their
+    // CLAS/GAS across later batches without pinning an entire old batch arena.
+    batch.copies.upload(batch.copyUpload, stream, &buildPool);
+    unsigned count = 0;
+    for (const auto &copy : batch.copyUpload)
+      count = std::max(count, copy.count);
+    copyHandles<<<dim3((count + 127) / 128, unsigned(batch.copyUpload.size())),
+                  128, 0, stream>>>(ptr<HandleCopy>(batch.copies.p));
+  }
+  void publish() {
+    auto &b = banks[pending];
+    // Normal publication already observed this event ready. Synchronizing the
+    // ready event also lets CUDA retire the stream's frees for pool reclamation.
+    // Initial/binding-change publication retains its existing blocking rule.
+    check(cudaEventSynchronize(b.done.event));
+    buildPool.maintain(true);
+    outputPool.maintain(true);
+    active = pending;
+    pending = -1;
+    if (!b.isIAS)
+      b.handle = *b.singleHandle.data;
+    b.stats.version = ++revision;
+    b.stats.publicationAgeUpdates = unsigned(updates - b.requestedUpdate);
+    b.stats.pending = false;
+    check(cudaEventElapsedTime(&b.stats.evaluateMs, b.begin.event,
+                               b.evaluateEnd.event));
+    if (b.deferredEvaluation) {
+      float lateMs = 0;
+      check(cudaEventElapsedTime(&lateMs, b.deferredEvaluateBegin.event, b.deferredEvaluateEnd.event));
+      b.stats.evaluateMs += lateMs;
+    }
+    check(cudaEventElapsedTime(&b.stats.tessellateMs, b.selectEnd.event,
+                               b.tessellateEnd.event));
+    check(cudaEventElapsedTime(&b.stats.clasMs, b.tessellateEnd.event,
+                               b.clasEnd.event));
+    check(
+        cudaEventElapsedTime(&b.stats.gasMs, b.clasEnd.event, b.gasEnd.event));
+    check(cudaEventElapsedTime(&b.stats.iasMs, b.gasEnd.event, b.iasEnd.event));
+  }
+};
+SurfaceRuntime::SurfaceRuntime(const std::string &path, bool subd,
+                               unsigned slot,
+                               const std::vector<InstancePlacement> &instances)
+    : impl(std::make_unique<Impl>(path, subd, slot, instances)) {}
+SurfaceRuntime::~SurfaceRuntime() = default;
+
+Evaluation SurfaceRuntime::Impl::evaluation(const Bank &b, size_t i, bool displace) const {
+  const auto &mesh = *models[i].mesh;
+  const auto &m = *b.models[i];
+  return {ptr<Face>(mesh.faces.p), ptr<Patch>(mesh.patches.p), ptr<Node>(mesh.nodes.p),
+          ptr<int>(mesh.indices.p), ptr<float3>(m.refined.p), ptr<Material>(mesh.materials.p),
+          mesh.linear, mesh.mesh->frames.size() > 1, displace};
+}
+CornerSample *SurfaceRuntime::Impl::cornerSamples(size_t i) const {
+  const auto &cache = models[i].corners;
+  return cache ? ptr<CornerSample>(cache->samples.p) : nullptr;
+}
+void SurfaceRuntime::Impl::evaluatePose(Bank &b, size_t i, const SurfaceSettings &settings, bool withCorners) {
+  auto &p = *this;
+  auto &model = p.models[i];
+  auto &mesh = *model.mesh;
+  auto &m = *b.models[i];
+  const auto &t = mesh.topology;
+  const auto vertices = unsigned(mesh.mesh->frames[0].size()),
+             frames = unsigned(mesh.mesh->frames.size());
+  const auto sample = animationSample(double(settings.frame) + model.offset,
+                                      frames, settings.playback);
+  ++p.evaluatedPoses;
+  m.control.reserve(size_t(vertices) * sizeof(float3), p.stream, &p.buildPool);
+  animate<<<(vertices + 127) / 128, 128, 0, p.stream>>>(
+      ptr<float3>(mesh.frames.p), vertices, sample.first, sample.second, sample.blend,
+      ptr<float3>(m.control.p));
+  m.refined.reserve(size_t(t.refinedCount) * sizeof(float3), p.stream, &p.buildPool);
+  if (t.quadrangulation.size()) {
+    m.quad.reserve(size_t(t.controlCount) * sizeof(float3), p.stream, &p.buildPool);
+    evalStencils(mesh.quadrangulation, m.control, m.quad, 0, p.stream);
+    check(cudaMemcpyAsync(ptr<void>(m.refined.p), ptr<void>(m.quad.p),
+                          t.controlCount * sizeof(float3),
+                          cudaMemcpyDeviceToDevice, p.stream));
+    evalStencils(mesh.refinement, m.quad, m.refined, t.controlCount,
+                 p.stream);
+  } else {
+    check(cudaMemcpyAsync(ptr<void>(m.refined.p), ptr<void>(m.control.p),
+                          t.controlCount * sizeof(float3),
+                          cudaMemcpyDeviceToDevice, p.stream));
+    evalStencils(mesh.refinement, m.control, m.refined, t.controlCount,
+                 p.stream);
+  }
+  const auto faces = unsigned(t.faces.size());
+  if (withCorners && !mesh.linear) {
+    if (!model.corners)
+      model.corners = std::make_unique<Impl::PoseCorners>();
+    auto &cache = *model.corners;
+    if (!cache.valid || !cache.samples.p ||
+        cache.sample.first != sample.first || cache.sample.second != sample.second ||
+        cache.sample.blend != sample.blend ||
+        cache.sourceMaterials != settings.sourceMaterials) {
+      // Pose-local endpoints are shared by both ray banks and do not depend
+      // on the camera's grid rates. Keep one copy across camera-only updates.
+      cache.samples.reserve(size_t(faces) * 4 * sizeof(CornerSample), p.stream,
+                             &p.outputPool);
+      evaluateCorners<<<(faces + 31) / 32, 128, 0, p.stream>>>(
+          p.evaluation(b, i, settings.sourceMaterials), faces, p.cornerSamples(i));
+      cache.sample = sample;
+      cache.sourceMaterials = settings.sourceMaterials;
+      cache.valid = true;
+    }
+  }
+  b.evaluated[i] = true;
+}
+void SurfaceRuntime::Impl::queueSelection() {
+  auto &p = *this;
+  auto &b = p.banks[p.selection.bank];
+  const auto &settings = p.selection.settings;
+  const auto view = p.selection.view;
+  const float effective = p.selection.effective;
+  b.selectBegin.record(p.stream);
+  for (size_t i = 0; i < p.models.size(); ++i) {
+    if (b.reused[i])
+      continue;
+    auto &m = *b.models[i];
+    const auto count = unsigned(p.models[i].mesh->topology.faces.size());
+    if (p.models[i].mesh->linear) {
+      // Raw topology is camera independent and identical for every pose. No
+      // face-rate array, scan or GPU-to-host selection receipt is necessary.
+      const uint64_t clusters = (uint64_t(count) + RawClusterTriangles - 1) / RawClusterTriangles;
+      b.totals.data[i] = {clusters, uint64_t(count) * 3, count,
+                          clusters * p.rawClusterBytes, 1, 0, 0};
+      continue;
+    }
+    selectRates<<<(count + 127) / 128, 128, 0, p.stream>>>(
+        p.evaluation(b, i, settings.sourceMaterials), count, p.cornerSamples(i),
+        ptr<float>(m.transforms.p), m.placementCount,
+        make_float3(view.eye[0], view.eye[1], view.eye[2]), view.projection,
+        effective, ptr<unsigned>(m.rates.p));
+    countFaces<<<(count + 127) / 128, 128, 0, p.stream>>>(
+        ptr<unsigned>(m.rates.p), ptr<unsigned>(p.templateSizes.p), count,
+        ptr<Counts>(m.counts.p), p.active >= 0
+            ? ptr<unsigned>(p.banks[p.active].models[i]->rates.p) : nullptr);
+    size_t bytes = 0;
+    check(cub::DeviceScan::InclusiveSum(
+        nullptr, bytes, ptr<Counts>(m.counts.p), ptr<Counts>(m.prefix.p),
+        count, p.stream));
+    m.scan.reserve(bytes, p.stream, &p.buildPool);
+    check(cub::DeviceScan::InclusiveSum(
+        ptr<void>(m.scan.p), bytes, ptr<Counts>(m.counts.p),
+        ptr<Counts>(m.prefix.p), count, p.stream));
+    check(cudaMemcpyAsync(b.totals.data + i,
+                          ptr<Counts>(m.prefix.p) + count - 1, sizeof(Counts),
+                          cudaMemcpyDeviceToHost, p.stream));
+  }
+  b.selected.record(p.stream);
+}
+void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait) {
+  auto &p = *this;
+  if (p.selection.bank < 0)
+    return;
+  if (!wait) {
+    const auto ready = cudaEventQuery(p.banks[p.selection.bank].selected.event);
+    if (ready == cudaErrorNotReady)
+      return;
+    check(ready);
+  }
+  struct ClearSelection {
+    Impl &p;
+    bool keep = false;
+    ~ClearSelection() {
+      if (!keep)
+        p.selection.bank = -1;
+    }
+  } clear{p};
+  const auto start = Clock::now();
+  std::unique_lock<std::recursive_mutex> guard(cluster::renderSubmissionMutex());
+  const int next = p.selection.bank;
+  auto &b = p.banks[next];
+  const auto &settings = p.selection.settings;
+  const auto view = p.selection.view;
+  const unsigned maxSbt = p.selection.maxSbt;
+  for (;;) {
+    guard.unlock();
+    if (wait)
+      check(cudaEventSynchronize(b.selected.event));
+    guard.lock();
+    float selectionMs = 0;
+    check(cudaEventElapsedTime(&selectionMs, b.selectBegin.event, b.selected.event));
+    b.stats.selectMs += selectionMs;
+    uint64_t estimated = 0;
+    bool minimum = true;
+    for (size_t i = 0; i < p.models.size(); ++i) {
+      const auto count = b.totals.data[i];
+      // GET_SIZES accounts for the selected grid template as well as raw
+      // triangles. Dense grids can require several times the old 704-byte
+      // per-cluster estimate, so use the receipt's actual CLAS storage.
+      const uint64_t acceleration = count.clasBytes +
+          count.clusters * (sizeof(Cluster) + sizeof(CUdeviceptr) + 128);
+      estimated += 2 * (count.vertices * (sizeof(float3) + sizeof(Vertex)) + acceleration);
+      minimum &= count.maxRate <= 1;
+    }
+    if (estimated <= (uint64_t(settings.budgetMiB) << 20))
+      break;
+    if (minimum || p.selection.attempt == 24)
+      throw std::runtime_error("Mega surface budget cannot hold a complete coarsest surface");
+    p.selection.effective *= 1.5f;
+    ++p.selection.attempt;
+    b.stats.qualityLimited = true;
+    p.queueSelection();
+    if (!wait) {
+      // A budget retry is another asynchronous selection, not a reason to
+      // stall the viewport. Keep this single job and the complete front bank.
+      clear.keep = true;
+      return;
+    }
+  }
+  for (size_t i = 0; i < p.models.size(); ++i) {
+    if (!b.reused[i] && p.active >= 0) {
+      p.comparedFaces += p.models[i].mesh->topology.faces.size();
+      p.changedFaces += b.totals.data[i].changedFaces;
+    }
+    if (b.reused[i] || !b.compareRates[i] ||
+        (b.totals.data[i].flags & RatesChanged))
+      continue;
+    // A camera move need not change the quantized grid. With the same pose
+    // and every face rate unchanged, its CLAS, normals and stitched UVs are
+    // identical. Keep the complete published mesh and retire selection inputs.
+    auto &m = *b.models[i];
+    m.control.release(p.stream);
+    m.quad.release(p.stream);
+    m.refined.release(p.stream);
+    m.counts.release(p.stream);
+    m.prefix.release(p.stream);
+    m.scan.release(p.stream);
+    m.transforms.release(p.stream);
+    // Selection has completed after this bank's reader fences. Reusing the
+    // front must not pin an oversized inactive bank left by a close-up.
+    m.releaseExcess(*p.banks[p.active].models[i], p.stream);
+    b.models[i] = p.banks[p.active].models[i];
+    b.reused[i] = true;
+  }
+  if (std::all_of(b.reused.begin(), b.reused.end(),
+                  [](bool reused) { return reused; })) {
+    p.planned = settings;
+    p.plannedView = view;
+    return;
+  }
+  Counts buildTotals{}, gridTotals{}, triangleTotals{};
+  unsigned buildModels = 0, maxModelClusters = 0;
+  for (size_t i = 0; i < p.models.size(); ++i) {
+    auto &m = *b.models[i];
+    m.total = b.totals.data[i];
+    if (!m.total.clusters || m.total.clusters >= ObjectSpan ||
+        m.total.vertices > UINT32_MAX || m.total.triangles > UINT32_MAX)
+      throw std::runtime_error(
+          "Mega surface exceeds its complete-cut cluster capacity");
+    b.stats.qualityLimited |= (m.total.flags & RateCapped) != 0;
+    b.stats.clusters += unsigned(m.total.clusters);
+    b.stats.triangles += unsigned(m.total.triangles);
+    b.stats.maxSegments = std::max(b.stats.maxSegments, m.total.maxRate);
+    if (!b.reused[i]) {
+      buildTotals = buildTotals + m.total;
+      auto &totals = p.models[i].mesh->linear ? triangleTotals : gridTotals;
+      totals = totals + m.total;
+      ++buildModels;
+      maxModelClusters = std::max(maxModelClusters, unsigned(m.total.clusters));
+    }
+  }
+  if (buildTotals.clusters > UINT32_MAX || buildTotals.triangles > UINT32_MAX ||
+      buildTotals.vertices > UINT32_MAX)
+    throw std::runtime_error(
+        "Mega surface batch exceeds the OptiX build limits");
+  p.rebuiltClusters += buildTotals.clusters;
+  bool retiredStorage = false;
+  for (size_t i = 0; i < p.models.size(); ++i) {
+    if (b.reused[i])
+      continue;
+    auto &m = *b.models[i];
+    const auto count = unsigned(m.total.clusters);
+    if (m.allocatedClusters != count || m.sbtLimit != maxSbt) {
+      OptixClusterAccelBuildInput gas{};
+      gas.type = OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;
+      gas.clusters.flags = OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
+      gas.clusters.maxArgCount = 1;
+      gas.clusters.maxTotalClusterCount = gas.clusters.maxClusterCountPerArg = count;
+      check(optixClusterAccelComputeMemoryUsage(
+          context, OPTIX_CLUSTER_ACCEL_BUILD_MODE_IMPLICIT_DESTINATIONS, &gas,
+          &m.gasSizes));
+      m.allocatedClusters = count;
+      m.sbtLimit = maxSbt;
+    }
+    m.layout();
+    if (m.storage.p &&
+        (m.requiredStorage > m.storage.bytes ||
+         Impl::ModelBank::excessStorage(m.storage.bytes, m.requiredStorage))) {
+      m.storage.release(p.stream);
+      retiredStorage = true;
+    }
+  }
+  if (retiredStorage) {
+    // Selection already fenced the old bank's readers. Retire all replaced
+    // poses before allocating any new output, rather than interleaving frees
+    // with each preceding pose's tessellation. Only these completed inputs
+    // and frees are on the build stream here; current rays use the front bank.
+    guard.unlock();
+    check(cudaStreamSynchronize(p.stream));
+    guard.lock();
+  }
+  b.deferredEvaluateBegin.record(p.stream);
+  for (size_t i = 0; i < p.models.size(); ++i)
+    if (!b.reused[i] && !b.evaluated[i]) {
+      p.evaluatePose(b, i, settings, false);
+      b.deferredEvaluation = true;
+    }
+  b.deferredEvaluateEnd.record(p.stream);
+  b.selectEnd.record(p.stream);
+  auto &clasBatch = b.clasBuild;
+  auto &triangleBatch = b.triangleBuild;
+  auto &gasBatch = b.gasBuild;
+  clasBatch.clear();
+  triangleBatch.clear();
+  gasBatch.clear();
+  clasBatch.args.reserve(size_t(gridTotals.clusters) *
+                             sizeof(OptixClusterAccelBuildInputTemplatesArgs),
+                         p.stream, &p.buildPool);
+  clasBatch.destinations.reserve(
+      size_t(gridTotals.clusters) * sizeof(CUdeviceptr), p.stream, &p.buildPool);
+  triangleBatch.args.reserve(size_t(triangleTotals.clusters) * sizeof(OptixClusterAccelBuildInputTrianglesArgs),
+                              p.stream, &p.buildPool);
+  triangleBatch.destinations.reserve(size_t(triangleTotals.clusters) * sizeof(CUdeviceptr),
+                                      p.stream, &p.buildPool);
+  gasBatch.destinations.reserve(size_t(buildModels) * sizeof(CUdeviceptr),
+                                p.stream, &p.buildPool);
+  p.buildPositions.reserve(size_t(buildTotals.vertices) * sizeof(float3),p.stream, &p.buildPool);
+  size_t positionOffset = 0;
+  unsigned clusterOffset = 0, triangleOffset = 0;
+  b.objects.clear();
+  b.handleSourceUpload.clear();
+  for (size_t i = 0; i < p.models.size(); ++i) {
+    auto &m = *b.models[i];
+    const auto &mesh = *p.models[i].mesh;
+    const auto count = unsigned(m.total.clusters);
+    if (!b.reused[i]) {
+      m.gasHandle.reserve(sizeof(CUdeviceptr), p.stream);
+      const auto positions=p.buildPositions.p+positionOffset;
+      positionOffset+=size_t(m.total.vertices)*sizeof(float3);
+      m.allocate(p.stream, &p.outputPool);
+      const auto faceCount = unsigned(mesh.topology.faces.size());
+      auto &batch = mesh.linear ? triangleBatch : clasBatch;
+      auto &offset = mesh.linear ? triangleOffset : clusterOffset;
+      if (mesh.linear) {
+        describeTriangles<<<(count + 127) / 128, 128, 0, p.stream>>>(
+            faceCount, (p.firstSlot + unsigned(i)) * ObjectSpan, settings.sbt,
+            p.rawIndices.p, ptr<float3>(positions), ptr<Cluster>(m.clusters.p),
+            ptr<OptixClusterAccelBuildInputTrianglesArgs>(batch.args.p) + offset,
+            m.clas.p, p.rawClusterBytes, ptr<CUdeviceptr>(batch.destinations.p) + offset);
+        fillTrianglePoints<<<(3 * faceCount + 127) / 128, 128, 0, p.stream>>>(
+            p.evaluation(b, i, settings.sourceMaterials), faceCount, ptr<float3>(positions), ptr<Vertex>(m.attributes.p));
+      } else {
+        describeClusters<<<(faceCount + 127) / 128, 128, 0, p.stream>>>(
+            faceCount, ptr<unsigned>(m.rates.p), ptr<Counts>(m.prefix.p),
+            ptr<CUdeviceptr>(p.templateHandles.p),
+            (p.firstSlot + unsigned(i)) * ObjectSpan, settings.sbt,
+            ptr<float3>(positions), ptr<Cluster>(m.clusters.p),
+            ptr<OptixClusterAccelBuildInputTemplatesArgs>(clasBatch.args.p) +
+                clusterOffset,
+            ptr<unsigned>(p.templateSizes.p), m.clas.p,
+            ptr<CUdeviceptr>(clasBatch.destinations.p) + clusterOffset);
+        fillClusterPoints<8><<<(count + 15) / 16, dim3(8, 16), 0, p.stream>>>(
+            p.evaluation(b, i, settings.sourceMaterials), count, p.cornerSamples(i),
+            ptr<unsigned>(m.rates.p),
+            ptr<Cluster>(m.clusters.p),
+            ptr<float3>(positions), ptr<Vertex>(m.attributes.p));
+      }
+      // These are construction inputs, not ray-visible pose data. Their last
+      // consumers are ordered before the frees on this stream. Keeping them in
+      // both pose banks otherwise pins every character's high-water allocation
+      // long after animation stops. Rates remain for stitched UV reconstruction.
+      m.control.release(p.stream);
+      m.quad.release(p.stream);
+      m.refined.release(p.stream);
+      m.counts.release(p.stream);
+      m.prefix.release(p.stream);
+      m.scan.release(p.stream);
+      m.transforms.release(p.stream);
+      batch.copyUpload.push_back(
+          {batch.destinations.p +
+               size_t(offset) * sizeof(CUdeviceptr),
+           m.clasHandles.p, count});
+      const auto gasIndex = gasBatch.gasUpload.size();
+      gasBatch.gasUpload.push_back({count, 0, m.clasHandles.p});
+      gasBatch.destinationUpload.push_back(m.gas.p);
+      gasBatch.copyUpload.push_back(
+          {gasBatch.destinations.p + gasIndex * sizeof(CUdeviceptr),
+           m.gasHandle.p, 1});
+      offset += count;
+    }
+    b.handleSourceUpload.push_back(m.gasHandle.p);
+    b.objects.push_back({ptr<Cluster>(m.clusters.p),
+                         ptr<Vertex>(m.attributes.p), ptr<Face>(mesh.faces.p),
+                         ptr<unsigned>(m.rates.p),
+                         ptr<Material>(mesh.materials.p), count,
+                         unsigned(mesh.mesh->materialTable.size()),
+                         unsigned(settings.sourceMaterials)});
+  }
+  b.tessellateEnd.record(p.stream);
+  if (gridTotals.clusters) {
+    OptixClusterAccelBuildInput input{};
+    input.type = OPTIX_CLUSTER_ACCEL_BUILD_TYPE_CLUSTERS_FROM_TEMPLATES;
+    input.triangles.flags = OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
+    input.triangles.maxArgCount = unsigned(gridTotals.clusters);
+    input.triangles.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+    input.triangles.maxSbtIndexValue = maxSbt;
+    input.triangles.maxUniqueSbtIndexCountPerArg = 1;
+    input.triangles.maxTriangleCountPerArg = 128;
+    input.triangles.maxVertexCountPerArg = 81;
+    input.triangles.maxTotalTriangleCount = unsigned(gridTotals.triangles);
+    input.triangles.maxTotalVertexCount = unsigned(gridTotals.vertices);
+    p.buildBatch(context, input, clasBatch);
+  }
+  if (triangleTotals.clusters)
+    p.buildBatch(context, p.triangleInput(unsigned(triangleTotals.clusters),
+        unsigned(triangleTotals.triangles), unsigned(triangleTotals.vertices), maxSbt), triangleBatch);
+  // CLAS owns its built vertex data. Rays use retained normals and shared UVs,
+  // so positions need survive only until this stream completes the CLAS build.
+  p.buildPositions.release(p.stream);
+  b.clasEnd.record(p.stream);
+  if (buildModels) {
+    gasBatch.args.upload(gasBatch.gasUpload, p.stream, &p.buildPool);
+    gasBatch.destinations.upload(gasBatch.destinationUpload, p.stream, &p.buildPool);
+    OptixClusterAccelBuildInput input{};
+    input.type = OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;
+    input.clusters.flags = OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
+    input.clusters.maxArgCount = buildModels;
+    input.clusters.maxTotalClusterCount = unsigned(buildTotals.clusters);
+    input.clusters.maxClusterCountPerArg = maxModelClusters;
+    p.buildBatch(context, input, gasBatch);
+  }
+  b.handleSources.upload(b.handleSourceUpload, p.stream);
+  gatherHandles<<<(unsigned(p.models.size()) + 127) / 128, 128, 0, p.stream>>>(
+      ptr<CUdeviceptr>(b.handleSources.p), ptr<CUdeviceptr>(b.gasHandles.p),
+      unsigned(p.models.size()));
+  b.gasEnd.record(p.stream);
+  b.isIAS = p.needsIAS();
+  if (b.isIAS) {
+    auto &instances = b.instanceUpload;
+    instances.clear();
+    for (size_t i = 0; i < p.source.instances.size(); ++i) {
+      OptixInstance instance{};
+      std::copy(p.source.instances[i].transform.begin(),
+                p.source.instances[i].transform.end(), instance.transform);
+      instance.instanceId = unsigned(i);
+      instance.visibilityMask = 255;
+      instances.push_back(instance);
+    }
+    b.instances.upload(instances, p.stream);
+    b.instanceModels.upload(p.instanceModels, p.stream);
+    instanceHandles<<<(unsigned(instances.size()) + 127) / 128, 128, 0,
+                      p.stream>>>(
+        ptr<OptixInstance>(b.instances.p), ptr<unsigned>(b.instanceModels.p),
+        ptr<CUdeviceptr>(b.gasHandles.p), unsigned(instances.size()));
+    OptixBuildInput input{};
+    input.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
+    input.instanceArray.instances = b.instances.p;
+    input.instanceArray.numInstances = unsigned(instances.size());
+    OptixAccelBuildOptions options{};
+    options.operation = OPTIX_BUILD_OPERATION_BUILD;
+    options.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+    OptixAccelBufferSizes sizes{};
+    check(optixAccelComputeMemoryUsage(context, &options, &input, 1, &sizes));
+    b.ias.reserve(sizes.outputSizeInBytes, p.stream);
+    b.temp.reserve(sizes.tempSizeInBytes, p.stream, &p.buildPool);
+    check(optixAccelBuild(context, p.stream, &options, &input, 1, b.temp.p,
+                          b.temp.bytes, b.ias.p, b.ias.bytes, &b.handle,
+                          nullptr, 0));
+  } else {
+    b.singleHandle.reserve(1);
+    check(cudaMemcpyAsync(b.singleHandle.data, ptr<void>(b.gasHandles.p),
+                          sizeof(CUdeviceptr), cudaMemcpyDeviceToHost,
+                          p.stream));
+  }
+  b.iasEnd.record(p.stream);
+  clasBatch.release(p.stream);
+  triangleBatch.release(p.stream);
+  gasBatch.release(p.stream);
+  p.scratch.release(p.stream);
+  b.temp.release(p.stream);
+  check(cudaGetLastError());
+  b.done.record(p.stream);
+  b.stats.submitMs =
+      p.selection.submitMs + std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  p.pending = next;
+  p.planned = settings;
+  p.plannedView = view;
+  p.havePlan = true;
+}
+bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
+                            const SurfaceSettings &inputSettings,
+                            water::View view, bool interactive, bool deferBuild) {
+  auto settings = inputSettings;
+  if (impl->source.frameCount <= 1)
+    settings.frame = 0;
+  auto &p = *impl;
+  bool newPose = p.updates == 0;
+  for (const auto &model : p.models) {
+    const auto frames = unsigned(model.mesh->mesh->frames.size());
+    const auto a = animationSample(double(settings.frame) + model.offset, frames, settings.playback);
+    const auto b = animationSample(double(p.requestedFrame) + model.offset, frames, p.requestedPlayback);
+    newPose |= a.first != b.first || a.second != b.second || a.blend != b.blend;
+  }
+  if (newPose)
+    ++p.poseGeneration;
+  ++p.updates;
+  p.requestedFrame = settings.frame;
+  p.requestedPlayback = settings.playback;
+  p.buildPool.maintain();
+  p.outputPool.maintain();
+  bool changed = false;
+  const bool blocking = !interactive || p.active < 0 ||
+                        settings.sbt != p.planned.sbt ||
+                        settings.sourceMaterials != p.planned.sourceMaterials ||
+                        maxSbt != p.maxSbt;
+  if (!std::isfinite(settings.frame) || !std::isfinite(settings.edgePixels) ||
+      settings.edgePixels <= 0 || settings.budgetMiB < 64)
+    throw std::runtime_error(
+        "Invalid Mega surface animation, screen-space error or memory budget");
+  if (settings.sbt > maxSbt)
+    throw std::runtime_error("Mega surface material is outside the SBT range");
+  if (p.selection.bank >= 0) {
+    if (deferBuild && !blocking)
+      return changed;
+    p.finishSelection(context);
+  }
+  if (p.pending >= 0) {
+    auto status = cudaEventQuery(p.banks[p.pending].done.event);
+    if (status == cudaErrorNotReady && !blocking)
+      return false;
+    if (status == cudaErrorNotReady)
+      check(cudaEventSynchronize(p.banks[p.pending].done.event));
+    else
+      check(status);
+    p.publish();
+    changed = true;
+  }
+  // Selection depends on distance and projection, including every placement.
+  if (settings.instances != p.authoredInstances) {
+    if (!sameInstancePoses(settings.instances, p.authoredInstances))
+      throw std::runtime_error("Mega Geometry instance poses changed without source reconfiguration");
+    p.source = instanceScene(p.prototype, settings.instances);
+    for (auto &model : p.models) model.transforms.clear();
+    for (size_t i = 0; i < p.source.instances.size(); ++i)
+      p.models[p.instanceModels[i]].transforms.push_back(p.source.instances[i].transform);
+    p.authoredInstances = settings.instances;
+  }
+  // Rotating a fixed eye does not change this complete, uncullled surface.
+  const bool viewDependent = std::any_of(
+      p.models.begin(), p.models.end(),
+      [](const auto &model) { return !model.mesh->linear; });
+  const bool sameView = p.havePlan &&
+      (!viewDependent || (view.eye == p.plannedView.eye &&
+                          view.projection == p.plannedView.projection));
+  if (p.havePlan && sameView && settings == p.planned && maxSbt == p.maxSbt) {
+    // A held pose needs only the complete front bank. Under physical memory
+    // pressure, return its unused back-bank cache once every reader is done.
+    // The next changed cut rebuilds that bank; no current geometry is retired.
+    if (zeno::gpu_memory::rendererMemoryPressure.load(std::memory_order_relaxed) > .85f)
+      for (size_t i = 0; i < p.models.size(); ++i)
+        for (const auto &snapshot : p.models[i].snapshots) {
+          if (!snapshot || snapshot == p.banks[p.active].models[i] || !snapshot->storage.p)
+            continue;
+          const auto ready = [](const Event &event, bool recorded) {
+            if (!recorded) return true;
+            const auto status = cudaEventQuery(event.event);
+            if (status == cudaErrorNotReady) return false;
+            check(status);
+            return true;
+          };
+          if (ready(snapshot->read, snapshot->wasRead) &&
+              ready(snapshot->auxiliary, snapshot->wasAuxiliary))
+            snapshot->storage.release(p.stream);
+        }
+    return changed;
+  }
+  const auto start = Clock::now();
+  const std::lock_guard<std::recursive_mutex> guard(
+      cluster::renderSubmissionMutex());
+  const int next = p.active < 0 ? 0 : 1 - p.active;
+  auto &b = p.banks[next];
+  if (b.wasRead)
+    check(cudaStreamWaitEvent(p.stream, b.read.event, 0));
+  if (b.wasAuxiliary)
+    check(cudaStreamWaitEvent(p.stream, b.auxiliary.event, 0));
+  p.templates(context, maxSbt);
+  b.stats = {};
+  b.requestedUpdate = p.updates;
+  b.poseGeneration = p.poseGeneration;
+  b.frame = settings.frame;
+  b.playback = settings.playback;
+  b.stats.objects = unsigned(p.models.size());
+  b.stats.pending = true;
+  b.begin.record(p.stream);
+  const bool compatible =
+      p.havePlan && settings.edgePixels == p.planned.edgePixels &&
+      settings.budgetMiB == p.planned.budgetMiB &&
+      settings.sbt == p.planned.sbt &&
+      settings.sourceMaterials == p.planned.sourceMaterials &&
+      settings.instances == p.planned.instances &&
+      settings.placements == p.planned.placements;
+  b.models.resize(p.models.size());
+  b.reused.assign(p.models.size(), false);
+  b.compareRates.assign(p.models.size(), false);
+  b.evaluated.assign(p.models.size(), false);
+  b.deferredEvaluation = false;
+  for (size_t i = 0; i < p.models.size(); ++i) {
+    auto &model = p.models[i];
+    const auto front = p.active < 0 ? std::shared_ptr<Impl::ModelBank>{}
+                                    : p.banks[p.active].models[i];
+    const auto frames = unsigned(model.mesh->mesh->frames.size());
+    const auto sample = animationSample(double(settings.frame) + model.offset,
+                                        frames, settings.playback);
+    const auto previous = animationSample(double(p.planned.frame) + model.offset,
+                                          frames, p.planned.playback);
+    const bool samePose = sample.first == previous.first &&
+                          sample.second == previous.second &&
+                          sample.blend == previous.blend;
+    b.compareRates[i] = front && compatible && samePose;
+    if (b.compareRates[i] && (sameView || model.mesh->linear)) {
+      b.models[i] = front;
+      b.reused[i] = true;
+      continue;
+    }
+    for (auto &snapshot : model.snapshots)
+      if (snapshot != front || !snapshot) {
+        if (!snapshot)
+          snapshot = std::make_shared<Impl::ModelBank>();
+        b.models[i] = snapshot;
+        break;
+      }
+    auto &m = *b.models[i];
+    if (m.wasRead)
+      check(cudaStreamWaitEvent(p.stream, m.read.event, 0));
+    if (m.wasAuxiliary)
+      check(cudaStreamWaitEvent(p.stream, m.auxiliary.event, 0));
+  }
+  if (p.havePlan && std::all_of(b.reused.begin(), b.reused.end(),
+                               [](bool reused) { return reused; })) {
+    // A held or wrapped clip can select exactly the already published poses.
+    // Preserve that publication instead of rebuilding an identical IAS.
+    p.planned = settings;
+    p.plannedView = view;
+    return changed;
+  }
+  b.totals.reserve(p.models.size());
+  b.gasHandles.reserve(p.models.size() * sizeof(CUdeviceptr), p.stream);
+  for (size_t i = 0; i < p.models.size(); ++i) {
+    auto &model = p.models[i];
+    auto &mesh = *model.mesh;
+    auto &m = *b.models[i];
+    const auto &t = mesh.topology;
+    if (b.reused[i]) {
+      b.totals.data[i] = m.total;
+      continue;
+    }
+    if (settings.sourceMaterials && !mesh.haveMaterials) {
+      mesh.materialSource = p.textures.load(mesh.mesh->materialTable);
+      mesh.materials.upload(mesh.materialSource, p.stream);
+      mesh.haveMaterials = true;
+    }
+    const auto sample = animationSample(double(settings.frame) + model.offset,
+        unsigned(mesh.mesh->frames.size()), settings.playback);
+    const auto &cache = model.corners;
+    const bool cached = !mesh.linear && cache && cache->valid && cache->samples.p &&
+        cache->sample.first == sample.first && cache->sample.second == sample.second &&
+        cache->sample.blend == sample.blend && cache->sourceMaterials == settings.sourceMaterials;
+    // Rate selection only needs cached endpoints. Reconstruct a held pose's
+    // refined points after selection, and only if its grid really changes.
+    // Linear topology has no selection dependency. Prepare an advancing raw
+    // pose before rays, retaining overlap rather than adding display latency.
+    if (mesh.linear || !cached)
+      p.evaluatePose(b, i, settings, !mesh.linear);
+    if (mesh.linear)
+      continue;
+    const auto faces = unsigned(t.faces.size());
+    m.rates.reserve(faces * sizeof(unsigned), p.stream);
+    m.counts.reserve(faces * sizeof(Counts), p.stream, &p.buildPool);
+    m.prefix.reserve(faces * sizeof(Counts), p.stream, &p.buildPool);
+    auto &transforms = m.transformUpload;
+    transforms.clear();
+    for (const auto &world : settings.placements)
+      for (const auto &local : model.transforms) {
+        const auto transform = compose(world, local);
+        transforms.insert(transforms.end(), transform.begin(), transform.end());
+      }
+    if (transforms.empty())
+      for (const auto &local : model.transforms)
+        transforms.insert(transforms.end(), local.begin(), local.end());
+    m.placementCount = unsigned(transforms.size() / 12);
+    m.transforms.upload(transforms, p.stream, &p.buildPool);
+  }
+  b.evaluateEnd.record(p.stream);
+  p.selection.bank = next;
+  p.selection.maxSbt = maxSbt;
+  p.selection.settings = settings;
+  p.selection.view = view;
+  p.selection.effective = settings.edgePixels;
+  p.selection.attempt = 0;
+  try {
+    p.queueSelection();
+  } catch (...) {
+    p.selection.bank = -1;
+    throw;
+  }
+  p.selection.submitMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+  if (deferBuild && !blocking)
+    return changed;
+  p.finishSelection(context);
+  if (blocking && p.pending >= 0) {
+    check(cudaEventSynchronize(p.banks[p.pending].done.event));
+    p.publish();
+    changed = true;
+  }
+  return changed;
+}
+void SurfaceRuntime::prepare(OptixDeviceContext context, unsigned maxSbt,
+                              const SurfaceSettings &settings, water::View view) {
+  auto &p = *impl;
+  // Never publish or replace bindings after rays have captured this frame's
+  // directory. Initial/binding changes were handled synchronously by update.
+  if (p.pending >= 0 || p.active < 0 || maxSbt != p.maxSbt ||
+      settings.sbt != p.planned.sbt ||
+      settings.sourceMaterials != p.planned.sourceMaterials)
+    return;
+  // Poll held poses, but do not turn animation into a growing display delay.
+  // An advancing pose keeps the existing single-frame build pipeline; a
+  // camera-only selection can retain the last complete cut until ready.
+  const bool advancing = p.selection.bank >= 0 &&
+      p.banks[p.selection.bank].poseGeneration != p.banks[p.active].poseGeneration;
+  p.finishSelection(context, advancing);
+}
+void SurfaceRuntime::rendered(cudaStream_t stream, bool auxiliary) {
+  auto &p = *impl;
+  if (p.active < 0)
+    return;
+  auto &b = p.banks[p.active];
+  if (auxiliary) {
+    b.auxiliary.record(stream);
+    b.wasAuxiliary = true;
+  } else {
+    b.read.record(stream);
+    b.wasRead = true;
+  }
+  for (const auto &model : b.models) {
+    if (auxiliary) {
+      model->auxiliary.record(stream);
+      model->wasAuxiliary = true;
+    } else {
+      model->read.record(stream);
+      model->wasRead = true;
+    }
+  }
+}
+OptixTraversableHandle SurfaceRuntime::handle() const {
+  return impl->active < 0 ? 0 : impl->banks[impl->active].handle;
+}
+unsigned SurfaceRuntime::depth() const {
+  return impl->active < 0 ? (impl->needsIAS() ? 2u : 1u)
+                          : (impl->banks[impl->active].isIAS ? 2u : 1u);
+}
+unsigned SurfaceRuntime::objectCount() const {
+  return unsigned(impl->models.size());
+}
+void SurfaceRuntime::setFirstSlot(unsigned slot) {
+  if (impl->active >= 0 || slot + impl->models.size() > MaxObjects)
+    throw std::runtime_error("Invalid Mega surface directory reassignment");
+  impl->firstSlot = slot;
+}
+const std::vector<Object> &SurfaceRuntime::objects() const {
+  static const std::vector<Object> empty;
+  return impl->active < 0 ? empty : impl->banks[impl->active].objects;
+}
+SurfaceStats SurfaceRuntime::statistics() const {
+  const auto &p = *impl;
+  auto s = p.active < 0 ? SurfaceStats{} : p.banks[p.active].stats;
+  s.pending = p.pending >= 0 || p.selection.bank >= 0;
+  s.evaluatedPoses = p.evaluatedPoses;
+  s.comparedFaces = p.comparedFaces;
+  s.changedFaces = p.changedFaces;
+  s.rebuiltClusters = p.rebuiltClusters;
+  if (p.active >= 0) {
+    const auto &front = p.banks[p.active];
+    for (const auto &model : p.models) {
+      const auto frames = unsigned(model.mesh->mesh->frames.size());
+      const auto a = animationSample(double(p.requestedFrame) + model.offset,
+                                      frames, p.requestedPlayback);
+      const auto b = animationSample(double(front.frame) + model.offset,
+                                      frames, front.playback);
+      if (a.first != b.first || a.second != b.second || a.blend != b.blend) {
+        s.poseAgeUpdates = unsigned(p.poseGeneration - front.poseGeneration);
+        break;
+      }
+    }
+  }
+  s.bytes = p.textures.bytes() + p.buildPositions.bytes + p.scratch.bytes + p.templateData.bytes +
+            p.templateHandles.bytes + p.templateArgs.bytes +
+            p.templateSizes.bytes + p.templateSizeArgs.bytes + p.rawIndices.bytes;
+  for (const auto &b : p.banks)
+    s.bytes += b.gasHandles.bytes + b.handleSources.bytes + b.instances.bytes +
+               b.instanceModels.bytes + b.ias.bytes + b.temp.bytes +
+               b.clasBuild.bytes() + b.triangleBuild.bytes() + b.gasBuild.bytes();
+  std::set<const MeshGPU *> seen;
+  for (const auto &model : p.models) {
+    if (model.corners)
+      s.bytes += model.corners->samples.bytes;
+    const auto &mesh = *model.mesh;
+    if (seen.insert(&mesh).second)
+      s.bytes += mesh.frames.bytes + mesh.faces.bytes + mesh.patches.bytes +
+                 mesh.nodes.bytes + mesh.indices.bytes + mesh.materials.bytes +
+                 mesh.quadrangulation.offsets.bytes +
+                 mesh.quadrangulation.indices.bytes +
+                 mesh.quadrangulation.weights.bytes +
+                 mesh.refinement.offsets.bytes + mesh.refinement.indices.bytes +
+                 mesh.refinement.weights.bytes;
+    for (const auto &m : model.snapshots)
+      if (m)
+        s.bytes += m->control.bytes + m->quad.bytes + m->refined.bytes +
+                   m->rates.bytes + m->counts.bytes + m->prefix.bytes +
+                   m->scan.bytes + m->transforms.bytes +
+                   m->storage.bytes + m->gasHandle.bytes;
+  }
+  return s;
+}
+} // namespace zeno::mega

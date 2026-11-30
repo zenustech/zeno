@@ -9,6 +9,7 @@
 #include "ClusterDevice.h"
 #include "ClusterMaterialDevice.h"
 #include "WaterDevice.h"
+#include "MegaSurfaceDevice.h"
 #include "PathSamplingLaunch.h"
 #include <zeno/types/LightObject.h>
 
@@ -223,6 +224,7 @@ struct Params
     unsigned int cluster_debug_view;
     zeno_cluster_device::MaterialLaunch cluster_materials;
     zeno_water_device::SceneLaunch water;
+    zeno_mega_surface::Launch megaSurfaces;
     zeno_path_sampling::Launch pathSampling;
 
     int usingHdrSky;
@@ -303,4 +305,5 @@ struct HitGroupData
     cudaTextureObject_t textures[32];
     unsigned long long vdb_grids[8];
     float vdb_max_v[8];
+    bool shadowClosestHit=false;
 };

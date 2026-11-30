@@ -17,6 +17,7 @@
 #include "SharcDevice.h"
 #include "ClusterMaterialShader.h"
 #include "WaterGeometry.h"
+#include "MegaSurfaceGeometry.h"
 #include "ShadingNormal.h"
 
 #include <OptiXToolkit/ShaderUtil/SelfIntersectionAvoidance.h>
@@ -65,7 +66,15 @@ extern "C" __global__ void __closesthit__shadow_opaque()
     prd->attanuation=make_float3(0.f);
 }
 
-extern "C" __global__ void __anyhit__shadow_cutout()
+template<bool ClosestHit> __forceinline__ __device__ void ignoreShadowIntersection(ShadowPRD* prd) {
+    if constexpr(ClosestHit)prd->resumeShadowT=optixGetRayTmax();
+    else optixIgnoreIntersection();
+}
+template<bool ClosestHit> __forceinline__ __device__ void stopShadowIntersection(ShadowPRD* prd) {
+    if constexpr(ClosestHit)prd->resumeShadowT=-1.f;
+    else optixTerminateRay();
+}
+template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
 {
     auto rt_data = (HitGroupData*)optixGetSbtDataPointer();
     auto dc_index = rt_data->dc_index;
@@ -77,7 +86,12 @@ extern "C" __global__ void __anyhit__shadow_cutout()
 #else
     constexpr bool waterHit=false;
 #endif
-#if defined(ZENO_WATER_ONLY)
+#if defined(ZENO_MEGA_SURFACE_ONLY)
+    constexpr bool megaSurfaceHit=true;
+#else
+    constexpr bool megaSurfaceHit=false;
+#endif
+#if defined(ZENO_WATER_ONLY) || defined(ZENO_MEGA_SURFACE_ONLY)
     if(false) {
 #elif defined(ZENO_CLAS_ONLY)
     if(true) {
@@ -87,9 +101,9 @@ extern "C" __global__ void __anyhit__shadow_cutout()
         if(params.cluster_materials.materials) {
             const float footprint=prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread;
             const float coverage=clusterMaterial::shadowCoverage(footprint);
-            if(coverage<=0.f||(coverage<1.f&&rnd(prd->seed)>=coverage)){optixIgnoreIntersection();return;}
+            if(coverage<=0.f||(coverage<1.f&&rnd(prd->seed)>=coverage)){ignoreShadowIntersection<ClosestHit>(prd);return;}
         }
-        prd->attanuation={};optixTerminateRay();return;
+        prd->attanuation={};stopShadowIntersection<ClosestHit>(prd);return;
     }
     bool opaque = rt_data->opacity == +1.0f;
     bool useomm = rt_data->opacity == -1.0f;
@@ -101,7 +115,7 @@ extern "C" __global__ void __anyhit__shadow_cutout()
     }
     if (skip) {
             prd->attanuation = {};
-            optixTerminateRay();
+            stopShadowIntersection<ClosestHit>(prd);
             return;
     }
 
@@ -162,7 +176,7 @@ extern "C" __global__ void __anyhit__shadow_cutout()
     const float3& v0 = _vertices_[0];
     const float3& v1 = _vertices_[1];
     const float3& v2 = _vertices_[2];
-    if(waterHit)optixGetTriangleVertexData(_vertices_);
+    if(waterHit || megaSurfaceHit)optixGetTriangleVertexData(_vertices_);
     else optixGetTriangleVertexData( gas, primIdx, sbtGASIndex, 0, _vertices_);
 
     float2 barys = optixGetTriangleBarycentrics();
@@ -174,7 +188,9 @@ extern "C" __global__ void __anyhit__shadow_cutout()
     wldNorm = normalize(wldNorm);
 
     attrs.barys2 = barys;
-    if(waterHit) {
+    if(megaSurfaceHit) {
+        megaSurfaceGeometry::attributes(attrs,proceduralUVs);
+    } else if(waterHit) {
         waterGeometry::attributes(attrs,proceduralUVs);
         if(dot(attrs.wldNorm,static_cast<float3>(attrs.N))<0.f){attrs.objNorm=-attrs.objNorm;attrs.wldNorm=-attrs.wldNorm;}
     }
@@ -188,19 +204,21 @@ extern "C" __global__ void __anyhit__shadow_cutout()
 #endif
 
     attrs.isShadowRay = true;
-    MatOutput mats = optixDirectCall<MatOutput, cudaTextureObject_t[], MatInput&>( dc_index, rt_data->textures, attrs );
+    MatOutput mats = megaSurfaceHit && megaSurfaceGeometry::sourceMaterial()?
+        megaSurfaceGeometry::evaluate(attrs,prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread):
+        optixDirectCall<MatOutput, cudaTextureObject_t[], MatInput&>( dc_index, rt_data->textures, attrs );
     shadingNorm = mats.nrm;
     shadingNorm = faceforward( shadingNorm, -ray_dir, shadingNorm );
 
     if(mats.shadowReceiver > 0.0f) {
-        optixIgnoreIntersection();
+        ignoreShadowIntersection<ClosestHit>(prd);
         return;
     }
 
     // Structured surface shadows use the bound material's transmission.
     // Refraction is handled by radiance rays.
     const float transmission=fminf(fmaxf(mats.specTrans,0.f),1.f)*(1.f-fminf(fmaxf(mats.metallic,0.f),1.f));
-    if(waterHit && transmission>0.f) {
+    if((waterHit || megaSurfaceHit) && transmission>0.f) {
         const float ior=fmaxf(mats.ior,1.e-4f);
         const float directionNormal=dot(normalize(ray_dir),attrs.wldNorm);
         const float cosine=fminf(1.f,fabsf(dot(normalize(ray_dir),static_cast<float3>(mats.nrm))));
@@ -211,8 +229,8 @@ extern "C" __global__ void __anyhit__shadow_cutout()
         const float alpha=fminf(fmaxf(mats.opacity,0.f),1.f);
         const vec3 through=vec3(alpha)+(1.f-alpha)*interfaceTransmission*clamp(mats.transColor,vec3(0.f),vec3(1.f));
         prd->attanuation*=through;
-        if(fmaxf(through.x,fmaxf(through.y,through.z))<=0.f)optixTerminateRay();
-        else optixIgnoreIntersection();
+        if(fmaxf(through.x,fmaxf(through.y,through.z))<=0.f)stopShadowIntersection<ClosestHit>(prd);
+        else ignoreShadowIntersection<ClosestHit>(prd);
         return;
     }
     
@@ -229,7 +247,7 @@ extern "C" __global__ void __anyhit__shadow_cutout()
     // Stochastic alpha test to get an alpha blend effect.
     if (opacity >0.99f) // No need to calculate an expensive random number if the test is going to fail anyway.
     {
-        optixIgnoreIntersection();
+        ignoreShadowIntersection<ClosestHit>(prd);
         return;
     }
     else
@@ -245,7 +263,7 @@ extern "C" __global__ void __anyhit__shadow_cutout()
         #endif
 
         if (p < skip){
-            optixIgnoreIntersection();
+            ignoreShadowIntersection<ClosestHit>(prd);
             return;
         }else{
           if(mats.isHair>0.5f)
@@ -253,17 +271,22 @@ extern "C" __global__ void __anyhit__shadow_cutout()
              vec3 extinction = exp( - DisneyBSDF::CalculateExtinction(mats.sssParam,1.0f) );
              if(p<min(min(extinction.x, extinction.y), extinction.z))
              {
-               optixIgnoreIntersection();
+               ignoreShadowIntersection<ClosestHit>(prd);
                return;
              }
           }
         }
 
         prd->attanuation = vec3(0);
-        optixTerminateRay();
+        stopShadowIntersection<ClosestHit>(prd);
         return;
     }
 }
+
+extern "C" __global__ void __anyhit__shadow_cutout(){evaluateShadowCutout<false>();}
+#if defined(ZENO_MEGA_SURFACE_ONLY)
+extern "C" __global__ void __closesthit__shadow_material(){evaluateShadowCutout<true>();}
+#endif
 
 static __inline__ __device__
 vec3 projectedBarycentricCoord(vec3 p, vec3 q, vec3 u, vec3 v)
@@ -303,7 +326,7 @@ vec3 FMA(vec3 a, vec3 b, vec3 c) {
 
 extern "C" __global__ void __closesthit__radiance()
 {
-#if defined(ZENO_WATER_ONLY)
+#if defined(ZENO_WATER_ONLY) || defined(ZENO_MEGA_SURFACE_ONLY)
     constexpr bool clusterHit=false;
 #elif defined(ZENO_CLAS_ONLY)
     constexpr bool clusterHit=true;
@@ -319,6 +342,15 @@ extern "C" __global__ void __closesthit__radiance()
     }
 #else
     constexpr bool waterHit=false;
+#endif
+#if defined(ZENO_MEGA_SURFACE_ONLY)
+    constexpr bool megaSurfaceHit=true;
+    if(params.cluster_debug_view && !prd->test_distance) {
+        const auto c=megaSurfaceGeometry::debug(params.cluster_debug_view);
+        prd->radiance=c;prd->tmp_albedo=c;prd->hit_type=DIFFUSE_HIT;prd->done=true;return;
+    }
+#else
+    constexpr bool megaSurfaceHit=false;
 #endif
     float clusterNormalOrientation=1.f;
     const auto feedback=params.cluster_feedback;
@@ -500,7 +532,7 @@ extern "C" __global__ void __closesthit__radiance()
     const float3& v0 = _vertices_[0];
     const float3& v1 = _vertices_[1];
     const float3& v2 = _vertices_[2];
-    if(clusterHit || waterHit) optixGetTriangleVertexData(_vertices_);
+    if(clusterHit || waterHit || megaSurfaceHit) optixGetTriangleVertexData(_vertices_);
     else optixGetTriangleVertexData(gas, primIdx, sbtGASIndex, 0, _vertices_);
 
     const float2 barys = optixGetTriangleBarycentrics();
@@ -541,6 +573,9 @@ extern "C" __global__ void __closesthit__radiance()
             attrs.N = -attrs.N;
         }
         attrs.T={};
+    } else if(megaSurfaceHit) {
+        megaSurfaceGeometry::attributes(attrs,proceduralUVs);
+        if(dot(attrs.wldNorm,static_cast<float3>(attrs.N))<0.f){attrs.objNorm=-attrs.objNorm;attrs.wldNorm=-attrs.wldNorm;}
     } else if(waterHit) {
         waterGeometry::attributes(attrs,proceduralUVs);
         if(dot(attrs.wldNorm,static_cast<float3>(attrs.N))<0.f){attrs.objNorm=-attrs.objNorm;attrs.wldNorm=-attrs.wldNorm;}
@@ -598,6 +633,8 @@ extern "C" __global__ void __closesthit__radiance()
         if(params.cluster_materials.materials)
             mats=clusterMaterial::evaluate(attrs,prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread,
                 prd->depth==0?&prd->primaryTextureMissing:nullptr,clusterNormalOrientation);
+    } else if(megaSurfaceHit && megaSurfaceGeometry::sourceMaterial()) {
+        mats=megaSurfaceGeometry::evaluate(attrs,prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread);
     } else {
         mats=optixDirectCall<MatOutput, cudaTextureObject_t[], MatInput&>(rt_data->dc_index,rt_data->textures,attrs);
     }
@@ -667,7 +704,9 @@ extern "C" __global__ void __closesthit__radiance()
         auto barys3 = vec3(1-barys.x-barys.y, barys.x, barys.y);
         float c = geoNormalFlipped?-1.0f:1.0f;
         float3 n0,n1,n2;
-        if(waterHit) {
+        if(megaSurfaceHit) {
+            megaSurfaceGeometry::normals(n0,n1,n2);
+        } else if(waterHit) {
             n0=waterGeometry::normal(v0);n1=waterGeometry::normal(v1);n2=waterGeometry::normal(v2);
         } else {
             let gas_ptr = (void**)optixGetGASPointerFromHandle(gas);
@@ -834,7 +873,7 @@ extern "C" __global__ void __closesthit__radiance()
     float3 B = attrs.B;
     float3 N = shadingNorm;
 
-    if(clusterHit) {
+    if(clusterHit || megaSurfaceHit) {
         // Normal mapping and the grazing correction change N. Project the
         // authored tangent onto that final normal so world/local BSDF
         // transforms remain inverses, retaining mirrored UV handedness.

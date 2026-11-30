@@ -545,6 +545,40 @@ void ZsgReader::_parseBySocketKeys(const QString& id, const rapidjson::Value& ob
 
 void ZsgReader::_parseInputs(const QString& id, const QString& nodeName, const NODE_DESCS& legacyDescs, const rapidjson::Value& inputs, IAcceptor* pAcceptor)
 {
+    if (nodeName == "MegaGeometryAsset" &&
+        (inputs.HasMember("frame") || inputs.HasMember("frameRate") || inputs.HasMember("loop")))
+    {
+        // Migrate before the current descriptor discards obsolete sockets.
+        // Preserve connected animation drivers as well as constant defaults.
+        rapidjson::Document migrated;
+        migrated.CopyFrom(inputs, migrated.GetAllocator());
+        auto& allocator = migrated.GetAllocator();
+        for (const auto& names : {std::make_pair("frame", "frameOffset"),
+                                  std::make_pair("frameRate", "sourceFps"),
+                                  std::make_pair("loop", "playback")})
+        {
+            auto it = migrated.FindMember(names.first);
+            if (it == migrated.MemberEnd()) continue;
+            if (migrated.HasMember(names.second)) { migrated.RemoveMember(it); continue; }
+            if (std::string(names.first) == "loop")
+            {
+                auto& socket = it->value;
+                auto* value = socket.IsObject() && socket.HasMember("default-value")
+                    ? &socket["default-value"] : socket.IsArray() && socket.Size() == 3 ? &socket[2] : nullptr;
+                if (value && value->IsBool())
+                    value->SetString(value->GetBool() ? "Loop" : "Hold", allocator);
+                if (socket.IsObject())
+                {
+                    if (socket.HasMember("type")) socket["type"].SetString("enum Hold Loop PingPong", allocator);
+                    // Retain the enum control supplied by the new descriptor.
+                    socket.RemoveMember("control");
+                }
+            }
+            it->name.SetString(names.second, allocator);
+        }
+        _parseInputs(id, nodeName, legacyDescs, migrated, pAcceptor);
+        return;
+    }
     for (const auto& inObj : inputs.GetObject())
     {
         const QString& inSock = inObj.name.GetString();

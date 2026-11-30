@@ -1,0 +1,267 @@
+#include "MegaSurface.h"
+#include "MegaSurfaceResources.h"
+#include <algorithm>
+#include <array>
+#include <cstring>
+#include <map>
+#include <set>
+
+namespace zeno::mega {
+using namespace surface;
+struct SurfaceScene::Impl {
+  struct Source {
+    std::unique_ptr<SurfaceRuntime> runtime;
+    std::string path;
+    bool subdivision = true, visible = false;
+    std::vector<InstancePlacement> instances;
+    unsigned slot = 0, count = 0;
+    uint64_t nativeVersion = 0, version = 0;
+  };
+  std::map<std::string, Source> sources;
+  std::array<bool, zeno_mega_surface::MaxObjects> used{};
+  std::vector<SurfacePublication> publications;
+  std::vector<zeno_mega_surface::Object> directory;
+  Buffer device;
+  Pinned<zeno_mega_surface::Object> upload;
+  Event copied, read, auxiliary;
+  bool copyPending = false, wasRead = false, wasAuxiliary = false;
+  uint64_t version = 0;
+  SurfaceStats stats;
+  std::vector<SceneSurface> requested;
+  water::View requestedView{};
+  unsigned requestedMaxSbt = 0;
+  bool deferred = false;
+  ~Impl() {
+    sources.clear();
+    if (copyPending)
+      cudaEventSynchronize(copied.event);
+  }
+  unsigned allocate(unsigned count) {
+    for (unsigned i = 0; i + count <= used.size(); ++i) {
+      if (std::none_of(used.begin() + i, used.begin() + i + count,
+                       [](bool v) { return v; })) {
+        std::fill(used.begin() + i, used.begin() + i + count, true);
+        return i;
+      }
+    }
+    throw std::runtime_error("Too many Mega surface objects");
+  }
+  void release(Source &source) {
+    std::fill(used.begin() + source.slot,
+              used.begin() + source.slot + source.count, false);
+    source.runtime.reset();
+    source.count = 0;
+  }
+};
+SurfaceScene::SurfaceScene() : impl(std::make_unique<Impl>()) {}
+SurfaceScene::~SurfaceScene() = default;
+bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
+                          const std::vector<SceneSurface> &settings,
+                          water::View view, bool interactive, bool deferBuild) {
+  auto &p = *impl;
+  p.deferred = interactive && deferBuild;
+  if (p.deferred) {
+    p.requested = settings;
+    p.requestedView = view;
+    p.requestedMaxSbt = maxSbt;
+  } else {
+    p.requested.clear();
+  }
+  bool changed = false;
+  std::set<std::string> keys;
+  for (const auto &s : settings)
+    if (!keys.insert(s.key).second)
+      throw std::runtime_error("Duplicate Mega surface object name");
+  for (auto it = p.sources.begin(); it != p.sources.end();)
+    if (!keys.count(it->first)) {
+      p.release(it->second);
+      it = p.sources.erase(it);
+      changed = true;
+    } else
+      ++it;
+  SurfaceStats stats{};
+  struct Work {
+    const SceneSurface *input;
+    uint64_t cost;
+  };
+  std::vector<Work> work;
+  bool measured = true;
+  for (const auto &input : settings) {
+    uint64_t cost = 0;
+    if (input.visible) {
+      const auto source = p.sources.find(input.key);
+      if (source == p.sources.end() || !source->second.runtime ||
+          source->second.path != input.settings.source ||
+          source->second.subdivision != input.settings.subdivision ||
+          !sameInstancePoses(source->second.instances, input.settings.instances)) {
+        measured = false;
+      } else {
+        const auto previous = source->second.runtime->statistics();
+        measured &= previous.clusters != 0;
+        cost = uint64_t(previous.triangles) + previous.clusters;
+      }
+    }
+    work.push_back({&input, cost});
+  }
+  if (measured) {
+    // Each source reads back selection counts before queuing tessellation.
+    // Submit the largest build last so later, tiny selections do not wait
+    // behind its GPU work. Keep authored initialization/slot order intact.
+    std::stable_sort(work.begin(), work.end(),
+                     [](const Work &a, const Work &b) { return a.cost < b.cost; });
+  }
+  for (const auto &item : work) {
+    const auto &input = *item.input;
+    auto &source = p.sources[input.key];
+    bool sourceChanged = source.visible != input.visible;
+    if (source.runtime && (source.path != input.settings.source ||
+                           source.subdivision != input.settings.subdivision ||
+                           !sameInstancePoses(source.instances, input.settings.instances))) {
+      p.release(source);
+      sourceChanged = true;
+    }
+    if (!source.runtime && input.visible) {
+      auto runtime = std::make_unique<SurfaceRuntime>(
+          input.settings.source, input.settings.subdivision, 0, input.settings.instances);
+      const auto count = runtime->objectCount();
+      source.slot = p.allocate(count);
+      runtime->setFirstSlot(source.slot);
+      source.count = count;
+      source.runtime = std::move(runtime);
+      source.path = input.settings.source;
+      source.subdivision = input.settings.subdivision;
+      sourceChanged = true;
+    }
+    source.visible = input.visible;
+    source.instances = input.settings.instances;
+    if (input.visible) {
+      source.runtime->update(context, maxSbt, input.settings, view,
+                             interactive, p.deferred);
+      const auto s = source.runtime->statistics();
+      sourceChanged |= s.version != source.nativeVersion;
+      source.nativeVersion = s.version;
+      stats.objects += s.objects;
+      stats.clusters += s.clusters;
+      stats.triangles += s.triangles;
+      stats.maxSegments = std::max(stats.maxSegments, s.maxSegments);
+      stats.pending |= s.pending;
+      stats.qualityLimited |= s.qualityLimited;
+      stats.evaluateMs += s.evaluateMs;
+      stats.selectMs += s.selectMs;
+      stats.tessellateMs += s.tessellateMs;
+      stats.clasMs += s.clasMs;
+      stats.gasMs += s.gasMs;
+      stats.iasMs += s.iasMs;
+      stats.submitMs += s.submitMs;
+      stats.evaluatedPoses += s.evaluatedPoses;
+      stats.comparedFaces += s.comparedFaces;
+      stats.changedFaces += s.changedFaces;
+      stats.rebuiltClusters += s.rebuiltClusters;
+      stats.poseAgeUpdates = std::max(stats.poseAgeUpdates, s.poseAgeUpdates);
+      stats.publicationAgeUpdates = std::max(stats.publicationAgeUpdates, s.publicationAgeUpdates);
+    }
+    if (source.runtime)
+      stats.bytes += source.runtime->statistics().bytes;
+    if (sourceChanged) {
+      source.version = ++p.version;
+      changed = true;
+    }
+  }
+  std::vector<zeno_mega_surface::Object> directory;
+  p.publications.clear();
+  for (const auto &[key, source] : p.sources) {
+    if (source.visible && source.runtime) {
+      if (directory.size() < source.slot + source.count)
+        directory.resize(source.slot + source.count);
+      const auto &objects = source.runtime->objects();
+      std::copy(objects.begin(), objects.end(),
+                directory.begin() + source.slot);
+    }
+    p.publications.push_back(
+        {key, source.visible && source.runtime ? source.runtime->handle() : 0,
+         source.version, source.runtime ? source.runtime->depth() : 0});
+  }
+  const auto equal = [](const auto &a, const auto &b) {
+    return a.clusters == b.clusters && a.vertices == b.vertices &&
+           a.faces == b.faces && a.rates == b.rates && a.materials == b.materials &&
+           a.clusterCount == b.clusterCount &&
+           a.materialCount == b.materialCount &&
+           a.sourceMaterials == b.sourceMaterials;
+  };
+  if (directory.size() != p.directory.size() ||
+      !std::equal(directory.begin(), directory.end(), p.directory.begin(),
+                  equal)) {
+    if (p.wasRead)
+      check(cudaStreamWaitEvent(0, p.read.event, 0));
+    if (p.wasAuxiliary)
+      check(cudaStreamWaitEvent(0, p.auxiliary.event, 0));
+    if (p.copyPending)
+      check(cudaEventSynchronize(p.copied.event));
+    p.upload.reserve(directory.size());
+    std::copy(directory.begin(), directory.end(), p.upload.data);
+    p.device.reserve(directory.size() * sizeof(directory[0]), 0);
+    if (!directory.empty())
+      check(cudaMemcpyAsync(ptr<void>(p.device.p), p.upload.data,
+                            directory.size() * sizeof(directory[0]),
+                            cudaMemcpyHostToDevice, 0));
+    p.copied.record(0);
+    p.copyPending = true;
+    p.directory = std::move(directory);
+  }
+  stats.version = p.version;
+  p.stats = stats;
+  return changed;
+}
+void SurfaceScene::prepare(OptixDeviceContext context) {
+  auto &p = *impl;
+  if (!p.deferred)
+    return;
+  std::vector<const SceneSurface *> work;
+  for (const auto &input : p.requested) {
+    const auto source = p.sources.find(input.key);
+    if (input.visible && source != p.sources.end() && source->second.runtime)
+      work.push_back(&input);
+  }
+  std::stable_sort(work.begin(), work.end(), [&](const auto *a, const auto *b) {
+    const auto left = p.sources.at(a->key).runtime->statistics();
+    const auto right = p.sources.at(b->key).runtime->statistics();
+    return uint64_t(left.triangles) + left.clusters <
+           uint64_t(right.triangles) + right.clusters;
+  });
+  for (const auto *input : work)
+    p.sources.at(input->key).runtime->prepare(
+        context, p.requestedMaxSbt, input->settings, p.requestedView);
+  p.stats.pending = false;
+  p.stats.evaluatedPoses = p.stats.comparedFaces = p.stats.changedFaces = p.stats.rebuiltClusters = 0;
+  for (const auto &[key, source] : p.sources)
+    if (source.visible && source.runtime) {
+      const auto s = source.runtime->statistics();
+      p.stats.pending |= s.pending;
+      p.stats.evaluatedPoses += s.evaluatedPoses;
+      p.stats.comparedFaces += s.comparedFaces;
+      p.stats.changedFaces += s.changedFaces;
+      p.stats.rebuiltClusters += s.rebuiltClusters;
+    }
+}
+void SurfaceScene::rendered(cudaStream_t stream, bool auxiliary) {
+  auto &p = *impl;
+  for (auto &item : p.sources)
+    if (item.second.visible && item.second.runtime)
+      item.second.runtime->rendered(stream, auxiliary);
+  if (auxiliary) {
+    p.auxiliary.record(stream);
+    p.wasAuxiliary = true;
+  } else {
+    p.read.record(stream);
+    p.wasRead = true;
+  }
+}
+zeno_mega_surface::Launch SurfaceScene::launch() const {
+  return {ptr<zeno_mega_surface::Object>(impl->device.p),
+          unsigned(impl->directory.size())};
+}
+const std::vector<SurfacePublication> &SurfaceScene::publications() const {
+  return impl->publications;
+}
+SurfaceStats SurfaceScene::statistics() const { return impl->stats; }
+} // namespace zeno::mega

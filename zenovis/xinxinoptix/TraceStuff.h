@@ -103,6 +103,7 @@ struct ShadowPRD : CommonPRD {
 
     float3 ShadowNormal;
     float textureConeWidth=0.f,textureConeSpread=0.f;
+    float resumeShadowT=-1.f;
 };
 
 enum class RadianceCacheEvent : uint8_t {
@@ -353,6 +354,24 @@ static __forceinline__ __device__ void traceOcclusion(
     if(!handle) {
         optixMakeMissHitObject(RAY_TYPE_OCCLUSION,ray_origin,ray_direction,tmin,tmax,0.f,flags);
         optixInvoke(u0,u1);return;
+    }
+
+    if(params.megaSurfaces.count) {
+        auto* shadow=static_cast<ShadowPRD*>(prd);
+        while(tmin<tmax) {
+            optixTraverse(handle,ray_origin,ray_direction,tmin,tmax,0.f,mask,
+                OPTIX_RAY_FLAG_DISABLE_ANYHIT,RAY_TYPE_OCCLUSION,RAY_TYPE_COUNT,RAY_TYPE_OCCLUSION,u0,u1);
+            if(optixHitObjectIsMiss()){optixInvoke(u0,u1);return;}
+            const auto* data=reinterpret_cast<const HitGroupData*>(optixHitObjectGetSbtDataPointer());
+            // Other geometry retains its established any-hit implementation.
+            if(!data->shadowClosestHit)break;
+            shadow->resumeShadowT=-1.f;
+            optixInvoke(u0,u1);
+            if(shadow->resumeShadowT<0.f)return;
+            const float next=nextafterf(shadow->resumeShadowT,tmax);
+            if(!(next>tmin)||!(next<tmax))return;
+            tmin=next;
+        }
     }
 
     optixTrace( handle,

@@ -28,6 +28,7 @@ bool ObjectsManager::load_objects(std::map<std::string, std::shared_ptr<zeno::IO
         if(type=="SceneTree" || type=="DeletedSceneDescriptor")return SceneChanges::Metadata;
         if(type=="SceneDescriptor")return SceneChanges::Hierarchy;
         if(type=="WaterSurface")return SceneChanges::Water;
+        if(type=="MegaGeometrySurface")return SceneChanges::MegaSurface;
         if(type=="ClusterAsset")return SceneChanges::Asset;
         return SceneChanges::Geometry;
     };

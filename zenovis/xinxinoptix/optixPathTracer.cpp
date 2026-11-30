@@ -519,6 +519,7 @@ static bool launchSharcUpdate(PathTracerState& state)
         update_height,
         1));
     if(defaultScene.water)defaultScene.water->rendered(nullptr,true);
+    if(defaultScene.megaSurfaces)defaultScene.megaSurfaces->rendered(nullptr,true);
 
     SharcResolveSettings settings = {};
     settings.camera_position[0] = state.params.cam.eye.x;
@@ -800,6 +801,7 @@ static void createSBT( PathTracerState& state, bool raygen=false)
                 }
                 rec.data.causticReceiver = json.value("causticReceiver", false);
                 rec.data.causticCaster = json.value("causticCaster", false);
+                rec.data.shadowClosestHit = json.value("shadowClosestHit",false);
 
                 auto hasomm = json.contains("omm");
                 auto& jomm = hasomm? json["omm"] : nlohmann::json();
@@ -1764,8 +1766,10 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
 
             OptixUtil::raygen_config = std::tuple {false, false};
             OptixUtil::createRenderGroups(OptixUtil::context, OptixUtil::raygen_module);
+        });
 
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
+        OptixUtil::_compile_group.run([&] () {
             const std::vector<std::string> sharc_update_macros {
                 "--define-macro=__AOV__=0",
                 "--define-macro=DENOISE=0",
@@ -1783,20 +1787,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             OptixUtil::createSharcUpdateRaygenGroup(
                 OptixUtil::context,
                 OptixUtil::sharc_update_raygen_module);
-#endif
         });
-
-        if (requireTriangObj) {
-
-            OptixUtil::_compile_group.run([&] () {
-                auto shader_string = sutil::lookupIncFile("DeflMatShader.cu"); 
-                auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
-
-                std::vector<std::string> macros = {"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=0"};
-                shaderCore->loadProgram(0, macros);
-                storeShaderCore(ShaderCoreKey{"DeflMatShader.cu", ShaderMark::Mesh}, shaderCore);
-            });    
-        }
+#endif
 
         if (requireSphereObj) {
 
@@ -1855,6 +1847,19 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         
     } // refresh
 
+    const auto triangleKey=ShaderCoreKey{"DeflMatShader.cu",ShaderMark::Mesh};
+    const bool requireTriangleShader=requireTriangObj && std::any_of(shaders.begin(),shaders.end(),[](const auto& shader) {
+        return shader->filename=="DeflMatShader.cu" && shader->mark==ShaderMark::Mesh;
+    });
+    if(requireTriangleShader && (refresh || !findShaderCore(triangleKey))) {
+        OptixUtil::_compile_group.run([triangleKey] {
+            auto core=std::make_shared<OptixUtil::OptixShaderCore>(sutil::lookupIncFile("DeflMatShader.cu"),"__closesthit__radiance","__anyhit__shadow_cutout");
+            if(!core->loadProgram(0,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}))
+                throw std::runtime_error("Triangle hit program failed to compile");
+            storeShaderCore(triangleKey,core);
+        });
+    }
+
     const auto clusterKey=ShaderCoreKey{"ClusterMatShader.cu",ShaderMark::Mesh};
     const bool requireClusterShader=std::any_of(shaders.begin(),shaders.end(),[](const auto& shader){return shader->filename=="ClusterMatShader.cu";});
     if(requireClusterShader && (refresh || !findShaderCore(clusterKey))) {
@@ -1873,6 +1878,17 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             if(!core->loadProgram(6,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}))
                 throw std::runtime_error("Water hit program failed to compile");
             storeShaderCore(waterKey,core);
+        });
+    }
+    const auto megaSurfaceKey=ShaderCoreKey{"MegaSurfaceHitShader.cu",ShaderMark::Mesh};
+    const bool requireMegaSurfaceShader=std::any_of(shaders.begin(),shaders.end(),[](const auto& shader){return shader->filename=="MegaSurfaceHitShader.cu";});
+    if(requireMegaSurfaceShader && (refresh || !findShaderCore(megaSurfaceKey))) {
+        OptixUtil::_compile_group.run([megaSurfaceKey] {
+            auto core=std::make_shared<OptixUtil::OptixShaderCore>(sutil::lookupIncFile("MegaSurfaceHitShader.cu"),"__closesthit__radiance","__anyhit__shadow_cutout");
+            core->materialOcclusionClosestHit=true;
+            if(!core->loadProgram(7,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}))
+                throw std::runtime_error("Mega surface hit program failed to compile");
+            storeShaderCore(megaSurfaceKey,core);
         });
     }
     if (requireTriangLight && (refresh || !findShaderCore(ShaderCoreKey{"Light.cu", ShaderMark::Mesh}))) {
@@ -2508,7 +2524,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     }
     state.params.needAOV = enable_output_aov;
     const auto& runtimeOptions=zeno::getSession().userData();
-    const unsigned int debugView=(defaultScene.clusterAsset || !defaultScene.waterSettings.empty())?
+    const unsigned int debugView=(defaultScene.clusterAsset || !defaultScene.waterSettings.empty() || !defaultScene.megaSurfaceSettings.empty())?
         std::clamp(runtimeOptions.get2<int>("optix-clas-debug-view",0),0,7):0;
     // Denoising mixes cluster IDs, coverage and signed normal colors.
     if(debugView)denoise=false;
@@ -2545,7 +2561,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         output_buffer_type==sutil::CUDAOutputBufferType::CUDA_DEVICE &&
         (!state.params.click_dirty||(asyncClusterPicking&&!runtimeOptions.get2<bool>("optix-sharc",true))) &&
         (!runtimeOptions.get2<bool>("optix-sharc",true)||asyncSharcRays) &&
-        (useClusterViewTransform() || !defaultScene.waterSettings.empty() ||
+        (useClusterViewTransform() || !defaultScene.waterSettings.empty() || !defaultScene.megaSurfaceSettings.empty() ||
             (defaultScene.clusterAsset && defaultScene.candidates.empty()))?state.stream.handle:nullptr;
     output_buffer_o->setStream(renderStream);
     if(renderStream) {
@@ -2564,10 +2580,17 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     }
     state.keep_cluster_history = keepHistory;
     state.cluster_history_limit = historyLimit;
+    OptixUtil::maintainAllocatorBudgets(defaultScene.clusterAsset.get());
     const uint64_t previousCut = defaultScene.clusterAsset ? defaultScene.clusterAsset->stats().cutVersion : 0;
     const bool clusterChanged=defaultScene.updateClusters(state.params,interactive,
-        {runtimeOptions.get2<bool>("optix-clas-adaptive-lod",true),runtimeOptions.get2<float>("optix-clas-pixel-error",0.f)});
+        {runtimeOptions.get2<bool>("optix-clas-adaptive-lod",true),runtimeOptions.get2<float>("optix-clas-pixel-error",0.f),
+         interactive ? zeno::gpu_memory::rendererMemoryPressure.load(std::memory_order_relaxed) : 0.f});
     const bool waterChanged=defaultScene.updateWater(state.params,interactive);
+    // Queue selection before rays, then finish the disjoint back bank after
+    // submission. Only the next pre-render update may publish that bank.
+    const bool deferMegaSurfaces=interactive && renderStream;
+    const bool megaSurfaceChanged=defaultScene.updateMegaSurfaces(state.params,interactive,deferMegaSurfaces);
+    state.params.megaSurfaces=defaultScene.megaSurfaces?defaultScene.megaSurfaces->launch():zeno_mega_surface::Launch{};
     if(defaultScene.consumeStreamPlacementChanges()) {
         state.params.subframe_index=0;state.params.history_samples=0;
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
@@ -2575,11 +2598,13 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
 #endif
     }
     state.params.water=defaultScene.water?defaultScene.water->launch():zeno_water_device::SceneLaunch{};
-    if(waterChanged) {
+    if(waterChanged || megaSurfaceChanged) {
         state.params.subframe_index=0;state.params.history_samples=0;
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
         state.sharc_reset_pending=true;
 #endif
+    }
+    if(waterChanged) {
         const auto s=defaultScene.water->statistics();
         zeno::log_info("Water: {} clusters, {} triangles, depth {}..{}, tessellation={} ms, submit={} ms, FFT={} ms, CLAS={} ms, GAS={} ms, memory={} MiB, edge={} px{}",
             s.clusters,s.triangles,s.minDepth,s.maxDepth,s.tessellationMs,s.submitMs,s.fftMs,s.clasMs,s.gasMs,double(s.bytes)/1048576.,s.effectiveEdgePixels,s.qualityLimited?" (budget limited)":"");
@@ -2598,7 +2623,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     const double clusterSubmitWaitMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-clusterSubmitStart).count();
     // Select the completed CLAS scene before uploading camera-relative root
     // transforms. A moving frame needs one root update, even when both change.
-    if(viewMoving || clusterChanged || waterChanged || defaultScene.clusterRootDirty || defaultScene.waterRootDirty || useClusterViewTransform())updateRootIAS();
+    if(viewMoving || clusterChanged || waterChanged || megaSurfaceChanged || defaultScene.clusterRootDirty || defaultScene.waterRootDirty || defaultScene.megaSurfaceRootDirty || useClusterViewTransform())updateRootIAS();
     // Logical hierarchy edits can change depth without a CLAS/water update.
     // The pipeline cache makes an unchanged depth/program set a no-op.
     OptixUtil::createPipeline(defaultScene.maxNodeDepth,false);
@@ -2792,11 +2817,11 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
                 "ZENO_CLAS_HOST_GEOMETRY_MIB","ZENO_CLAS_TEXTURE_INLINE_BATCH","ZENO_CLAS_TEXTURE_UPLOAD_PRIORITY","ZENO_CLAS_TEXTURE_RECLAIM_CREDITS",
                 "ZENO_CLAS_TEXTURE_MAP_BATCH_SIZE","ZENO_CLAS_TEXTURE_SCHEDULER","ZENO_CLAS_TEXTURE_CACHE","ZENO_CLAS_TEXTURE_PRIMARY_PRIORITY",
                 "ZENO_CLAS_TEXTURE_LOOKAHEAD","ZENO_CLAS_TEXTURE_RETENTION","ZENO_CLAS_ASYNC_RAYS","ZENO_CLAS_ASYNC_SHARC",
-                "ZENO_CLAS_TEXTURE_DELIVERY","ZENO_CLAS_TEXTURE_MIN_MIP","ZENO_CLAS_TEXTURE_MATERIAL_SETS","ZENO_CLAS_TEXTURE_BUDGET_GOVERNOR",
+                "ZENO_CLAS_TEXTURE_DELIVERY","ZENO_CLAS_TEXTURE_MIN_MIP","ZENO_CLAS_TEXTURE_MATERIAL_SETS","ZENO_CLAS_TEXTURE_BUDGET_GOVERNOR","ZENO_CLAS_TEXTURE_TEST_PRESSURE_FRAMES",
                 "ZENO_CLAS_HOST_TILES","ZENO_CLAS_TEXTURE_DENSE_COARSE","ZENO_CLAS_OPAQUE_SHADOWS","ZENO_CLAS_TEXTURE_REUSE_VERTICES",
                 "ZENO_CLAS_TEXTURE_EVENT_REUSE","ZENO_CLAS_TEXTURE_COARSE_SIDE","ZENO_CLAS_TEXTURE_MISSING_BUCKETS","ZENO_CLAS_ASYNC_PICK","ZENO_OPTIX_VALIDATE",
                 "ZENO_CLAS_TEXTURE_GPU_INFLIGHT","ZENO_CLAS_TEXTURE_SUBMIT_WINDOW_MS","ZENO_OPTIX_READBACK_STREAM_FENCE",
-                "ZENO_CLAS_TEXTURE_SYNC_EVENT_TIMING","ZENO_CLAS_GPU_TIMING","CUDA_MODULE_LOADING","CUDA_MODULE_DATA_LOADING","ZENO_CLAS_PAGE_REUSE","ZENO_CLAS_BACKGROUND_EVENT_QUERY","ZENO_OPTIX_READBACK_QUERY","ZENO_CLAS_BATCH_PICK_READBACK","ZENO_CLAS_TEXTURE_NONBLOCKING_MAP_CREDITS","ZENO_CLAS_RESIDENCY_CACHE_MIB"}) {
+                "ZENO_CLAS_TEXTURE_SYNC_EVENT_TIMING","ZENO_CLAS_GPU_TIMING","CUDA_MODULE_LOADING","CUDA_MODULE_DATA_LOADING","ZENO_OPTIX_HITCH_PROBE","ZENO_CLAS_PAGE_REUSE","ZENO_CLAS_BACKGROUND_EVENT_QUERY","ZENO_OPTIX_READBACK_QUERY","ZENO_CLAS_BATCH_PICK_READBACK","ZENO_CLAS_TEXTURE_NONBLOCKING_MAP_CREDITS","ZENO_OPTIX_POST_READY_SYNC","ZENO_CLAS_RESIDENCY_CACHE_MIB"}) {
                 const char* value=std::getenv(key);meta["environment"][key]=value?nlohmann::json(value):nlohmann::json(nullptr);
             }
             CUmoduleLoadingMode loadingMode{};
@@ -2924,6 +2949,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         CUDA_CHECK(cudaStreamWaitEvent(nullptr,state.render_complete.event,0));
     }
     if(defaultScene.water)defaultScene.water->rendered(renderStream);
+    if(defaultScene.megaSurfaces)defaultScene.megaSurfaces->rendered(renderStream);
     }
     if(hostTimings)displaySubmitMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-displaySubmitStart).count();
     if(profile)submitCpuMs+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-submitStart).count();
@@ -2949,6 +2975,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     // another stream and disjoint back-scene storage, so the preparation
     // worker can submit its next phase while this frame is tracing.
     if(clusterSubmission.owns_lock())clusterSubmission.unlock();
+    if(deferMegaSurfaces)defaultScene.prepareMegaSurfaces();
     float traceMs=0;
     if(profile){
         if(!traceEndRecorded)CUDA_CHECK(cudaEventRecord(traceEnd,renderStream));
@@ -2979,6 +3006,8 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         if(recordCamera&&viewportReadbackMs>=60.&&readbackStats.queries)zeno::log_info(
             "OptiX readback query details: phase={}, queries={}, longest query={} ms, longest pause={} ms",
             runtimeOptions.get2<int>("optix-test-phase",-1),readbackStats.queries,readbackStats.maxQueryMs,readbackStats.maxPauseMs);
+        if(recordCamera&&viewportReadbackMs>=60.&&std::getenv("ZENO_OPTIX_HITCH_RESOURCE_CHECKPOINTS"))
+            zeno::getSession().userData().set2("optix-test-resource-checkpoint",std::string("readback-hitch-")+std::to_string(runtimeOptions.get2<int>("optix-test-phase",-1)));
     }
     if(profile) {
         // Output completion already fences tracing. Reuse timer events and
@@ -3060,6 +3089,8 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
             const auto pickMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-pickStart).count();
             if(pickMs>=20.)zeno::log_info("OptiX recorded picking hitch: phase={}, total={} ms, copy={} ms, callback={} ms",
                 runtimeOptions.get2<int>("optix-test-phase",-1),pickMs,pickCopyMs,std::max(0.,pickMs-pickCopyMs));
+            if(pickMs>=20.&&std::getenv("ZENO_OPTIX_HITCH_RESOURCE_CHECKPOINTS"))
+                zeno::getSession().userData().set2("optix-test-resource-checkpoint",std::string("pick-hitch-")+std::to_string(runtimeOptions.get2<int>("optix-test-phase",-1)));
         }
     }
 
@@ -3110,17 +3141,6 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         CUDA_CHECK(cudaMemGetInfo(&freeBytes, &totalBytes));
         zeno::log_info("[viewport resources] label={}, gpuUsed={}, gpuTotal={}",
             runtimeOptions.get2<std::string>("optix-test-resource-checkpoint"), totalBytes-freeBytes, totalBytes);
-        int device{};cudaMemPool_t pool{};uint64_t reserved{},used{},threshold{};
-        CUDA_CHECK(cudaGetDevice(&device));CUDA_CHECK(cudaDeviceGetDefaultMemPool(&pool,device));
-        CUDA_CHECK(cudaMemPoolGetAttribute(pool,cudaMemPoolAttrReservedMemCurrent,&reserved));
-        CUDA_CHECK(cudaMemPoolGetAttribute(pool,cudaMemPoolAttrUsedMemCurrent,&used));
-        CUDA_CHECK(cudaMemPoolGetAttribute(pool,cudaMemPoolAttrReleaseThreshold,&threshold));
-        zeno::log_info("[viewport allocator] asyncReserved={}, asyncUsed={}, asyncCached={}, releaseThreshold={}",reserved,used,reserved>used?reserved-used:0,threshold);
-        if(defaultScene.clusterAsset) {
-            const auto residency=defaultScene.clusterAsset->residencyMemory();
-            zeno::log_info("[viewport residency allocator] reserved={}, used={}, cached={}",
-                residency[0],residency[1],residency[0]>residency[1]?residency[0]-residency[1]:0);
-        }
         zeno::getSession().userData().erase("optix-test-resource-checkpoint");
     }
     if(recordCamera) {
@@ -3422,6 +3442,7 @@ void optixDestroy() {
         state.viewport_pick_ready=CudaUploadFence{};
         state.pathSamplingResources.reset();state.params.pathSampling={};
         decltype(state.viewport_pick){}.swap(state.viewport_pick);
+        defaultScene.megaSurfaces.reset();defaultScene.megaSurfaceSettings.clear();defaultScene.megaSurfaceNames.clear();defaultScene.megaSurfaceMaterials.clear();defaultScene.megaSurfacePlacements.clear();defaultScene.megaSurfaceUnloadPending.clear();
         defaultScene.water.reset();defaultScene.waterSettings.clear();defaultScene.waterMaterialNames.clear();defaultScene.waterUnloadPending.clear();
         defaultScene.waterObjectNames.clear();defaultScene.waterPlacements.clear();defaultScene.waterVisible=false;
         defaultScene.clusterPlacements.clear();defaultScene.clusterObjectName.clear();defaultScene.clearScenePublications();

@@ -11,7 +11,7 @@ namespace zenovis {
 // Published on the scene owner thread after a complete object insertion pass.
 // Source keys already carry cache stamps; unchanged resources keep their key.
 struct SceneChanges {
-    enum Kind : unsigned {Transform, Camera, Metadata, Hierarchy, Water, Geometry, Material, Light, Asset, Count};
+    enum Kind : unsigned {Transform, Camera, Metadata, Hierarchy, Water, Geometry, Material, Light, Asset, MegaSurface, Count};
     struct Resource {std::string key;zeno::IObject* object=nullptr;Kind kind=Geometry;};
     uint64_t generation=0;
     std::array<uint64_t,Count> revisions{};

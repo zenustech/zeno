@@ -256,6 +256,33 @@ function(zeno_otk_request_dispatch_compat)
         else()
             set(_old "    loadPage( stream, pageId, false );")
             string(REPLACE "${_old}" "    if(zeno::cluster::usePreparedTextureUploads(m_loader)) {\n        if(zeno::cluster::textureUploadPending(m_loader,pageId) || m_loader->getPagingSystem()->isResident(pageId))return;\n        zeno::cluster::enqueuePreparedTextureUpload(m_loader,pageId,{},[this,pageId](CUstream uploadStream){loadPage(uploadStream,pageId,false);});\n        return;\n    }\n${_old}" _text "${_text}")
+            set(_old "    TextureSampler* pinnedSampler = reinterpret_cast<TextureSampler*>( pinnedBlock.ptr );")
+            string(FIND "${_text}" "${_old}" _found)
+            if(_found EQUAL -1)
+                message(FATAL_ERROR "OTK sampler allocation changed; review staging-pressure retry")
+            endif()
+            set(_new [=[    // Transfer buffers share this bounded pool. Leave the sampler unmapped
+    // under temporary pressure so a later demand pass can retry the page.
+    if( pinnedBlock.isBad() )
+        return;
+]=])
+            string(REPLACE "${_old}" "${_new}${_old}" _text "${_text}")
+            set(_old "    TextureSampler* devSampler = m_loader->getDeviceMemoryManager()->allocateSampler();")
+            string(FIND "${_text}" "${_old}" _found)
+            if(_found EQUAL -1)
+                message(FATAL_ERROR "OTK device sampler allocation changed; review pressure retry")
+            endif()
+            set(_new [=[
+    // The sampler pool can refuse growth to preserve its VRAM headroom and
+    // returns BAD_ADDR, not nullptr. Never submit a copy to that sentinel.
+    // No GPU work uses pinnedBlock yet; release it and let demand retry later.
+    if( !devSampler || reinterpret_cast<uint64_t>( devSampler ) == otk::BAD_ADDR )
+    {
+        m_loader->getPinnedMemoryPool()->free( pinnedBlock );
+        return;
+    }
+]=])
+            string(REPLACE "${_old}" "${_old}\n${_new}" _text "${_text}")
         endif()
         string(PREPEND _text "#include \"CompletedTextureUpload.h\"\n#include \"BatchedTextureUpload.h\"\n#include \"ClusterProfiling.h\"\n")
         set(_generated "${CMAKE_CURRENT_BINARY_DIR}/otk_callbacks/${_handler}.cpp")

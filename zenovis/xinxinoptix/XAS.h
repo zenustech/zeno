@@ -328,7 +328,7 @@ namespace xinxinoptix {
         const unsigned requested_build_flags=IASBuildPolicy{!compact || update_compacted,prefer_fast_build,compact}.flags();
 
         if(instances.empty()) {
-            node.handle=0;node.count=0;
+            node.handle=0;node.count=0;++node.revision;
             return; // Retain the allocation for a later visibility change.
         }
 
@@ -351,6 +351,8 @@ namespace xinxinoptix {
 
         node.count = static_cast<uint32_t>(instances.size());
         node.buildFlags = requested_build_flags;
+        ++node.revision;
+        if(update)++node.updates;else ++node.builds;
     }
 
     template <template <class> class ALLOC>

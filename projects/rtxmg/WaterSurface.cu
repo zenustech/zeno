@@ -2,6 +2,8 @@
 #include "WaterTessellation.h"
 #include "WaterSampling.h"
 #include "ClusterRuntime.h"
+#include "AllocatorBudget.h"
+#include "OtkGeometryPool.h"
 #include "ScenePlacements.h"
 #include <optix_stubs.h>
 #include <cufft.h>
@@ -48,12 +50,24 @@ void fftCheck(cufftResult e){if(e!=CUFFT_SUCCESS)throw std::runtime_error("Water
 template<class T>T* ptr(CUdeviceptr p){return reinterpret_cast<T*>(p);}
 struct Buffer {
     CUdeviceptr p=0;size_t bytes=0;
-    Buffer()=default;Buffer(const Buffer&)=delete;Buffer& operator=(const Buffer&)=delete;
-    ~Buffer(){if(p)cudaFree(ptr<void>(p));}
+    std::shared_ptr<zeno::gpu_memory::OtkGeometryPool> owner;
+    bool dedicatedScratch=false;
+    explicit Buffer(bool scratch=false):dedicatedScratch(scratch){}
+    Buffer(const Buffer&)=delete;Buffer& operator=(const Buffer&)=delete;
+    ~Buffer(){if(p && owner)owner->releaseDrained(p,bytes);else if(p)cudaFree(ptr<void>(p));}
     void reserve(size_t n,cudaStream_t stream) {
         if(n<=bytes)return;
-        void* next=nullptr;check(cudaMallocAsync(&next,std::max<size_t>(256,n),stream));
-        if(p)check(cudaFreeAsync(ptr<void>(p),stream));p=reinterpret_cast<CUdeviceptr>(next);bytes=std::max<size_t>(256,n);
+        const auto capacity=zeno::gpu_memory::allocationCapacity(n);
+        if(p){if(owner)owner->release(p,bytes,stream);else check(cudaFreeAsync(ptr<void>(p),stream));p=0;bytes=0;}
+        if(zeno::gpu_memory::useOtkGeometryPool(zeno::gpu_memory::GeometryPoolKind::Water)) {
+            if(!owner)owner=zeno::gpu_memory::defaultOtkGeometryPool(stream,dedicatedScratch);
+            p=owner->allocate(capacity,stream);bytes=capacity;owner->trim(0);return;
+        }
+        void* next=nullptr;check(cudaMallocAsync(&next,capacity,stream));
+        p=reinterpret_cast<CUdeviceptr>(next);bytes=capacity;
+    }
+    void release(cudaStream_t stream) {
+        if(p && owner){owner->release(p,bytes,stream);owner->trim(0);}else if(p)check(cudaFreeAsync(ptr<void>(p),stream));p=0;bytes=0;
     }
 };
 struct Event {
@@ -156,7 +170,7 @@ __global__ void gasArguments(const TessellationStats* stats,CUdeviceptr handles,
 
 struct Runtime::Impl {
     struct Bank {
-        Buffer positions,patches,surfaces,arguments,clas,clasHandles,gas,gasHandle,gasArgs,tessellationInputs,tessellationStats,tessellationTotal,instanceTransforms;
+        Buffer patches,surfaces,arguments,clas,clasHandles,gas,gasHandle,gasArgs,tessellationInputs,tessellationStats,tessellationTotal,instanceTransforms;
         std::vector<std::unique_ptr<Buffer>> fields;
         std::vector<float> fieldTimes,fieldLoopDurations;
         std::vector<uint64_t> fieldGenerations;
@@ -176,7 +190,7 @@ struct Runtime::Impl {
     };
     cudaStream_t stream{};
     Bank banks[2];
-    Buffer scratch,templateData,templateHandle,templateArgs;
+    Buffer positions,scratch{true},templateData,templateHandle,templateArgs;
     Buffer workA,workB,workCut,hashKeys,hashValues,split;
     uint32_t templateSbtLimit=0;
     Pinned<OptixClusterAccelBuildInputGridsArgs> templateUpload;
@@ -291,7 +305,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         }
     }
     const bool sbtChanged=b.maxSbt!=maxSbt;b.settings=settings;b.maxSbt=maxSbt;
-    b.positions.reserve(capacity*GridVertices*sizeof(float3),p.stream);b.patches.reserve(capacity*sizeof(zeno_water_device::Patch),p.stream);
+    p.positions.reserve(capacity*GridVertices*sizeof(float3),p.stream);b.patches.reserve(capacity*sizeof(zeno_water_device::Patch),p.stream);
     b.surfaces.reserve(settings.size()*sizeof(zeno_water_device::Surface),p.stream);b.arguments.reserve(capacity*sizeof(OptixClusterAccelBuildInputTemplatesArgs),p.stream);
     b.clasHandles.reserve(capacity*sizeof(uint64_t),p.stream);b.gasHandle.reserve(sizeof(uint64_t),p.stream);b.gasArgs.reserve(sizeof(OptixClusterAccelBuildInputClustersArgs),p.stream);
     b.uploadSurfaces.reserve(settings.size());b.uploadTessellation.reserve(settings.size());b.tessellationResult.reserve(1);b.result.reserve(1);
@@ -370,7 +384,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     b.tessellationEnd.record(p.stream);
     check(cudaMemcpyAsync(ptr<void>(b.surfaces.p),b.uploadSurfaces.data,settings.size()*sizeof(zeno_water_device::Surface),cudaMemcpyHostToDevice,p.stream));
     fill<<<fillClusters,128,0,p.stream>>>(ptr<const zeno_water_device::Patch>(b.patches.p),ptr<const zeno_water_device::Surface>(b.surfaces.p),ptr<const TessellationStats>(b.tessellationTotal.p),
-        ptr<float3>(b.positions.p),ptr<const CUdeviceptr>(p.templateHandle.p),ptr<OptixClusterAccelBuildInputTemplatesArgs>(b.arguments.p));
+        ptr<float3>(p.positions.p),ptr<const CUdeviceptr>(p.templateHandle.p),ptr<OptixClusterAccelBuildInputTemplatesArgs>(b.arguments.p));
     check(cudaGetLastError());
     OptixClusterAccelBuildInput input{};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_CLUSTERS_FROM_TEMPLATES;
     input.triangles.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;input.triangles.maxArgCount=uint32_t(capacity);input.triangles.vertexFormat=OPTIX_VERTEX_FORMAT_FLOAT3;
@@ -384,7 +398,8 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_IMPLICIT_DESTINATIONS,&allocationInput,&b.gasSizes));
         b.reservedClusters=capacity;
     }
-    p.build(ctx,input,b.arguments.p,b.clas,b.clasHandles,&b.clasSizes,b.tessellationTotal.p);b.clasEnd.record(p.stream);
+    p.build(ctx,input,b.arguments.p,b.clas,b.clasHandles,&b.clasSizes,b.tessellationTotal.p);
+    p.positions.release(p.stream);b.clasEnd.record(p.stream);
     gasArguments<<<1,1,0,p.stream>>>(ptr<const TessellationStats>(b.tessellationTotal.p),b.clasHandles.p,ptr<OptixClusterAccelBuildInputClustersArgs>(b.gasArgs.p));
     input={};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;input.clusters.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
     input.clusters.maxArgCount=1;input.clusters.maxTotalClusterCount=uint32_t(capacity);input.clusters.maxClusterCountPerArg=uint32_t(capacity);
@@ -407,10 +422,10 @@ zeno_water_device::Launch Runtime::launch() const {
 }
 Statistics Runtime::statistics() const {
     const auto& p=*impl;Statistics s=p.active>=0?p.banks[p.active].stats:Statistics{};s.pending=p.pending>=0;
-    s.bytes=p.scratch.bytes+p.templateData.bytes+p.templateHandle.bytes+p.templateArgs.bytes+
+    s.bytes=p.positions.bytes+p.scratch.bytes+p.templateData.bytes+p.templateHandle.bytes+p.templateArgs.bytes+
         p.workA.bytes+p.workB.bytes+p.workCut.bytes+p.hashKeys.bytes+p.hashValues.bytes+p.split.bytes;
     for(const auto& b:p.banks) {
-        s.bytes+=b.positions.bytes+b.patches.bytes+b.surfaces.bytes+b.arguments.bytes+b.clas.bytes+b.clasHandles.bytes+b.gas.bytes+b.gasHandle.bytes+b.gasArgs.bytes+b.tessellationInputs.bytes+b.tessellationStats.bytes+b.tessellationTotal.bytes+b.instanceTransforms.bytes;
+        s.bytes+=b.patches.bytes+b.surfaces.bytes+b.arguments.bytes+b.clas.bytes+b.clasHandles.bytes+b.gas.bytes+b.gasHandle.bytes+b.gasArgs.bytes+b.tessellationInputs.bytes+b.tessellationStats.bytes+b.tessellationTotal.bytes+b.instanceTransforms.bytes;
         for(const auto& field:b.fields)s.bytes+=field->bytes;
     }
     for(const auto& spectrum:p.spectra)if(spectrum)s.bytes+=spectrum->initial.bytes+spectrum->transform.bytes+spectrum->workspace.bytes;

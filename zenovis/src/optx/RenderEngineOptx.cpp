@@ -354,6 +354,11 @@ struct GraphicsManager {
 
             if (auto const *prim_in0 = dynamic_cast<zeno::PrimitiveObject *>(obj))
             {
+                if(prim_in0->userData().get2<std::string>("ResourceType","")=="MegaGeometrySurface") {
+                    const auto& ud=prim_in0->userData();auto material=ud.get2<std::string>("mtlid","");
+                    if(material.empty())material=ud.get2<std::string>("Material_0","");
+                    defaultScene.preloadMegaSurface(key,Json::parse(ud.get2<std::string>("megaSurfaceSettings")),material,ud.get2<std::string>("ObjectName",key));return;
+                }
                 if(prim_in0->userData().get2<std::string>("ResourceType","")=="WaterSurface") {
                     const auto& ud=prim_in0->userData();
                     auto material=ud.get2<std::string>("mtlid","");
@@ -1452,6 +1457,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
     uint64_t resourceGeneration=0;
     bool placementNeedUpdate=false;
     std::map<std::string,std::string> waterShaderBindings;
+    std::map<std::string,std::string> megaSurfaceShaderBindings;
     bool hadWaterDescriptors = false;
     bool hadClusterDescriptors = false;
     SceneEditorMetadata editorMetadata;
@@ -2125,7 +2131,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
     bool updateResourceChanges(const SceneChanges& changes) {
         const unsigned allowed=(1u<<SceneChanges::Transform)|(1u<<SceneChanges::Camera)|
             (1u<<SceneChanges::Metadata)|(1u<<SceneChanges::Hierarchy)|(1u<<SceneChanges::Water)|
-            (1u<<SceneChanges::Material)|(1u<<SceneChanges::Light);
+            (1u<<SceneChanges::Material)|(1u<<SceneChanges::Light)|(1u<<SceneChanges::MegaSurface);
         if(!resourceGeneration || changes.generation!=resourceGeneration+1 || (changes.mask&~allowed) ||
             lightNeedUpdate || meshNeedUpdate || matNeedUpdate || staticNeedUpdate ||
             scene->objectsMan->needUpdateLight || scene->drawOptions->updateMatlOnly || scene->drawOptions->updateLightCameraOnly)
@@ -2134,7 +2140,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
         // Water replacement is safe only when the named material stays bound.
         for(const auto& change:changes.removed)
             if(change.kind!=SceneChanges::Metadata && change.kind!=SceneChanges::Water && change.kind!=SceneChanges::Hierarchy &&
-               change.kind!=SceneChanges::Camera && change.kind!=SceneChanges::Material && change.kind!=SceneChanges::Light)
+               change.kind!=SceneChanges::Camera && change.kind!=SceneChanges::Material && change.kind!=SceneChanges::Light && change.kind!=SceneChanges::MegaSurface)
                 return false;
         // Real-time light producers can update the same carrier in place.
         if(graphicsMan->need_update_light(scene->objectsMan->lightObjects,false))return false;
@@ -2151,6 +2157,14 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
         for(const auto& change:changes.removed)if(change.kind==SceneChanges::Material &&
             !materialOwners.count(GraphicsManager::stable_object_key(change.key)))return false;
         std::map<std::string,std::string> waterBindings=waterShaderBindings;
+        if(changes.mask&(1u<<SceneChanges::MegaSurface)) {
+            if(changes.counts[SceneChanges::MegaSurface]!=defaultScene.megaSurfaceSettings.size())return false;
+            for(const auto& change:changes.changed)if(change.kind==SceneChanges::MegaSurface) {
+                const auto& ud=change.object->userData();auto material=ud.get2<std::string>("mtlid","");if(material.empty())material=ud.get2<std::string>("Material_0","");
+                const auto name=ud.get2<std::string>("ObjectName",GraphicsManager::stable_object_key(change.key));
+                const auto previous=megaSurfaceShaderBindings.find(name);if(previous==megaSurfaceShaderBindings.end()||previous->second!=material)return false;
+            }
+        }
         if(changes.mask&(1u<<SceneChanges::Water)) {
             if(changes.counts[SceneChanges::Water]!=defaultScene.waterSettings.size())return false;
             for(const auto& change:changes.changed)if(change.kind==SceneChanges::Water) {
@@ -2200,15 +2214,15 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                     if(!matrix)return false;
                     placementNeedUpdate|=defaultScene.load_matrix_primitive(matrix->userData().get2<std::string>("ObjectName",change.key),matrix);
                 }
-            } else if(change.kind==SceneChanges::Water) {
+            } else if(change.kind==SceneChanges::Water || change.kind==SceneChanges::MegaSurface) {
                 graphicsMan->graphics.m_curr[change.key]=std::make_unique<GraphicsManager::ZxxGraphic>(change.key,change.object);
             }
         }
         if(auto* camera=dynamicCamera?dynamicCamera:staticCamera)graphicsMan->apply_camera(camera);
-        for(const auto& change:changes.removed)if(change.kind==SceneChanges::Water || change.kind==SceneChanges::Camera)
+        for(const auto& change:changes.removed)if(change.kind==SceneChanges::Water || change.kind==SceneChanges::Camera || change.kind==SceneChanges::MegaSurface)
             graphicsMan->graphics.m_curr.erase(change.key);
         update_json(metadata);
-        defaultScene.finalizeClusterAssetRegistration();defaultScene.finalizeWaterRegistration();
+        defaultScene.finalizeClusterAssetRegistration();defaultScene.finalizeMegaSurfaceRegistration();defaultScene.finalizeWaterRegistration();
         if(!defaultScene.modified_xfroms.empty()) {
             replace_with_modified_matrix();placementNeedUpdate=true;
         }
@@ -2233,16 +2247,21 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 zeno::log_error("{}",message);throw std::runtime_error(message);
             }
         }
-        std::map<std::string,std::string> nextWaterShaderBindings;
+        std::map<std::string,std::string> nextWaterShaderBindings,nextMegaSurfaceShaderBindings;
         for(const auto& [key,object]:registeredObjects) {
             const auto* primitive=dynamic_cast<const zeno::PrimitiveObject*>(object);
+            if(primitive && primitive->userData().get2<std::string>("ResourceType","")=="MegaGeometrySurface") {
+                const auto& ud=primitive->userData();auto material=ud.get2<std::string>("mtlid","");if(material.empty())material=ud.get2<std::string>("Material_0","");
+                nextMegaSurfaceShaderBindings[ud.get2<std::string>("ObjectName",GraphicsManager::stable_object_key(key))]=material;
+            }
             if(!primitive || primitive->userData().get2<std::string>("ResourceType","")!="WaterSurface")continue;
             const auto& ud=primitive->userData();auto material=ud.get2<std::string>("mtlid","");
             if(material.empty())material=ud.get2<std::string>("Material_0","");
             nextWaterShaderBindings[ud.get2<std::string>("ObjectName",GraphicsManager::stable_object_key(key))]=std::move(material);
         }
         const bool megaShaderChanged=(hadWaterDescriptors!=(waterDescriptors!=0)) ||
-            (hadClusterDescriptors!=(clusterDescriptors!=0)) || waterShaderBindings!=nextWaterShaderBindings;
+            (hadClusterDescriptors!=(clusterDescriptors!=0)) || waterShaderBindings!=nextWaterShaderBindings || megaSurfaceShaderBindings!=nextMegaSurfaceShaderBindings;
+        megaSurfaceShaderBindings=std::move(nextMegaSurfaceShaderBindings);
         waterShaderBindings=std::move(nextWaterShaderBindings);hadClusterDescriptors=clusterDescriptors!=0;
         hadWaterDescriptors=waterDescriptors!=0;
         xinxinoptix::optixBeginFrame();
@@ -2269,14 +2288,17 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
         const auto loaded = graphicsMan->load_objects(registeredObjects);
         const auto registered = defaultScene.finalizeSceneRegistration();
         defaultScene.finalizeClusterAssetRegistration();
+        defaultScene.finalizeMegaSurfaceRegistration();
         defaultScene.finalizeWaterRegistration();
         staticNeedUpdate |= loaded.staticChanged;
         meshNeedUpdate |= loaded.changed || registered.scene || registered.matrices;
         const bool contentChanged = loaded.contentChanged || registered.bindings;
         matNeedUpdate |= megaShaderChanged;
         if (contentChanged && !matNeedUpdate) {
+            OptixScene::GeometryShaderSet geometryShaders;
+            const auto shaderNames = defaultScene.prepareShaderSet(&geometryShaders);
             matNeedUpdate = graphicsMan->has_dirty_material(required_shader_names) ||
-                defaultScene.prepareShaderSet() != required_shader_names;
+                shaderNames != required_shader_names || geometryShaders != required_geometry_shaders;
         }
         if (scene->drawOptions->updateMatlOnly)
         {
@@ -2327,6 +2349,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
     };
 
     std::map<std::string, std::set<ShaderMark>> required_shader_names;
+    OptixScene::GeometryShaderSet required_geometry_shaders;
     tsl::ordered_map<shader_key_t, std::shared_ptr<ShaderPrepared>, ByShaderKey> cached_shaders{};
 
     void ensure_shadtmpl(ShaderTemplateInfo &_template) 
@@ -2507,7 +2530,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
             };
             
             if ( matNeedUpdate ) {
-                required_shader_names = defaultScene.prepareShaderSet();
+                required_shader_names = defaultScene.prepareShaderSet(&required_geometry_shaders);
 
                 dirtyShaderNames.clear();
                 dirtyShaderNames.reserve(matMap.size());
@@ -2769,15 +2792,17 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 requireTriangObj=true;
             }
 
-            std::set<shader_key_t,ByShaderKey> waterVariants;
-            for(const auto& [_,material]:defaultScene.waterMaterialNames) {
-                const auto key=std::make_tuple(zeno::water::shaderKey(material),ShaderMark::Mesh);
-                if(!waterVariants.insert(key).second)continue;
+            auto prepareStructuredShaders=[&](const auto& bindings,auto shaderKey,const char* filename) {
+            std::set<shader_key_t,ByShaderKey> variants;
+            for(const auto& [_,material]:bindings) {
+                const auto key=std::make_tuple(shaderKey(material),ShaderMark::Mesh);
+                if(!variants.insert(key).second)continue;
                 const auto source=cached_shaders.at(std::make_tuple(material,ShaderMark::Mesh));
                 auto parameters=source->parameters.empty()?Json::object():Json::parse(source->parameters);
                 // Water shadows need the bound closure even at constant alpha:
                 // transmission is a material property, not geometric opacity.
                 parameters["opacity"]=2.f;
+                parameters["shadowClosestHit"]=std::string(filename)=="MegaSurfaceHitShader.cu";
                 // MNEE's manifold decoder requires ordinary mesh GAS metadata;
                 // structured grids are traced by the normal path integrator.
                 parameters["causticCaster"]=false;
@@ -2789,24 +2814,37 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 if(changed) {
                     auto shader=std::make_shared<ShaderPrepared>(*source);
                     shader->parameters=waterParameters;
-                    shader->filename="WaterHitShader.cu";shader->dirty=true;
+                    shader->filename=filename;shader->dirty=true;
                     cached_shaders[key]=std::move(shader);ShaderDirty=true;
                 }
             }
             // Water materials use the normal callable, with only the geometry
             // decoding core changed. Remove variants no longer bound by a node.
             for(auto it=cached_shaders.begin();it!=cached_shaders.end();) {
-                if(it->second->filename=="WaterHitShader.cu" && !waterVariants.count(it->first)) {
+                if(it->second->filename==filename && !variants.count(it->first)) {
                     it=cached_shaders.erase(it);ShaderDirty=true;
                 } else ++it;
             }
-            requireTriangObj|=!waterVariants.empty();
+            requireTriangObj|=!variants.empty();
+            };
+            prepareStructuredShaders(defaultScene.waterMaterialNames,zeno::water::shaderKey,"WaterHitShader.cu");
+            prepareStructuredShaders(defaultScene.megaSurfaceMaterials,zeno::mega::surfaceShaderKey,"MegaSurfaceHitShader.cu");
             ShaderDirty |= cached_shaders.size() != shaderCount;
 
             std::vector<std::shared_ptr<ShaderPrepared>> allShaders{};
             allShaders.reserve(cached_shaders.size()+2);
 
             for (const auto& [key, shader] : cached_shaders) {
+                const bool structuredScene = defaultScene.clusterAsset ||
+                    !defaultScene.waterSettings.empty() || !defaultScene.megaSurfaceSettings.empty();
+                const bool genericCluster = defaultScene.clusterAsset && specialized && std::string(specialized)=="0";
+                const bool ordinaryConsumer = required_geometry_shaders.count(key) ||
+                    (genericCluster && key==std::make_tuple(std::string{},ShaderMark::Mesh));
+                if (structuredScene && shader->mark==ShaderMark::Mesh &&
+                    shader->filename==_default_shader_template.name && !ordinaryConsumer) {
+                    shader->dirty=false;
+                    continue;
+                }
                 auto idx = allShaders.size();
                 // Runtime shader records are indexed by SBT position. Inserting
                 // or removing a binding can move unchanged cached shaders;
@@ -2852,7 +2890,8 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 if (usesCurveTypeFlags)
                     usesPrimitiveTypeFlags |= usesCurveTypeFlags;
 
-                auto refresh = OptixUtil::configPipeline((OptixPrimitiveTypeFlags)usesPrimitiveTypeFlags,bool(defaultScene.clusterAsset)||!defaultScene.waterSettings.empty());
+                auto refresh = OptixUtil::configPipeline((OptixPrimitiveTypeFlags)usesPrimitiveTypeFlags,
+                    bool(defaultScene.clusterAsset)||!defaultScene.waterSettings.empty()||!defaultScene.megaSurfaceSettings.empty());
                 ShaderDirty |= refresh;
 
                 if (ShaderDirty) {
@@ -2924,6 +2963,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
         graphicsMan->clear_cached_objects();
         meshNeedUpdate=matNeedUpdate=staticNeedUpdate=lightNeedUpdate=true;
         required_shader_names.clear();
+        required_geometry_shaders.clear();
         waterShaderBindings.clear();hadClusterDescriptors=false;
         resourceGeneration=0;placementNeedUpdate=false;hadWaterDescriptors=false;
         editorMetadata.clear();
