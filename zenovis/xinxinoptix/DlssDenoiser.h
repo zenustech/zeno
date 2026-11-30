@@ -7,13 +7,15 @@
 
 namespace xinxinoptix
 {
-// Explicit diagnostic readback, never called by the render loop. Images and
-// vectors use the same top-left convention that is submitted to NGX.
+// Explicit diagnostic readback, never called by the render loop. Input images
+// and vectors use the same top-left convention that is submitted to NGX.
 struct DlssGuideFrame {
     unsigned width{}, height{};
     CameraInfo camera{}, previousCamera{};
     float2 jitter{};
     bool historyValid{};
+    unsigned outputWidth{}, outputHeight{};
+    unsigned pathSampler{}, nextSampleIndex{}; // diagnostic sampler identity and next path index
     bool reflectionMotion{};
     std::vector<float2> specularMotion;
     std::vector<float2> motion;
@@ -22,6 +24,7 @@ struct DlssGuideFrame {
     // scene-linear inputs submitted to NGX, before display conversion. FP16
     // guide values are decoded to floats for inspection.
     bool includeInputs = false;
+    std::vector<float3> output; // evaluated RR image, scene-linear, bottom-up
     std::vector<float4> color, diffuse, specular, normal; // normal.w is packed roughness
     std::vector<float> roughness, specularHitDistance;
 };

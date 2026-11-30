@@ -206,44 +206,17 @@ extern "C" __global__ void __raygen__rg()
 #if DENOISE
     const unsigned int dlss_index = (h - 1 - idx.y) * w + idx.x;
 #endif
-    // Camera movement resets progressive accumulation, but RR still needs
-    // independent Monte Carlo samples each displayed frame.
-    unsigned int subframe_index = params.subframe_index;
-#if DENOISE
-    if (use_dlss) subframe_index = tea<4>(params.dlss.frameIndex,params.dlss.sampleIndex);
-#endif
+    // Sample phase survives accumulation and RR-history resets.
+    const unsigned int sampleIndex = params.pathSampling.sampleIndex;
+    const unsigned int subframe_index = params.subframe_index;
     const CameraInfo cam = params.cam;
 
-    int seedy = idx.y/4, seedx = idx.x/8;
-    int sid = (idx.y%4) * 8 + idx.x%8;
-
-    unsigned int seed0;
     unsigned int seed;
-    unsigned int eventseed;
-    unsigned int seed1;
-
-    //seed0 is fixed for a pixel, at subframe_index = 0:
-    seed0 = tea<4>( idx.y * w + idx.x, 0) + params.outside_random_number;
-    seed0 = pcg_hash(seed0);
-    rnd(seed0);
 
     //seed changes every subframe
-    seed = tea<4>( idx.y * w + idx.x, subframe_index) + params.outside_random_number;
+    seed = tea<4>( idx.y * w + idx.x, sampleIndex) + params.outside_random_number;
     seed = pcg_hash(seed);
     rnd(seed);
-
-    //eventseed, which is used for sobol random number per pixel
-    //shall be simply seed0 + subframe_index, because it shall come at
-    //squence!!
-    eventseed = seed0 + subframe_index;
-
-    //vdcseed, which is used for vdc sequence permulation, shall
-    //stay fixed for subframes of a pixel!
-    unsigned int vdcseed = seed0;
-
-    //vdc offset, which is used to draw elements from the vdc sequence
-    //shall increase exactly as the subframe_index!
-    seed1 = seed0 + subframe_index;
 
     float focalPlaneDistance = cam.focal_distance>0.01f? cam.focal_distance: 0.01f;
     float aperture = clamp(cam.aperture,0.0f,100.0f);
@@ -271,24 +244,26 @@ extern "C" __global__ void __raygen__rg()
     float3 tmp_normal{};
 #endif 
 
-    unsigned int sobolseed = subframe_index;
+    unsigned int samplerOffset = 0;
     float3 mask_value = make_float3( 0.0f );
 
     do{
         // The center of each pixel is at fraction (0.5,0.5)
-        float2 subpixel_jitter = mmd(eventseed);
+        const unsigned pathIndex = sampleIndex + samplerOffset;
+        float2 subpixel_jitter;
 #if DENOISE
         if (use_dlss) subpixel_jitter = params.dlss.jitter + make_float2(.5f);
+        else
 #endif
-//        subpixel_jitter.x = pcg_rng(seed);
-//        subpixel_jitter.y = pcg_rng(seed);
-
+            subpixel_jitter = zeno_path_sampling::sample2(
+                params.pathSampling,image_index,w,pathIndex,zeno_path_sampling::CameraFilter);
         float2 d = 2.0f * make_float2(
             ( static_cast<float>( idx.x ) + subpixel_jitter.x ) / static_cast<float>( w ),
             ( static_cast<float>( idx.y ) + subpixel_jitter.y ) / static_cast<float>( h )
             ) - 1.0f;
 
-        float2 r01 = {rnd(seed), rnd(seed)};
+        const float2 r01 = physical_aperture > 0.f ? zeno_path_sampling::sample2(
+            params.pathSampling,image_index,w,pathIndex,zeno_path_sampling::CameraLens) : make_float2(0.f);
 
         float r0 = r01.x * 2.0f * M_PIf;
         float r1 = sqrtf(r01.y) * physical_aperture;
@@ -367,16 +342,13 @@ extern "C" __global__ void __raygen__rg()
         }
 
         RadiancePRD prd {};
+        prd.samplerPixel=image_index;prd.samplerOffset=samplerOffset++;
 #if SHARC_UPDATE_PASS
         SharcState sharcState = {};
         const SharcParameters sharcParameters = zenoSharcBuildParameters(params.sharc, params.cam.eye);
         SharcInit(sharcState);
 #endif
         prd.print_info = params.click_dirty && params.click_coord.x==idx.x && params.click_coord.y==idx.y;
-        prd.vdcseed = vdcseed;
-        prd.offset = seed1;
-        prd.offset2 = seed1;
-        prd.offset3 = seed1;
         prd.pixel_area   = cam.height/(float)(h)/(cam.focal_length);
 
         prd.emission     = make_float3(0.f);
@@ -389,7 +361,6 @@ extern "C" __global__ void __raygen__rg()
         prd.sharcQuery   = params.sharc.pass == static_cast<uint32_t>(SharcPass::Query);
 #endif
         prd.seed         = seed;
-        prd.eventseed    = eventseed;
         prd.maxDistance  = 1e16f;
         prd.medium       = DisneyBSDF::PhaseFunctions::vacuum;
 
@@ -421,9 +392,6 @@ extern "C" __global__ void __raygen__rg()
         prd.denoise = true;
     #endif
         rnd(prd.seed);
-        vdcrnd(prd.offset, prd.vdcseed);
-        vdcrnd(prd.offset, prd.vdcseed);
-        vdcrnd(prd.offset, prd.vdcseed);
 
         auto _attenuation = prd.attenuation;
 #if DENOISE
@@ -568,7 +536,7 @@ extern "C" __global__ void __raygen__rg()
                     RRprob = fminf(RRprob, 1.00f);
                 }
 
-                if(RRprob <= 0.0f || rnd(prd.seed) > RRprob) {
+                if(RRprob <= 0.0f || prd.sample1D(zeno_path_sampling::RouletteBase+unsigned(prd.depth)*4u) > RRprob) {
                     break;
                 } else {
                     // RRprob = fmaxf(RRprob, 1e-3f);
@@ -614,8 +582,6 @@ extern "C" __global__ void __raygen__rg()
         }
 #endif
         seed = prd.seed;
-//        seed1 = prd.offset;
-//        eventseed = prd.eventseed;
     }
     while( --i );
 #if SHARC_UPDATE_PASS

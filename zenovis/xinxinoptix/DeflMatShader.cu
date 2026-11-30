@@ -730,7 +730,6 @@ extern "C" __global__ void __closesthit__radiance()
     mats.subsurface = prd->sssDepth>0?0:mats.subsurface;
     while(DisneyBSDF::SampleDisney3(
                 prd->seed,
-                prd->eventseed,
                 mats,
                 T,
                 B,
@@ -986,6 +985,8 @@ extern "C" __global__ void __closesthit__radiance()
     };
 
     ShadowPRD shadowPRD {};
+    shadowPRD.samplerPixel=prd->samplerPixel;shadowPRD.samplerOffset=prd->samplerOffset;
+    shadowPRD.samplerDimension=zeno_path_sampling::ShadowBase+unsigned(prd->depth)*zeno_path_sampling::ShadowStride;
     shadowPRD.seed = prd->seed;
     rnd(shadowPRD.seed);rnd(shadowPRD.seed);rnd(shadowPRD.seed);rnd(shadowPRD.seed);
     shadowPRD.depth = prd->depth;

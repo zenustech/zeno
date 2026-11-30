@@ -7,6 +7,7 @@
 #include "LightSelection.h"
 #include "SharcLaunchParameters.h"
 #include "DlssLaunchParameters.h"
+#include "PathSamplingLaunch.h"
 #include "DenoiserGuides.h"
 #include "RenderCamera.h"
 #include <zeno/types/LightObject.h>
@@ -181,6 +182,7 @@ struct Params
     CameraInfo cam;
     CameraInfo dlss_previous_camera;
     DlssLaunchParameters dlss;
+    zeno_path_sampling::Launch pathSampling;
 
     uint32_t num_lights;
     GenericLight *lights;

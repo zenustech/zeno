@@ -131,6 +131,8 @@ Renderer diagnostics can read the exact submitted motion/depth buffers through
 `getDlssGuideFrame` (in `DlssDenoiser.h`); this is an explicit GPU readback and is
 not used by the normal render loop. Set `DlssGuideFrame::includeInputs` to also
 capture the submitted radiance, normals, albedos, roughness, and hit distance.
+It also reads the scene-linear reconstructed output (bottom-up), output size,
+sampler identity, and next sample index for matched sampling comparisons.
 With explicit reflection motion enabled, `reflectionMotion` is true and
 `specularMotion` replaces `specularHitDistance` in that readback.
 
@@ -148,6 +150,33 @@ depth, primary motion, and the default hit distance remain FP32; explicit
 reflection motion is stored in FP16.
 Ray generation's DLSS paths are inside `#if DENOISE`; the denoise-off shader does
 not compile those paths.
+
+## Path sampling
+
+This branch uses Sobol-Burley only. It retains zeno-main's `sample1D`,
+`sample2D`, `rndf` and `rnd2f` call interface, with no sampling masks or GPU
+resource allocator. Its launch block contains only a sample index and seed.
+FAST and revised legacy remain on the other development branch; their backend
+implementations, data, build embedding and selection controls are omitted here.
+
+Sobol-Burley uses four shuffled, Owen-scrambled Sobol dimensions, with
+independently keyed groups for higher dimensions, following
+[Burley's reference algorithm](https://jcgt.org/published/0009/04/01/).
+The surface BSDF retains its sixteen dimensions per bounce. Camera filter/lens
+samples share a separate four-dimensional block, roulette has an independent
+block per bounce, and sequential/lighting streams have their own ranges.
+Specialized opacity, hair and transport routines still retain PCG fallback draws.
+
+Camera filter sampling uses Sobol-Burley for OptiX and undenoised rendering.
+DLSS retains its global camera jitter reported to NGX. Lens sampling and path
+Russian roulette use the shared sampler in either case; roulette probabilities
+and throughput compensation are unchanged.
+
+The path sample index advances once per traced sample, independently of camera
+and frame changes, accumulation resets, DLSS history, and SHARC's additional
+update pass. Set `ZENO_OPTIX_TEST_RANDOM_SEED` to a fixed unsigned integer for
+repeatable undenoised comparisons of remaining fallback paths. Denoised rendering
+retains the existing fixed-zero outside seed.
 
 ## Validation status
 

@@ -2002,12 +2002,18 @@ bool getDlssGuideFrame(DlssGuideFrame &frame)
     frame.camera = state.params.cam; frame.previousCamera = state.params.dlss_previous_camera;
     frame.jitter = state.params.dlss.jitter;
     frame.historyValid = state.params.dlss.historyValid != 0;
+    frame.pathSampler = 4u; // Sobol-Burley
+    frame.nextSampleIndex = state.params.pathSampling.sampleIndex;
     frame.reflectionMotion = state.params.dlss.reflectionMotion != 0;
     const size_t count = size_t(frame.width)*frame.height;
     frame.motion.resize(count); frame.depth.resize(count);
     CUDA_CHECK(cudaMemcpy(frame.motion.data(), state.params.dlss.motion, count*sizeof(float2), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(frame.depth.data(), state.params.dlss.depth, count*sizeof(float), cudaMemcpyDeviceToHost));
     if (frame.includeInputs) {
+        frame.outputWidth=state.dlssTargetWidth; frame.outputHeight=state.dlssTargetHeight;
+        frame.output.resize(size_t(frame.outputWidth)*frame.outputHeight);
+        CUDA_CHECK(cudaMemcpy(frame.output.data(),reinterpret_cast<const void*>(state.denoised_buffer.handle),
+            frame.output.size()*sizeof(float3),cudaMemcpyDeviceToHost));
         const auto copy = [count](auto &destination, const auto *source) {
             destination.resize(count);
             CUDA_CHECK(cudaMemcpy(destination.data(), source, count*sizeof(*source), cudaMemcpyDeviceToHost));
@@ -2435,6 +2441,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         state.params.dlss={};
         state.dlssReset=true;
     }
+    state.params.pathSampling.seed = 0x1234abcdu;
     updateRayGen(enable_output_aov, denoise);
     updateState( *output_buffer_o, state.params, enable_output_aov );
     finalizeLightSelectionWeights(state);
@@ -2505,6 +2512,10 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         if (!state.denoiser.empty()) state.denoiser.reset();
         state.params.denoised_buffer = 0;
     }
+    if (state.params.subframe_index == 0) {
+        if (const char* seed=std::getenv("ZENO_OPTIX_TEST_RANDOM_SEED"))
+            state.params.outside_random_number=uint32_t(std::strtoul(seed,nullptr,10));
+    }
     timer.tick();
     for (int f = 0; f < samples; f += max_samples_once) { // 张心欣不要改这里
 
@@ -2520,6 +2531,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         state.params.dlss.sampleIndex = static_cast<unsigned>(f);
         launchSubframe( result_buffer_data, state, denoise);
         state.params.subframe_index++;
+        state.params.pathSampling.sampleIndex += state.params.samples_per_launch;
     }
     if (denoise) {
         const auto w=state.params.width, h=state.params.height;
@@ -2759,6 +2771,7 @@ void optixDestroy() {
 
     try {
         if (!state.denoiser.empty()) state.denoiser.reset();
+        state.params.pathSampling={};
         state.dlss.reset();
         state.denoiserDisplay.reset();
         dlss_output_buffer_o.reset(); state.dlssOutputActive=false;

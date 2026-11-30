@@ -11,6 +11,9 @@ target_sources(zenovis PRIVATE
   ChiefDesignerEXR.h
   optixPathTracer.cpp
   optixPathTracer.h
+  PathSamplingLaunch.h
+  PathSampling.h
+  SobolBurley.h
   DlssDenoiser.cpp
   DlssDenoiser.h
   DlssLaunchParameters.h
@@ -291,6 +294,9 @@ else()
 endif()
 
 set(FILE_LIST
+    ${CMAKE_CURRENT_SOURCE_DIR}/@PathSamplingLaunch.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@PathSampling.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@SobolBurley.h
     ${OPTIX_PATH}/include/@optix.h
     ${OPTIX_PATH}/include/@optix_types.h
     ${OPTIX_PATH}/include/@optix_host.h
