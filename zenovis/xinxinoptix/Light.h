@@ -641,7 +641,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
         else { // SKY
             float2 skyuv = {};
             float envpdf = 1.0f;
-            if(params.pathSampling.mode && prd->samplerPixel!=0xffffffffu) {
+            if(prd->samplerPixel!=0xffffffffu) {
                 const float choice=prd->rndf();const auto uv=prd->rnd2f();
                 lsr.dir=ImportanceSampleEnv(params.skycdf,params.sky_start,params.skynx,params.skyny,choice,envpdf,skyuv,uv.x,uv.y);
             } else {

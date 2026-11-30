@@ -150,6 +150,11 @@ void ZOptixProcViewport::setClasLodSettings(bool adaptive, double pixelError)
     m_worker->onSetClasLodSettings(adaptive,pixelError);
 }
 
+void ZOptixProcViewport::setDenoise(bool enabled)
+{
+    m_worker->onSetDenoise(enabled);
+}
+
 void ZOptixProcViewport::setRayTracingSettings(
     bool denoise,
     int maxBounce,

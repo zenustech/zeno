@@ -60,7 +60,7 @@ struct CommonPRD {
     // The sole mutable RNG state, for variable-length sampling paths.
     // Fixed-purpose BSDF draws derive their scrambles from the coordinates.
     uint32_t seed;
-    unsigned samplerPixel=0xffffffffu, samplerOffset=0, samplerDimension=0;
+    unsigned samplerPixel=0xffffffffu, samplerOffset=0, samplerDimension=zeno_path_sampling::SequentialBase;
     __device__ float sample1D(unsigned dimension) {
         if(samplerPixel!=0xffffffffu)
             return zeno_path_sampling::sample(params.pathSampling,samplerPixel,params.width,params.pathSampling.sampleIndex+samplerOffset,dimension);
@@ -72,11 +72,11 @@ struct CommonPRD {
         const float x=rnd(seed),y=rnd(seed);return make_float2(x,y);
     }
     __device__ float rndf() {
-        if(params.pathSampling.mode && samplerPixel!=0xffffffffu)return sample1D(samplerDimension++);
+        if(samplerPixel!=0xffffffffu)return sample1D(samplerDimension++);
         return rnd(seed);
     }
     __device__ float2 rnd2f() {
-        if(params.pathSampling.mode && samplerPixel!=0xffffffffu) {
+        if(samplerPixel!=0xffffffffu) {
             const auto dimension=(samplerDimension+1u)&~1u;samplerDimension=dimension+2u;
             return sample2D(dimension);
         }
@@ -140,8 +140,10 @@ struct RadiancePRD : CommonPRD {
     float3       direction;
 
 
-    float3 tmp_albedo {};
-    float3 tmp_normal {};
+    // Shared primary-hit guides. RR-specific guides go directly to their
+    // pixel buffers and do not travel through every subsequent path segment.
+    ushort3 denoiser_albedo {};
+    ushort3 denoiser_normal {};
     
     float        minSpecRough;
 

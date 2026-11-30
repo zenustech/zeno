@@ -1,5 +1,6 @@
 #pragma once
 #include "PathSamplingLaunch.h"
+#include "SobolBurley.h"
 
 namespace zeno_path_sampling {
 __forceinline__ __device__ unsigned hash(unsigned x) {
@@ -79,11 +80,16 @@ __forceinline__ __device__ float maskValue(unsigned char value,unsigned seed) {
     return fminf((float(value)+unit(hash(seed)))*(1.f/256.f),0x1.fffffep-1f);
 }
 __forceinline__ __device__ float sample(const Launch& p,unsigned pixel,unsigned width,unsigned index,unsigned dimension) {
+    if(p.mode==SobolBurley) {
+        const auto key=hash(pixel^hash((dimension>>2)+p.seed+0x9e3779b9u));
+        return unit(sobolBurleyBits(index,key,dimension&3u));
+    }
     if(p.mode==Legacy)return legacySample(p,pixel,index,dimension);
     const auto at=maskPosition(p,pixel,width,index,dimension);
     return maskValue(p.scalar[at],hash(pixel+dimension*0x9e3779b9u)^index);
 }
 __forceinline__ __device__ float2 sample2(const Launch& p,unsigned pixel,unsigned width,unsigned index,unsigned dimension) {
+    if(p.mode==SobolBurley)return make_float2(sample(p,pixel,width,index,dimension),sample(p,pixel,width,index,dimension+1));
     if(p.mode==Legacy)return legacySample2(p,pixel,index,dimension);
     const auto at=maskPosition(p,pixel,width,index,dimension/2);
     const auto seed=hash(pixel+dimension*0x9e3779b9u)^index;

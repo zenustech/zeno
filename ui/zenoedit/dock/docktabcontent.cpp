@@ -32,6 +32,32 @@
 #include <zenoui/comctrl/ztoolmenubutton.h>
 #include <limits>
 
+namespace {
+class TrailingMenuCheckBox : public QCheckBox
+{
+public:
+    using QCheckBox::QCheckBox;
+
+protected:
+    bool hitButton(const QPoint& position) const override
+    {
+        return rect().contains(position);
+    }
+
+    void paintEvent(QPaintEvent*) override
+    {
+        QStyleOptionButton option;
+        initStyleOption(&option);
+        const auto textRect = style()->subElementRect(QStyle::SE_CheckBoxContents, &option, this);
+        const auto label = option.text;
+        option.text.clear();
+        QStylePainter painter(this);
+        painter.drawControl(QStyle::CE_CheckBox, option);
+        painter.drawItemText(textRect, Qt::AlignLeft | Qt::AlignVCenter,
+            option.palette, isEnabled(), label, QPalette::WindowText);
+    }
+};
+}
 
 ZToolBarButton::ZToolBarButton(bool bCheckable, const QString& icon, const QString& iconOn)
     : ZToolButton(ZToolButton::Opt_HasIcon, icon, iconOn)
@@ -828,6 +854,45 @@ void DockContent_View::initToolbar(QHBoxLayout* pToolLayout)
 
         m_menuView->addAction(m_pFocus);
         m_menuView->addMenu(m_menuViewport);
+        if (!m_bGLView) {
+            m_menuView->addSeparator();
+            auto denoiseAction = new QWidgetAction(m_menuView);
+            auto denoiseCheckBox = new TrailingMenuCheckBox(tr("Denoise"), m_menuView);
+            denoiseCheckBox->setObjectName("viewportDenoiseCheckBox");
+            denoiseCheckBox->setLayoutDirection(Qt::RightToLeft);
+            denoiseCheckBox->setStyleSheet(ZenoStyle::dpiScaleSheet(R"(
+                QCheckBox {
+                    font: 9pt 'FontFamily';
+                    color: #dbdbdb;
+                    background-color: #181818;
+                    spacing: 12px;
+                    padding: 4px 28px;
+                }
+                QCheckBox:hover, QCheckBox:focus {
+                    background-color: #4772b3;
+                    color: #ffffff;
+                }
+                QCheckBox::indicator {
+                    width: 18px;
+                    height: 18px;
+                    border: 1px solid #7b8795;
+                    border-radius: 2px;
+                }
+            )"));
+            denoiseAction->setDefaultWidget(denoiseCheckBox);
+            m_menuView->addAction(denoiseAction);
+            m_pDenoise = denoiseAction;
+            m_pDenoise->setText(tr("Denoise"));
+            m_pDenoise->setObjectName("viewportDenoise");
+            m_pDenoise->setCheckable(true);
+            m_pDenoise->setChecked(settings.getValue(zsRayTracingDenoise).toBool());
+            m_pDenoise->setToolTip(tr("Use the denoiser selected in Ray Tracing preferences"));
+            denoiseCheckBox->setChecked(m_pDenoise->isChecked());
+            denoiseCheckBox->setToolTip(m_pDenoise->toolTip());
+            connect(m_pDenoise, &QAction::toggled, denoiseCheckBox, &QCheckBox::setChecked);
+            connect(denoiseCheckBox, &QCheckBox::clicked, m_pDenoise, &QAction::trigger);
+            connect(denoiseCheckBox, &QCheckBox::clicked, m_menuView, &QMenu::close);
+        }
     }
 
     QMenuBar *pMenuBar = new QMenuBar(this);
@@ -1018,6 +1083,11 @@ QWidget* DockContent_View::initWidget()
 
 void DockContent_View::initConnections()
 {
+    if (m_pDenoise) {
+        connect(m_pDenoise, &QAction::triggered, this, [](bool checked) {
+            ZenoSettingsManager::GetInstance().setValue(zsRayTracingDenoise, checked);
+        });
+    }
     connect(m_moveBtn, &ZToolBarButton::clicked, this, [=]() {
         m_pDisplay->changeTransformOperation(0);
     });
@@ -1134,6 +1204,11 @@ void DockContent_View::initConnections()
     });
 
     connect(&ZenoSettingsManager::GetInstance(), &ZenoSettingsManager::valueChanged, this, [=](QString name) {
+        if (name == zsRayTracingDenoise && m_pDenoise) {
+            const bool enabled = ZenoSettingsManager::GetInstance().getValue(zsRayTracingDenoise).toBool();
+            m_pDenoise->setChecked(enabled);
+            m_pDisplay->setDenoise(enabled);
+        }
         m_pFocus->setShortcut(ZenoSettingsManager::GetInstance().getShortCut(ShortCut_Focus));
         m_pOrigin->setShortcut(ZenoSettingsManager::GetInstance().getShortCut(ShortCut_InitViewPos));
         m_front->setShortcut(ZenoSettingsManager::GetInstance().getShortCut(ShortCut_FrontView));

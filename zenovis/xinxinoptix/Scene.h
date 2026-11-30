@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <unordered_set>
 #include <utility>
+#include <type_traits>
 #include <vector>
 #include <string>
 
@@ -57,6 +58,7 @@
 #include "MegaSurface.h"
 #include "ScenePlacements.h"
 #include "SceneDependencies.h"
+#include "DlssSceneMotion.h"
 
 #include <parallel_hashmap/phmap.h>
 
@@ -743,6 +745,10 @@ public:
         }
     };
 
+    xinxinoptix::DlssSceneMotion dlssMotion;
+    bool dlssSceneChanged{true};
+    bool prepareDlssMotion(const CameraInfo &camera, DlssLaunchParameters &launch);
+
 private:
     static m3r4c composeAffine(const m3r4c& parent, const m3r4c& local) {
         m3r4c result{};
@@ -791,7 +797,7 @@ private:
                 }
             }
 
-            auto visitMatrix = [&](const m3r4c& matrix, size_t matrix_index, const std::vector<int>* instance_ids) {
+            auto visitMatrix = [&](const m3r4c& matrix, size_t matrix_index, const std::vector<int>* instance_ids, const std::string& matrix_key) {
                 const bool has_custom_id = instance_ids != nullptr && matrix_index < instance_ids->size();
                 const uint32_t instance_id = has_custom_id? static_cast<uint32_t>((*instance_ids)[matrix_index]) : 0u;
 
@@ -802,12 +808,15 @@ private:
                     matrix_with_geometry = geometry_transform * matrix_with_geometry;
                     memcpy(local_transform.data(), glm::value_ptr(matrix_with_geometry), sizeof(float) * 12);
                 }
-                visit(item_key, local_transform, instance_id);
+                if constexpr (std::is_invocable_v<Visitor, const std::string&, const m3r4c&, uint32_t, const std::string&>) {
+                    const auto identity = matrix_key + ":" + std::to_string(matrix_index) + ":" + std::to_string(instance_id);
+                    visit(item_key, local_transform, instance_id, identity);
+                } else visit(item_key, local_transform, instance_id);
             };
 
             if (matrix_keys.empty()) {
                 destination.reserveAdditional(1);
-                visitMatrix(IdentityMatrix, 0, nullptr);
+                visitMatrix(IdentityMatrix, 0, nullptr, "");
                 continue;
             }
 
@@ -820,7 +829,7 @@ private:
                 const auto* instance_ids = id_it == instance_ids_map.end()? nullptr : std::addressof(id_it->second);
                 destination.reserveAdditional(matrix_list.size());
                 for (size_t i = 0; i < matrix_list.size(); ++i) {
-                    visitMatrix(matrix_list[i], i, instance_ids);
+                    visitMatrix(matrix_list[i], i, instance_ids, matrix_key);
                 }
             }
         }
@@ -998,6 +1007,9 @@ public:
     }
 
     inline void make_scene(OptixDeviceContext& context,float3 cam,bool camera_only) {
+        if(!matrix_dirty.empty() || sceneGraphDirty || candidateBindingsDirty || !dirtyTasks.empty() ||
+           waterRootDirty || megaSurfaceRootDirty)
+            dlssSceneChanged=true;
         finalizeSceneRegistration();
         cameraPos=cam;
         if(lightIasDirty) {prepare_light_ias(context);lightIasDirty=false;rootBoundsDirty=true;}
@@ -1134,7 +1146,8 @@ public:
     void preload_mesh(const std::string &key, const std::string &mtlid, 
         const std::vector<std::string> &matNames, const int *matIds,
         const float *verts, size_t numverts, const uint *tris, size_t numtris,
-        std::map<std::string, std::pair<float const *, size_t>> const &vtab, const GeoChange change=GeoChange::FullChange);
+        std::map<std::string, std::pair<float const *, size_t>> const &vtab, const GeoChange change=GeoChange::FullChange,
+        const zeno::AlternativeAttributes &alternatives={});
 
     void unload_object(std::string const &key) {
         if(waterSettings.count(key))waterUnloadPending.insert(key);

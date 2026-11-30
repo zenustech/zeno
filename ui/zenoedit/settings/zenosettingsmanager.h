@@ -27,6 +27,7 @@ public:
     static ZenoSettingsManager& GetInstance();
     bool setValue(const QString& name, const QVariant& value);
     QVariant getValue(const QString& zsName) const;
+    QString rayTracingDenoiser() const;
 
     const int getShortCut(const QString &key);
     const int getViewShortCut(const QString& key, int &button);

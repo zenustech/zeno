@@ -44,6 +44,8 @@
 #include <zeno/types/PrimitiveTools.h>
 #include <zeno/types/StringObject.h>
 #include <zeno/types/AttrVector.h>
+#include <zeno/types/AlternativeAttribute.h>
+#include <zeno/types/PrimitiveUV.h>
 #include <tinygltf/json.hpp>
 
 #include <map>
@@ -57,6 +59,8 @@
 
 #include "ShaderBuffer.h"
 #include <zeno/extra/ShaderNode.h>
+#include <zeno/funcs/ObjectCodec.h>
+static bool recordedSimpleRender = false;
 namespace zenovis::optx {
 
 float norm_infvec2(zeno::vec3f &p1,  zeno::vec3f &p2)
@@ -77,7 +81,8 @@ static void cleanMesh(zeno::PrimitiveObject* prim,
                std::vector<zeno::vec3f> &clr,
                std::vector<zeno::vec3f> &tang,
                std::vector<zeno::vec3f> &uv,
-               std::vector<zeno::vec3i> &idxBuffer)
+               std::vector<zeno::vec3i> &idxBuffer,
+               std::vector<unsigned> *originalPoints)
 {
     const bool has_clr = prim->has_attr("clr");
     float tol = 1e-5;
@@ -158,6 +163,7 @@ static void cleanMesh(zeno::PrimitiveObject* prim,
       auto v  = prim->verts[vid];
       auto n  = prim->verts.attr<zeno::vec3f>("nrm")[vid];
       auto t  = prim->verts.attr<zeno::vec3f>("atang")[vid];
+      if (originalPoints) originalPoints->push_back(vid);
       verts.push_back(v);
       nrm.push_back(n);
         if (has_clr) {
@@ -172,7 +178,8 @@ static void cleanMesh(zeno::PrimitiveObject* prim,
   if(prim->userData().get2<std::string>("subChangeType","") == "ShapeChange" && topo_exist)
   {
       idxBuffer = topoMap[prim_name].idxBuffer;
-  }else
+  }
+  else
   {
       idxBuffer.resize(prim->tris.size());
       //third pass: assemble new idx map
@@ -680,15 +687,83 @@ struct GraphicsManager {
                     return;
                 }
 
-                if (reType == "Mesh") 
+                if (reType == "Mesh")
                 {
-
+                    bool hasAlterAttr = prim_in->userData().has("AlternativeAttributes");
+                    nlohmann::json alternativesInfo;
+                    if (hasAlterAttr) {
+                        alternativesInfo=nlohmann::json::parse(prim_in->userData().get2<std::string>("AlternativeAttributes"));
+                        if (alternativesInfo.at("topology")!=zeno::alternativeTopologyKey(*prim_in)) {
+                            std::fprintf(stderr,"Prepared alternative attributes have stale topology; prepare after topology edits\n");
+                            std::fflush(stderr);
+                            throw std::runtime_error("Prepared alternative attributes have stale topology");
+                        }
+                    }
                     if (prim_in->quads.size() || prim_in->polys.size()) {
                         zeno::log_trace("demoting faces");
                         zeno::primTriangulateQuads(prim_in);
                         zeno::primTriangulate(prim_in);
                     }
                     if(prim_in->tris.size()==0) return;
+
+                    // Import metadata belongs to this mesh. Explicit Prepare rows
+                    // take priority; all other imported slots upload unconditionally.
+                    for (const auto &set : zeno::primitiveUVSets(*prim_in)) {
+                        if (!set.index) {
+                            continue;
+                        }
+                        if (set.index > zeno::MeshAttributeAlterCount) {
+                            zeno::log_warn("UV set {} is retained on the primitive; shader UV alternatives "
+                                           "are limited to 1..8",
+                                           set.name);
+                            continue;
+                        }
+                        if (alternativesInfo.is_null()) {
+                            alternativesInfo = {{"bindings", nlohmann::json::array()}};
+                        }
+                        bool overridden = false;
+                        for (const auto &row : alternativesInfo.at("bindings")) {
+                            overridden |= row.at("attr") == "uv" && row.at("alter") == set.index;
+                        }
+                        if (overridden) {
+                            continue;
+                        }
+                        const auto name = zeno::alternativeAttributeName("uv", set.index);
+                        bool valid = true;
+                        if (set.domain == "point") {
+                            auto &values = prim_in->verts.add_attr<zeno::vec2f>(name);
+                            for (size_t i = 0; i < values.size(); ++i) {
+                                values[i] = {};
+                                if (!zeno::primitiveUVPointValue(*prim_in, set, i, values[i])) {
+                                    values[i] = {};
+                                    valid = false;
+                                }
+                            }
+                        } else {
+                            for (int k = 0; k < 3; ++k) {
+                                auto &values = prim_in->tris.add_attr<zeno::vec2f>(name + "_corner_" +
+                                                                                   std::to_string(k));
+                                for (size_t t = 0; t < values.size(); ++t) {
+                                    values[t] = {};
+                                    if (!zeno::primitiveUVValue(*prim_in, set, t, k, values[t])) {
+                                        values[t] = {};
+                                        valid = false;
+                                    }
+                                }
+                            }
+                        }
+                        if (!valid) {
+                            zeno::log_warn(
+                                "UV set {} contains missing/invalid entries; those entries use zero UV",
+                                set.name);
+                        }
+                        alternativesInfo["bindings"].push_back(
+                            {{"source", set.name},
+                             {"domain", set.domain == "point" ? "point" : "corner"},
+                             {"attr", "uv"},
+                             {"alter", set.index}});
+                        hasAlterAttr = true;
+                    }
 
                     bool has_uv =   prim_in->tris.has_attr("uv0")&&prim_in->tris.has_attr("uv1")&&prim_in->tris.has_attr("uv2");
                     if(has_uv == false)
@@ -731,7 +806,66 @@ struct GraphicsManager {
                     std::vector<zeno::vec3f> tang;
                     std::vector<zeno::vec3f> uv;
                     std::vector<zeno::vec3i> idxBuffer;
-                    cleanMesh(prim_in, verts, nrm, clr, tang, uv, idxBuffer);
+                    std::vector<unsigned> originalPoints;
+                    cleanMesh(prim_in, verts, nrm, clr, tang, uv, idxBuffer, hasAlterAttr ? &originalPoints : nullptr);
+                    zeno::AlternativeAttributes alternatives;
+                    auto sourceAttribute = [&](const auto &container,const std::string &name,size_t count) {
+                        zeno::AlternativeAttribute result;
+                        std::visit([&](const auto &values) {
+                            if(values.size()!=count) throw std::runtime_error("Invalid alternative attribute count: "+name);
+                            result.assign(values);
+                        }, container.attrs.at(name));
+                        return result;
+                    };
+                    if (!alternativesInfo.is_null()) {
+                        for (const auto &binding : alternativesInfo.at("bindings")) {
+                            const auto alter=binding.at("alter").get<int>();
+                            const auto attr=binding.at("attr").get<std::string>();
+                            const zeno::AlternativeAttributeKey key{zeno::meshAttributeSemantic(attr),alter};
+                            if (alter<1 || unsigned(alter)>zeno::MeshAttributeAlterCount)
+                                throw std::runtime_error("Prepared alternative Alter must be between 1 and 8: " + attr + "/" + std::to_string(alter));
+                            if (alternatives.count(key)) throw std::runtime_error("Duplicate alternative binding: " + attr + "/" + std::to_string(alter));
+                            const auto name=zeno::alternativeAttributeName(attr,alter);
+                            const auto domain=binding.at("domain").get<std::string>();
+                            auto &attribute=alternatives[key];
+                            if (domain=="point") {
+                                const auto source=sourceAttribute(prim_in->verts,name,prim_in->verts.size());
+                                attribute=source;attribute.values.resize(verts.size()*source.elementSize);
+                                for(size_t i=0;i<verts.size();++i)
+                                    std::memcpy(attribute.values.data()+i*source.elementSize,
+                                        source.values.data()+originalPoints.at(i)*source.elementSize,source.elementSize);
+                                attribute.domain=zeno::MeshAttributeDomain::Point;
+                            } else if (domain=="face") {
+                                attribute=sourceAttribute(prim_in->tris,name,idxBuffer.size());
+                                attribute.domain=zeno::MeshAttributeDomain::Face;
+                            } else if (domain=="corner") {
+                                std::vector<unsigned char> points;
+                                std::vector<bool> seen(verts.size(),false);
+                                bool compatible=true;
+                                for(int k=0;k<3;++k) {
+                                    const auto source=sourceAttribute(prim_in->tris,name+"_corner_"+std::to_string(k),idxBuffer.size());
+                                    if(k==0) {
+                                        attribute=source;attribute.values.resize(idxBuffer.size()*3*source.elementSize);
+                                        points.resize(verts.size()*source.elementSize);
+                                    } else if(source.elementSize!=attribute.elementSize || source.scalar!=attribute.scalar)
+                                        throw std::runtime_error("Mismatched alternative corner types");
+                                    for(size_t t=0;t<idxBuffer.size();++t) {
+                                        const auto point=idxBuffer[t][k];const auto stride=attribute.elementSize;
+                                        const auto value=source.values.data()+t*stride;
+                                        std::memcpy(attribute.values.data()+(3*t+k)*stride,value,stride);
+                                        if(seen[point] && std::memcmp(points.data()+point*stride,value,stride)) compatible=false;
+                                        std::memcpy(points.data()+point*stride,value,stride);seen[point]=true;
+                                    }
+                                }
+                                attribute.domain=zeno::MeshAttributeDomain::Corner;
+                                if(compatible){attribute.values=std::move(points);attribute.domain=zeno::MeshAttributeDomain::Point;}
+                            } else throw std::runtime_error("Invalid prepared alternative domain");
+                            // UV packing is an adapter contract, separate from transport/remapping.
+                            if(key.first==zeno::MeshAttributeSemantic::UV &&
+                                (attribute.scalar!=zeno::MeshAttributeScalar::Float32 || attribute.elementSize!=sizeof(zeno::vec2f)))
+                                throw std::runtime_error("Invalid prepared UV payload type");
+                        }
+                    }
                     auto oPrim = std::make_shared<zeno::PrimitiveObject>();
                     oPrim->verts.resize(verts.size());
                     oPrim->add_attr<zeno::vec3f>("nrm");
@@ -776,7 +910,7 @@ struct GraphicsManager {
                     auto& matids = prim_in->tris.attr<int>("matid");
                     //changeType = userdata->get();
 
-                    defaultScene.preload_mesh(reName, mtlid, matNameList, matids.data(), vs, nvs, ts, nts, vtab);
+                    defaultScene.preload_mesh(reName, mtlid, matNameList, matids.data(), vs, nvs, ts, nts, vtab, GeoChange::FullChange, alternatives);
 
                 } // Mesh
             } // ResourceType
@@ -1473,6 +1607,10 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
         if(auto message=editorMetadata.outline(defaultScene.lights_name,force))
             fun(message->dump());
     }
+    bool dlssLightStateValid = false;
+    bool dlssShowBackground = false;
+    bool dlssTracking = false;
+    std::map<std::string, std::vector<char>> dlssMaterialState;
     void outlineInit(Json const &in_msg) override {
 //        zeno::log_error("MessageType: {}", in_msg.dump());
         if(in_msg["MessageType"]!="Init")
@@ -2233,6 +2371,15 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
     void update() override {
         const auto& changes=scene->objectsMan->changes;
         const zeno::scope_exit commit([&]{resourceGeneration=changes.generation;});
+        auto& dlssUserData=zeno::getSession().userData();
+        const auto* dlssBackend=std::getenv("ZENO_OPTIX_DENOISER");
+        dlssTracking=scene->drawOptions->denoise && (dlssUserData.get2<bool>("optix-dlss",false) ||
+            (dlssBackend && std::string_view(dlssBackend)=="dlss"));
+        const bool background=dlssUserData.get2<bool>("optix_show_background",false);
+        if(dlssTracking && (!dlssLightStateValid || background!=dlssShowBackground))
+            xinxinoptix::resetDlssHistory();
+        dlssLightStateValid=dlssTracking;
+        dlssShowBackground=background;
         if(updateResourceChanges(changes))return;
         const auto registeredObjects=scene->objectsMan->pairs();
         unsigned int clusterDescriptors=0;
@@ -2268,7 +2415,9 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
 //        zeno::log_error("update");
         update_json(registeredObjects);
 
-        if(graphicsMan->need_update_light(scene->objectsMan->lightObjects)
+        const bool lightContentsChanged=graphicsMan->need_update_light(scene->objectsMan->lightObjects);
+        if(dlssTracking && lightContentsChanged)xinxinoptix::resetDlssHistory();
+        if(lightContentsChanged
             || scene->objectsMan->needUpdateLight)
         {
             defaultScene.lights_name = graphicsMan->load_light_objects(scene->objectsMan->lightObjects);
@@ -2423,6 +2572,9 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
         }
 
 
+        // Preserve the viewport target when interaction renders fewer input pixels.
+        zeno::getSession().userData().set2("optix-dlss-output-width", cam.m_nx);
+        zeno::getSession().userData().set2("optix-dlss-output-height", cam.m_ny);
         if (sizeNeedUpdate) {
             zeno::log_debug("[zeno-optix] updating resolution");
             xinxinoptix::set_window_size(renderWidth, renderHeight);
@@ -2895,6 +3047,29 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 ShaderDirty |= refresh;
 
                 if (ShaderDirty) {
+                    // Fresh frame-cache objects mark identical materials dirty
+                    // too. Compare the selected materials' rendering contents.
+                    if (dlssTracking) {
+                        std::map<std::string, std::vector<char>> materials;
+                        for (const auto &[name, source] : matMap) {
+                            zeno::MaterialObject material;
+                            material.mtlidkey = source->mtlidkey;
+                            material.frag = source->shader;
+                            material.common = source->common;
+                            material.extensions = source->extensions;
+                            material.parameters = source->parameters;
+                            material.tex2Ds = source->tex2Ds;
+                            material.tex3Ds = source->tex3Ds;
+                            auto &data = materials[name];
+                            data.resize(material.serializeSize());
+                            material.serialize(data.data());
+                        }
+                        if (materials != dlssMaterialState) {
+                            xinxinoptix::resetDlssHistory();
+                            if (const char *d = std::getenv("ZENO_DLSS_DIAGNOSTICS"); d && d[0] == '1') std::clog << "DLSS history: material changed\n";
+                        }
+                        dlssMaterialState = std::move(materials);
+                    }
                     xinxinoptix::updateShaders(allShaders, 
                                                     requireTriangObj, requireTriangLight, 
                                                     requireSphereObj, requireSphereLight, 
@@ -2921,6 +3096,9 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 defaultScene.updateMeshMaterials();
                 xinxinoptix::prepareScene();
             }
+
+            if (scene->drawOptions->updateMatlOnly)
+                xinxinoptix::resetDlssHistory();
 
             lightNeedUpdate = false;
            

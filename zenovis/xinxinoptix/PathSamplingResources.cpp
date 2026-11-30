@@ -26,7 +26,7 @@ Resources::~Resources()=default;
 Launch Resources::launch(unsigned mode,unsigned sampleIndex,unsigned seed) {
     Launch result{};result.mode=mode;result.sampleIndex=sampleIndex;result.seed=seed;
     result.independentTiles=1;
-    if(mode==Legacy)return result;
+    if(mode==Legacy || mode==SobolBurley)return result;
     if(mode!=FAST)throw std::invalid_argument("Unknown path sampler mode");
     auto& p=*impl;
     p.scalar.upload(fastScalar,sizeof(fastScalar));

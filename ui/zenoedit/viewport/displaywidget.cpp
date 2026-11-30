@@ -822,6 +822,13 @@ QString DisplayWidget::clasLodStatus() const
     return m_bGLView ? QString() : m_optixView->clasLodStatus();
 }
 
+void DisplayWidget::setDenoise(bool enabled)
+{
+    if (!m_bGLView) {
+        m_optixView->setDenoise(enabled);
+    }
+}
+
 void DisplayWidget::setRayTracingSettings(
     bool denoise,
     int maxBounce,

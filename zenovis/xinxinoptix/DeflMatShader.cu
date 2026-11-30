@@ -6,6 +6,8 @@
 #include "optixPathTracer.h"
 
 #include "TraceStuff.h"
+#include "DlssReflectance.h"
+#include "DlssReflection.h"
 #include "zxxglslvec.h"
 
 #include "IOMat.h"
@@ -338,7 +340,7 @@ extern "C" __global__ void __closesthit__radiance()
     constexpr bool waterHit=true;
     if(params.cluster_debug_view && !prd->test_distance) {
         const auto c=waterGeometry::debug(params.cluster_debug_view);
-        prd->radiance=c;prd->tmp_albedo=c;prd->hit_type=DIFFUSE_HIT;prd->done=true;return;
+        prd->radiance=c;prd->denoiser_albedo=denoiserPack3(c);prd->hit_type=DIFFUSE_HIT;prd->done=true;return;
     }
 #else
     constexpr bool waterHit=false;
@@ -347,7 +349,7 @@ extern "C" __global__ void __closesthit__radiance()
     constexpr bool megaSurfaceHit=true;
     if(params.cluster_debug_view && !prd->test_distance) {
         const auto c=megaSurfaceGeometry::debug(params.cluster_debug_view);
-        prd->radiance=c;prd->tmp_albedo=c;prd->hit_type=DIFFUSE_HIT;prd->done=true;return;
+        prd->radiance=c;prd->denoiser_albedo=denoiserPack3(c);prd->hit_type=DIFFUSE_HIT;prd->done=true;return;
     }
 #else
     constexpr bool megaSurfaceHit=false;
@@ -409,7 +411,7 @@ extern "C" __global__ void __closesthit__radiance()
             }
 #endif
         }
-        prd->radiance=color;prd->tmp_albedo=color;prd->hit_type=DIFFUSE_HIT;prd->done=true;return;
+        prd->radiance=color;prd->denoiser_albedo=denoiserPack3(color);prd->hit_type=DIFFUSE_HIT;prd->done=true;return;
     }
     prd->radiance = make_float3(0,0,0);
     const auto attenuation = prd->attenuation;
@@ -733,14 +735,110 @@ extern "C" __global__ void __closesthit__radiance()
 
     mats.roughness = clamp(mats.roughness, 0.00f,1.0f);
 
-    if (prd->denoise) {
+    if (prd->denoise && prd->depth==0) {
 
-        if(0.0f == mats.roughness) {
-            prd->tmp_albedo = mats.basecolor;
-        } else {
-            prd->tmp_albedo = mats.basecolor;
+        prd->denoiser_albedo = denoiserPack3(mats.basecolor);
+        prd->denoiser_normal = denoiserPack3(shadingNorm);
+        if (params.dlss.enabled) {
+            const auto pixel = optixGetLaunchIndex();
+            const unsigned imageIndex = pixel.y * params.width + pixel.x;
+            const unsigned guideIndex = (params.height - 1 - pixel.y) * params.width + pixel.x;
+            if (params.dlss.historyValid) {
+                const auto *motion = dlssFindInstance(params.dlss.instances, params.dlss.instanceCount,
+                                                       gas, (const float *)attrs.objectToWorld);
+                if(clusterHit || waterHit || megaSurfaceHit) {
+                    // The host rejects history when procedural geometry
+                    // changes. A retained surface needs only camera motion;
+                    // its CLAS has no legacy previous-vertex buffer.
+                    const auto previous=wldPos+params.cam.eye-params.dlss_previous_camera.eye;
+                    params.dlss.motion[guideIndex]=make_float2(previous.x,previous.y);
+                    params.dlss.depth[guideIndex]=previous.z;
+                    if(params.dlss.reflectionMotion) {
+                        params.dlss.diffuse[guideIndex].w=denoiserHalf(shadingNorm.x);
+                        params.dlss.specular[guideIndex].w=denoiserHalf(shadingNorm.y);
+                        params.dlss.specularHitDistance[guideIndex]=shadingNorm.z;
+                    }
+                } else if (motion) {
+                    float3 previous = objPos;
+                    bool valid = false;
+#if _P_TYPE_ == 0
+                    const auto indices = attrs.vertex_idx;
+                    if (motion->vertices && indices.x < motion->vertexCount &&
+                        indices.y < motion->vertexCount && indices.z < motion->vertexCount) {
+                        previous = interp(attrs.barys2, motion->vertices[indices.x],
+                                          motion->vertices[indices.y], motion->vertices[indices.z]);
+                        valid = true;
+                    }
+#else
+                    valid = true;
+#endif
+                    if (valid) {
+                        // Reuse these pixel slots until raygen finalizes motion/depth.
+                        // Storing the point also preserves the original projection rounding.
+                        const float3 point = dlssTransformPoint(motion->previous, previous);
+                        params.dlss.motion[guideIndex] = make_float2(point.x, point.y);
+                        params.dlss.depth[guideIndex] = point.z;
+                        if(params.dlss.reflectionMotion){
+                            float3 previousNormal=dlssPreviousNormal((const float*)attrs.objectToWorld,motion->previous,shadingNorm);
+#if _P_TYPE_ == 0
+                            // Track the previous triangle frame for vertex deformation.
+                            float3 t=normalize(v1-v0),n=normalize(cross(v1-v0,v2-v0)),b=cross(n,t);
+                            const float* m=(const float*)attrs.objectToWorld;
+                            float3 local=normalize(make_float3(m[0]*shadingNorm.x+m[4]*shadingNorm.y+m[8]*shadingNorm.z,
+                                m[1]*shadingNorm.x+m[5]*shadingNorm.y+m[9]*shadingNorm.z,
+                                m[2]*shadingNorm.x+m[6]*shadingNorm.y+m[10]*shadingNorm.z));
+                            const auto q0=motion->vertices[indices.x],q1=motion->vertices[indices.y],q2=motion->vertices[indices.z];
+                            float3 pt=normalize(q1-q0),pn=normalize(cross(q1-q0,q2-q0)),pb=cross(pn,pt);
+                            const float3 previousLocal=pt*dot(local,t)+pb*dot(local,b)+pn*dot(local,n);
+                            const float identity[12]={1,0,0,0,0,1,0,0,0,0,1,0};
+                            previousNormal=dlssPreviousNormal(identity,motion->previous,previousLocal);
+#endif
+                            params.dlss.diffuse[guideIndex].w=denoiserHalf(previousNormal.x);
+                            params.dlss.specular[guideIndex].w=denoiserHalf(previousNormal.y);
+                            params.dlss.specularHitDistance[guideIndex]=previousNormal.z;
+                        }
+                    }
+                }
+            }
+            // Match SampleDisney3, then integrate the GGX response for the
+            // directional reflectance guide expected by Ray Reconstruction.
+            const float metallic=clamp(mats.metallic,0.f,1.f);
+            const float transmission=clamp(mats.specTrans,0.f,1.f);
+            const vec3 base=clamp(mats.basecolor,0.f,1.f);
+            const float3 f0=dlssDisneySpecularF0(base,metallic,mats.specular);
+            const float nv=clamp(fabsf(dot(normalize(shadingNorm),-ray_dir)),0.f,1.f);
+            const float3 diffuse=clamp(mix(base,mats.sssColor,mats.subsurface)*
+                ((1.f-metallic)*(1.f-transmission)),0.f,1.f);
+            const float3 specular=dlssSpecularAlbedo(f0,mats.roughness,nv);
+            const auto guide=params.dlss.materialGuides ? dlssMaterialGuide(diffuse,specular,mats.roughness) :
+                DlssMaterialGuide{diffuse,specular,mats.roughness};
+            const auto previousNx=params.dlss.diffuse[guideIndex].w,previousNy=params.dlss.specular[guideIndex].w;
+            params.dlss.diffuse[guideIndex] = denoiserPack4(guide.diffuse, 1.f);
+            params.dlss.specular[guideIndex] = denoiserPack4(guide.specular, 1.f);
+            if(params.dlss.reflectionMotion){params.dlss.diffuse[guideIndex].w=previousNx;params.dlss.specular[guideIndex].w=previousNy;}
+            params.normal_buffer[imageIndex].w = denoiserHalf(guide.roughness);
         }
-        prd->tmp_normal = shadingNorm;
+    }
+    if(params.dlss.enabled && params.dlss.reflectionMotion && prd->denoise && prd->depth==1){
+        const auto pixel=optixGetLaunchIndex();const unsigned image=pixel.y*params.width+pixel.x;
+        const unsigned guide=(params.height-1-pixel.y)*params.width+pixel.x;
+        float3 previousPoint=wldPos;bool valid=false;
+        if(clusterHit || waterHit || megaSurfaceHit) {
+            previousPoint=wldPos+params.cam.eye-params.dlss_previous_camera.eye;
+            valid=params.dlss.historyValid;
+        } else if(const auto* motion=dlssFindInstance(params.dlss.instances,params.dlss.instanceCount,gas,(const float*)attrs.objectToWorld)){
+            float3 previous=objPos;
+#if _P_TYPE_ == 0
+            const auto indices=attrs.vertex_idx;
+            valid=motion->vertices && indices.x<motion->vertexCount && indices.y<motion->vertexCount && indices.z<motion->vertexCount;
+            if(valid)previous=interp(attrs.barys2,motion->vertices[indices.x],motion->vertices[indices.y],motion->vertices[indices.z]);
+#else
+            valid=true;
+#endif
+            previousPoint=dlssTransformPoint(motion->previous,previous);
+        }
+        dlssWriteReflection(params,guide,image,optixGetWorldRayOrigin(),wldPos,previousPoint,valid);
+        prd->denoise=false;
     }
 //    mats.subsurface = prd->depth>2?0:mats.subsurface;
     bool next_ray_is_going_inside = false;
@@ -1163,7 +1261,7 @@ extern "C" __global__ void __closesthit__radiance()
 
     ShadowPRD shadowPRD {};
     shadowPRD.samplerPixel=prd->samplerPixel;shadowPRD.samplerOffset=prd->samplerOffset;
-    shadowPRD.samplerDimension=unsigned(prd->depth)*16u+8u;
+    shadowPRD.samplerDimension=zeno_path_sampling::ShadowBase+unsigned(prd->depth)*zeno_path_sampling::ShadowStride;
     shadowPRD.seed = prd->seed;
     rnd(shadowPRD.seed);rnd(shadowPRD.seed);rnd(shadowPRD.seed);rnd(shadowPRD.seed);
     shadowPRD.depth = prd->depth;

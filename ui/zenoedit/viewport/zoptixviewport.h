@@ -34,6 +34,7 @@ public:
 private:
     QString m_clasLodStatus;
 public:
+    void setDenoise(bool enabled);
     void setRayTracingSettings(
         bool denoise,
         int maxBounce,

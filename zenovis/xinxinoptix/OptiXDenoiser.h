@@ -113,8 +113,8 @@ public:
         uint32_t  width     = 0;
         uint32_t  height    = 0;
         CUdeviceptr  color  = 0;
-        CUdeviceptr  albedo = 0;
-        CUdeviceptr  normal = 0;
+        CUdeviceptr  albedo = 0; // FP16 RGB
+        CUdeviceptr  normal = 0; // shared FP16 RGBA; OptiX ignores w (RR roughness)
 
         CUdeviceptr    flow   = 0;
         CUdeviceptr flowtrust = 0;
@@ -361,9 +361,9 @@ inline void OptiXDenoiser::init( OptixDeviceContext& context,
         m_layers.push_back( layer );
 
         if( data.albedo )
-            m_guideLayer.albedo = createOptixImage2D( data.width, data.height, OPTIX_PIXEL_FORMAT_FLOAT3, data.albedo );
+            m_guideLayer.albedo = createOptixImage2D( data.width, data.height, OPTIX_PIXEL_FORMAT_HALF3, data.albedo );
         if( data.normal )
-            m_guideLayer.normal = createOptixImage2D( data.width, data.height, OPTIX_PIXEL_FORMAT_FLOAT3, data.normal );
+            m_guideLayer.normal = createOptixImage2D( data.width, data.height, OPTIX_PIXEL_FORMAT_HALF4, data.normal );
 
         for( size_t i=0; i < data.aovs.size(); i++ )
         {
@@ -626,7 +626,9 @@ void OptiXDenoiser::getInternalGuideLayerData( unsigned char** data, size_t* siz
 inline void OptiXDenoiser::reset() 
 {
     // Cleanup resources
-    optixDenoiserDestroy( m_denoiser );
+    if (m_denoiser)
+        optixDenoiserDestroy( m_denoiser );
+    m_denoiser = nullptr;
 
     m_intensity.reset();
     m_avgColor.reset();
@@ -645,4 +647,7 @@ inline void OptiXDenoiser::reset()
     // }
     m_layers.clear();
     m_host_outputs.clear();
+    m_guideLayer = {};
+    m_params = {};
+    cached = {};
 }

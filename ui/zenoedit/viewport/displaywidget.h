@@ -89,6 +89,7 @@ public slots:
     void setClasTwoSidedOpaque(bool enabled);
     void setClasLodSettings(bool adaptive, double pixelError);
     QString clasLodStatus() const;
+    void setDenoise(bool enabled);
     void setRayTracingSettings(
         bool denoise,
         int maxBounce,

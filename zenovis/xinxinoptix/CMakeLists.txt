@@ -13,6 +13,7 @@ target_link_libraries(zenovis PRIVATE zeno_texture_cache)
 target_link_libraries(zenovis PRIVATE zeno_host_texture_cache)
 target_link_libraries(zenovis PRIVATE zeno_texture_feedback)
 target_sources(zenovis PRIVATE
+  ${CMAKE_SOURCE_DIR}/zeno/include/zeno/types/AlternativeAttribute.h
   ChiefDesignerEXR.cpp
   ChiefDesignerEXR.h
   optixPathTracer.cpp
@@ -24,6 +25,20 @@ target_sources(zenovis PRIVATE
   PathSamplingData.h
   PathSamplingLaunch.h
   PathSampling.h
+  SobolBurley.h
+  DlssDenoiser.cpp
+  DlssDenoiser.h
+  DlssLaunchParameters.h
+  DlssMotion.h
+  DlssReflectance.h
+  DlssReflection.h
+  DlssSceneMotion.cpp
+  DlssSceneMotion.h
+  RenderCamera.h
+  DenoiserDisplay.cpp
+  DenoiserDisplay.h
+  DenoiserGuides.h
+  DisplayColor.h
   NvrtcWorker.cpp
   NvrtcWorker.h
   NvrtcCompileProtocol.h
@@ -171,6 +186,7 @@ else()
     message(STATUS "Reusing existing CUDA Toolkit targets for Optix")
 endif()
 target_link_libraries(zenovis PRIVATE CUDA::cudart_static CUDA::nvrtc CUDA::cuda_driver)
+include(cmake/Dlss.cmake)
 
 if (ZENO_SYSTEM_OPENVDB)
     message(FATAL_ERROR "Zeno Optix requires OpenVDB/nanoVDB as submodule, system installed OpenVDB is not supported. Please set ZENO_SYSTEM_OPENVDB=OFF, then run: git submodule update --init --recursive")
@@ -276,6 +292,8 @@ if (NOT DEFINED CUDAToolkit_BIN_DIR)
     message(FATAL_ERROR "CUDAToolkit_BIN_DIR not defined")
 endif()
 set(CUDA_PATH ${CUDAToolkit_BIN_DIR}/..)
+add_executable(zeno_dlss_motion_test EXCLUDE_FROM_ALL DlssMotionTest.cpp)
+target_include_directories(zeno_dlss_motion_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
 
 if(WIN32)
     set(CUDA_BIN_DIR "${CUDAToolkit_BIN_DIR}")
@@ -330,6 +348,7 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterMatShader.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureFallback.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureHistory.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@SobolBurley.h
     ${OPTIX_PATH}/include/@optix.h
     ${OPTIX_PATH}/include/@optix_types.h
     ${OPTIX_PATH}/include/@optix_host.h
@@ -367,9 +386,18 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/SDK/@sutil/vec_math.h
     ${CMAKE_CURRENT_SOURCE_DIR}/SDK/@sutil/Preprocessor.h
     #include <zeno/types/LightObject.h>
-    ${CMAKE_CURRENT_SOURCE_DIR}/../../zeno/include/@zeno/types/LightObject.h
+    ${CMAKE_SOURCE_DIR}/zeno/include/@zeno/types/LightObject.h
+    ${CMAKE_SOURCE_DIR}/zeno/include/@zeno/types/AlternativeAttribute.h
 
     ${CMAKE_CURRENT_SOURCE_DIR}/@optixPathTracer.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@DlssLaunchParameters.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@DlssMotion.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@DlssReflectance.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@DlssReflection.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@RenderCamera.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@DenoiserDisplay.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/@DenoiserGuides.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@DisplayColor.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@SharcLaunchParameters.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@TraceStuff.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@PTKernel.cu

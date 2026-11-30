@@ -6,6 +6,7 @@
 #include "optixPathTracer.h"
 #include "TraceStuff.h"
 #include "ClusterTextureHistory.h"
+#include "DlssReflection.h"
 #include "DisneyBSDF.h"
 #include "zxxglslvec.h"
 #include "proceduralSky.h"
@@ -37,70 +38,14 @@ __constant__ Params params;
 //
 //
 //------------------------------------------------------------------------------
-static __inline__ __device__
-vec3 RRTAndODTFit(vec3 v)
-{
-    vec3 a = v * (v + 0.0245786f) - 0.000090537f;
-    vec3 b = v * (0.983729f * v + 0.4329510f) + 0.238081f;
-    return a / b;
-}
-static __inline__ __device__
-vec3 ACESFilm(vec3 x)
-{
-    x = x * vec3(0.539,0.55,0.55);
-  float a = 2.51f;
-  float b = 0.03f;
-  float c = 2.43f;
-  float d = 0.59f;
-  float e = 0.14f;
-  return (x*(a*x+b))/(x*(c*x+d)+e);
-//    vec3 a = x * (x + 0.0245786f) - 0.000090537f;
-//    vec3 b = x * (0.983729f * x + 0.4329510f) + 0.238081f;
-//    return a / b;
-}
+#include "DisplayColor.h"
 
-static __inline__ __device__
-vec3 ACESFitted(vec3 color, float gamma=1.0f)
-{
-    // Apply RRT and ODT
-    //color = clamp(RRTAndODTFit(color), vec3(0), vec3(1));
-    //color = applyLook(color);
-    color = mix(vec3(dot(vec3(0.272229, 0.674082, 0.0536895), color)), color, 0.92);
-    color = ACESFilm(color);
-
-
-    vec3 v1 = vec3(1.60475, -0.53108, -0.07367);
-    vec3 v2 = vec3(-0.10208, 1.10813, -0.00605);
-    vec3 v3 = vec3(-0.00327, -0.07276, 1.07602);
-    color = vec3(dot(color, v1), dot(color, v2), dot(color, v3));
-
-    // Clamp to [0, 1]
-    color = clamp(color, 0.0f, 1.0f);
-
-    //color = pow(color, vec3(1.0f / gamma));
-
-    return color;
-}
-
-static __inline__ __device__
-vec3 PhysicalCamera(vec3 in,
-                   float aperture = 2,
-                   float shutterSpeed = 1.0/25,
-                   float iso = 150,
-                   float middleGrey = 0.18f,
-                   bool enableExposure = true,
-                   bool enableACES = true)
-{
-  vec3 mapped;
-  float exposure = middleGrey / ( (1000.0f / 65.0f) * aperture * aperture / (iso * shutterSpeed) );
-  mapped = in * exposure;
-  return  enableExposure? (enableACES? ACESFilm(mapped):mapped ) : (enableACES? ACESFilm(in) : in);
-}
 __inline__ __device__ bool isBadVector(const float3 & vector) {
 
     bool bad = !isfinite(vector.x) || !isfinite(vector.y) || !isfinite(vector.z);
     return bad? true : lengthSquared(vector) == 0.0f;
 }
+
 
 #if SHARC_UPDATE_PASS
 static __forceinline__ __device__ void zenoApplySharcUpdateAfterTrace(
@@ -219,6 +164,9 @@ void homoVolumeLight(const RadiancePRD& prd, float _tmax_, float3 ray_origin, fl
 
 extern "C" __global__ void __raygen__rg()
 {
+#if DENOISE
+    const bool use_dlss = !SHARC_UPDATE_PASS && params.dlss.enabled;
+#endif
     const auto w = params.width;
     const auto h = params.height;
 
@@ -257,26 +205,20 @@ extern "C" __global__ void __raygen__rg()
 #endif
 
     const unsigned int image_index  = idx.y * w + idx.x;
-    // Sampling phase is independent of accumulation resets, including water
-    // animation and streaming updates, for both analytic and FAST sampling.
-    const unsigned int subframe_index = params.pathSampling.sampleIndex;
+#if DENOISE
+    const unsigned int dlss_index = (h - 1 - idx.y) * w + idx.x;
+#endif
+    // Sample phase survives accumulation and RR-history resets.
+    const unsigned int sampleIndex = params.pathSampling.sampleIndex;
+    const unsigned int subframe_index = params.subframe_index;
     const CameraInfo cam = params.cam;
 
-    unsigned int seed0;
     unsigned int seed;
 
-    //seed0 is fixed for a pixel, at subframe_index = 0:
-    seed0 = tea<4>( idx.y * w + idx.x, 0) + params.outside_random_number;
-    seed0 = pcg_hash(seed0);
-    rnd(seed0);
-
     //seed changes every subframe
-    seed = tea<4>( idx.y * w + idx.x, subframe_index) + params.outside_random_number;
+    seed = tea<4>( idx.y * w + idx.x, sampleIndex) + params.outside_random_number;
     seed = pcg_hash(seed);
     rnd(seed);
-
-    // Camera jitter needs a local index, not another field in every ray.
-    unsigned int cameraSequence = seed0 + subframe_index;
 
     float focalPlaneDistance = cam.focal_distance>0.01f? cam.focal_distance: 0.01f;
     float aperture = clamp(cam.aperture,0.0f,100.0f);
@@ -305,21 +247,26 @@ extern "C" __global__ void __raygen__rg()
     float3 tmp_normal{};
 #endif 
 
-    unsigned int samplerOffset=0;
+    unsigned int samplerOffset = 0;
     float3 mask_value = make_float3( 0.0f );
 
     do{
         // The center of each pixel is at fraction (0.5,0.5)
-        float2 subpixel_jitter = mmd(cameraSequence);
-//        subpixel_jitter.x = pcg_rng(seed);
-//        subpixel_jitter.y = pcg_rng(seed);
-
+        const unsigned pathIndex = sampleIndex + samplerOffset;
+        float2 subpixel_jitter;
+#if DENOISE
+        if (use_dlss) subpixel_jitter = params.dlss.jitter + make_float2(.5f);
+        else
+#endif
+            subpixel_jitter = zeno_path_sampling::sample2(
+                params.pathSampling,image_index,w,pathIndex,zeno_path_sampling::CameraFilter);
         float2 d = 2.0f * make_float2(
             ( static_cast<float>( idx.x ) + subpixel_jitter.x ) / static_cast<float>( w ),
             ( static_cast<float>( idx.y ) + subpixel_jitter.y ) / static_cast<float>( h )
             ) - 1.0f;
 
-        float2 r01 = {rnd(seed), rnd(seed)};
+        const float2 r01 = physical_aperture > 0.f ? zeno_path_sampling::sample2(
+            params.pathSampling,image_index,w,pathIndex,zeno_path_sampling::CameraLens) : make_float2(0.f);
 
         float r0 = r01.x * 2.0f * M_PIf;
         float r1 = sqrtf(r01.y) * physical_aperture;
@@ -450,12 +397,25 @@ extern "C" __global__ void __raygen__rg()
     #if __AOV__ 
         prd.__aov__ = true;
     #endif
-    #if DENOISE 
+    #if DENOISE && !SHARC_UPDATE_PASS
         prd.denoise = true;
     #endif
         rnd(prd.seed);
 
         auto _attenuation = prd.attenuation;
+#if DENOISE
+        if (use_dlss) {
+            // Primary misses and untracked geometry keep these defaults.
+            params.dlss.diffuse[dlss_index] = denoiserPack4(make_float3(0.f), 1.f);
+            params.dlss.specular[dlss_index] = denoiserPack4(make_float3(0.f), 1.f);
+            params.normal_buffer[image_index].w = denoiserHalf(1.f);
+            // During the primary trace motion.xy/depth hold the previous point.
+            // A NaN z marks untracked history; all slots are finalized below.
+            params.dlss.motion[dlss_index] = make_float2(0.f);
+            params.dlss.depth[dlss_index] = __int_as_float(0x7fc00000);
+            if(params.dlss.reflectionMotion)params.dlss.specularHitDistance[dlss_index]=__int_as_float(0x7fc00000);
+        }
+#endif
         // Primary Ray
         do {
             _tmin_ = prd._tmin_; 
@@ -484,6 +444,25 @@ extern "C" __global__ void __raygen__rg()
             *params.pick_buffer = PickInfo { click_pos, record };
         }
 #endif
+#if DENOISE
+        float2 dlssSurfaceMotion={0.f,0.f};
+        float dlssViewDepth=0.f;
+        if (use_dlss) {
+            const bool background = !(prd._tmax_ < 1.e16f);
+            const float3 p = background ? ray_direction : ray_origin+ray_direction*prd._tmax_;
+            const float2 previousXY = params.dlss.motion[dlss_index];
+            const float3 previousPoint = make_float3(previousXY.x,previousXY.y,params.dlss.depth[dlss_index]);
+            if(!params.dlss.reflectionMotion)params.dlss.specularHitDistance[dlss_index] = 1.e8f;
+            dlssViewDepth = background ? 1.e8f : fmaxf(dot(p,cam.front),1.e-4f);
+            float2 motion = make_float2(0.f);
+            if (params.dlss.historyValid) {
+                if (background || isfinite(previousPoint.z))
+                    motion = dlssReproject(cam,params.dlss_previous_camera,p,background ? p : previousPoint,w,h);
+                else motion = make_float2(1.e9f);
+            }
+            dlssSurfaceMotion = motion;
+        }
+#endif
         if(params.pause) return;
         
         //fuck, SSS or other scattering scheme may return a small maxDistance
@@ -504,11 +483,20 @@ extern "C" __global__ void __raygen__rg()
     #endif
 
     #if DENOISE
-        tmp_albedo = prd.tmp_albedo;
-        tmp_normal = prd.tmp_normal;
+        tmp_albedo = denoiserUnpack3(prd.denoiser_albedo);
+        tmp_normal = denoiserUnpack3(prd.denoiser_normal);
         prd.denoise = false;
     #endif
 
+#if DENOISE
+        bool dlssSpecularDistancePending=use_dlss && prd.hit_type==SPECULAR_HIT;
+        if(use_dlss && params.dlss.reflectionMotion){
+            auto packed=denoiserPack4(tmp_normal,1.f);packed.w=params.normal_buffer[image_index].w;
+            params.normal_buffer[image_index]=packed;
+            prd.denoise=dlssSpecularDistancePending;
+            if(!dlssSpecularDistancePending)reinterpret_cast<ushort2*>(params.dlss.specularHitDistance)[dlss_index]={0,0};
+        }
+#endif
         for(;;)
         {
             if (prd.vol.homo_matid!=UINT_MAX && prd.vol.t1 > prd.vol.t0 && prd._tmax_ > prd.vol.t0) {
@@ -557,7 +545,7 @@ extern "C" __global__ void __raygen__rg()
                     RRprob = fminf(RRprob, 1.00f);
                 }
 
-                if(RRprob <= 0.0f || rnd(prd.seed) > RRprob) {
+                if(RRprob <= 0.0f || prd.sample1D(zeno_path_sampling::RouletteBase+unsigned(prd.depth)*4u) > RRprob) {
                     break;
                 } else {
                     // RRprob = fmaxf(RRprob, 1e-3f);
@@ -578,12 +566,31 @@ extern "C" __global__ void __raygen__rg()
                 prd.radianceCache.event = static_cast<uint8_t>(RadianceCacheEvent::None);
                 traceRadianceSER(params.handle, ray_origin, ray_direction, _tmin_, prd.maxDistance, &prd, _mask_ & mark);
             } while(prd.alphaHit);
+#if DENOISE
+            if (dlssSpecularDistancePending) {
+                if(params.dlss.reflectionMotion){
+                    if(prd.denoise)reinterpret_cast<ushort2*>(params.dlss.specularHitDistance)[dlss_index]=denoiserPackMotion({65504.f,65504.f});
+                    prd.denoise=false;
+                } else params.dlss.specularHitDistance[dlss_index]=fminf(prd._tmax_,1.e8f);
+                dlssSpecularDistancePending=false;
+            }
+#endif
 
 #if SHARC_UPDATE_PASS
             zenoApplySharcUpdateAfterTrace(prd, sharcState, sharcParameters);
 #endif
         }
         primaryTextureMissing=primaryTextureMissing||prd.primaryTextureMissing;
+#if DENOISE
+        if(use_dlss){
+            params.dlss.motion[dlss_index]=dlssSurfaceMotion;
+            params.dlss.depth[dlss_index]=dlssViewDepth;
+            if(params.dlss.reflectionMotion){
+                if(dlssSpecularDistancePending)reinterpret_cast<ushort2*>(params.dlss.specularHitDistance)[dlss_index]={0,0};
+                params.dlss.diffuse[dlss_index].w=params.dlss.specular[dlss_index].w=denoiserHalf(1.f);
+            }
+        }
+#endif
         seed = prd.seed;
     }
     while( --i );
@@ -611,6 +618,15 @@ extern "C" __global__ void __raygen__rg()
     auto accum_mask     = mask_value * tmp;
 #endif
 
+#if DENOISE
+    if (use_dlss) {
+        // RR receives fresh, unexposed scene-linear samples. Accumulate only
+        // this frame's spp, never the progressive image from earlier frames.
+        const float4 prev = params.dlss.sampleIndex ? params.dlss.color[dlss_index] : make_float4(0.f);
+        const float a=1.f/float(params.dlss.sampleIndex+1);
+        params.dlss.color[dlss_index] = make_float4(lerp(make_float3(prev),accum_color,a),1.f);
+    }
+#endif
     if (need_manual_exposure) {
         auto manual_exposure = [&](float3& color){
             color = PhysicalCamera(color, aperture, shutter_speed, iso, midGray, true, false);
@@ -628,7 +644,11 @@ extern "C" __global__ void __raygen__rg()
         params.cluster_materials.primaryCoverage[image_index]|=1u;
     if(params.cluster_materials.textureHistory)
         history=clusterMaterial::textureHistory(params.cluster_materials.textureHistory[image_index],history,primaryTextureMissing);
-    if( history > 0 )
+    if( history > 0
+#if DENOISE
+        && !use_dlss
+#endif
+      )
     {
         const float a = 1.0f / (static_cast<float>(history) + 1.0f);
         const float3 accum_color_prev   = params.accum_buffer[ image_index ];
@@ -648,17 +668,19 @@ extern "C" __global__ void __raygen__rg()
     #endif
 
         #if DENOISE
-            const float3 accum_albedo_prev = params.albedo_buffer[ image_index ];
+            const float3 accum_albedo_prev = denoiserUnpack3(params.albedo_buffer[ image_index ]);
             tmp_albedo = lerp(accum_albedo_prev, tmp_albedo, a);
-            const float3 accum_normal_prev = params.normal_buffer[ image_index ];
+            const float3 accum_normal_prev = make_float3(denoiserUnpack4(params.normal_buffer[ image_index ]));
             tmp_normal = lerp(accum_normal_prev, tmp_normal, a);
         #endif
     }
 
     params.accum_buffer[ image_index ] = accum_color;
     #if DENOISE
-        params.albedo_buffer[ image_index ] = tmp_albedo;
-        params.normal_buffer[ image_index ] = tmp_normal;
+        params.albedo_buffer[ image_index ] = denoiserPack3(tmp_albedo);
+        auto normal = denoiserPack4(tmp_normal, 1.f);
+        if (use_dlss) normal.w = params.normal_buffer[image_index].w;
+        params.normal_buffer[ image_index ] = normal;
     #endif
 
     #if __AOV__
@@ -671,9 +693,6 @@ extern "C" __global__ void __raygen__rg()
         accum_buffer_B[image_index] = __float2half(accum_color_b);
     #endif
 
-    #if DENOISE
-        accum_color = params.denoised_buffer[image_index];
-    #endif
 
     auto uv = float2{idx.x+0.5f, idx.y+0.5f};
     auto dither = InterleavedGradientNoise(uv);
@@ -702,9 +721,20 @@ extern "C" __global__ void __miss__radiance()
     if(params.cluster_data && params.cluster_debug_view && !prd->test_distance) {
         // A diagnostic miss must not resemble a dark surface or depend on the
         // user's background/lighting setting.
-        prd->radiance=make_float3(1.f,0.f,1.f);prd->tmp_albedo=prd->radiance;
+        prd->radiance=make_float3(1.f,0.f,1.f);prd->denoiser_albedo=denoiserPack3(prd->radiance);
         prd->done=true;prd->hit_type=MISS_HIT;return;
     }
+#if DENOISE
+    if(params.dlss.enabled && params.dlss.reflectionMotion && prd->denoise && prd->depth==1){
+        const auto pixel=optixGetLaunchIndex();const unsigned image=pixel.y*params.width+pixel.x;
+        const unsigned guide=(params.height-1-pixel.y)*params.width+pixel.x;
+        const float3 origin=optixGetWorldRayOrigin();
+        const float3 point=origin+optixGetWorldRayDirection()*1.e8f;
+        const float3 previousPoint=point+params.cam.eye-params.dlss_previous_camera.eye;
+        dlssWriteReflection(params,guide,image,origin,point,previousPoint,true);
+        prd->denoise=false;
+    }
+#endif
     prd->radiance *= 0;
     if(prd->medium != DisneyBSDF::PhaseFunctions::isotropic){
         float upperBound = 100.0f;

@@ -88,6 +88,7 @@ public slots:
     void onSetClasHistorySettings(bool keep, int samples);
     void onSetClasTwoSidedOpaque(bool enabled);
     void onSetClasLodSettings(bool adaptive, double pixelError);
+    void onSetDenoise(bool enabled);
     void onSetRayTracingSettings(
         bool denoise,
         int maxBounce,
@@ -148,6 +149,7 @@ public:
     void setClasTwoSidedOpaque(bool enabled);
     void setClasLodSettings(bool adaptive, double pixelError);
     QString clasLodStatus() const { return m_clasLodStatus; }
+    void setDenoise(bool enabled);
     void setRayTracingSettings(
         bool denoise,
         int maxBounce,
@@ -213,6 +215,7 @@ signals:
 private:
     QString m_clasLodStatus;
 signals:
+    void sig_setDenoise(bool enabled);
     void sig_setRayTracingSettings(
         bool denoise,
         int maxBounce,
