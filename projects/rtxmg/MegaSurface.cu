@@ -1,6 +1,7 @@
 #include "ClusterRuntime.h"
 #include "MegaSurface.h"
 #include "MegaSurfaceResources.h"
+#include <sutil/vec_math.h>
 #include "MegaSurfaceSampling.h"
 #include "MegaSurfaceTopology.h"
 #include "ScenePlacements.h"
@@ -11,7 +12,6 @@
 #include <mutex>
 #include <optix_stubs.h>
 #include <set>
-#include <sutil/vec_math.h>
 #include <tuple>
 #define OSD_PATCH_BASIS_CUDA
 // clang-format off
@@ -151,7 +151,9 @@ __device__ void evaluate(Evaluation e, unsigned face, float2 uv,
   }
   if (e.displace && e.materials) {
     const auto m = e.materials[f.material];
-    position += zeno_mega_surface::displacement(m, authoredUV(f, uv)) * normal;
+    const float height = zeno_mega_surface::displacement(m, authoredUV(f, uv));
+    position += height * normal;
+    normal = displacementNormal(m, f, uv, normal, du, dv, height);
   }
 }
 __global__ void evaluateCorners(Evaluation e, unsigned count,

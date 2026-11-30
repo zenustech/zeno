@@ -110,4 +110,34 @@ __device__ inline float displacement(const Material &material, float2 uv) {
                             material.displacementBias
                       : 0.f;
 }
+__device__ inline float3 displacementNormal(const Material &material,
+                                            const Face &face, float2 uv,
+                                            float3 normal, float3 du, float3 dv,
+                                            float height) {
+  auto textureUV = authoredUV(face, uv);
+  if (!material.displacementScale ||
+      !textureTile(material.displacementMap, textureUV,
+                   (material.flags & FlipV) != 0).texture)
+    return normal;
+  // Finite height derivatives follow optix-subd's displaced limit frame.
+  // Use the base normal for displacement itself; only shading gains the slope.
+  constexpr float delta = .01f;
+  const float hu =
+      (displacement(material, authoredUV(face, uv + make_float2(delta, 0))) -
+       height) / delta;
+  const float hv =
+      (displacement(material, authoredUV(face, uv + make_float2(0, delta))) -
+       height) / delta;
+  const auto u = cross(dv, normal), v = cross(normal, du);
+  const float determinant = dot(du, u);
+  if (fabsf(determinant) < 1.e-20f)
+    return normal;
+  // This also preserves authored smooth normals on linear input meshes when
+  // the height is constant, rather than replacing them with face normals.
+  const auto n = normal - (hu * u + hv * v) / determinant;
+  const float lengthSquared = dot(n, n);
+  return isfinite(lengthSquared) && lengthSquared > 1.e-20f
+             ? n * rsqrtf(lengthSquared)
+             : normal;
+}
 } // namespace zeno_mega_surface
