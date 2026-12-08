@@ -690,6 +690,8 @@ void updateRootIAS()
 {
     zeno::cluster::TimelineRange timeline("OptiX: root IAS");
     if(useClusterViewTransform()) {
+        defaultScene.setStreamedMotionRoot(defaultScene.clusterObjectName,defaultScene.clusterAsset->handle(),
+            defaultScene.clusterScenePlacements().front());
         defaultScene.maxNodeDepth=std::max(defaultScene.maxNodeDepth,uint8_t(3));
         // With one world-space CLAS child, a top-level transform needs no BVH
         // bounds refit when the camera moves. Its child is published only after
@@ -2654,7 +2656,11 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         defaultScene.dlssSceneChanged=true;
     }
     state.dlssWasActive=useDlss;
+    // Runtime denoiser toggles need not evaluate the graph. Keep tracking in
+    // step with this actual draw and publish the current frame's data view.
+    const bool motionTrackingChanged=defaultScene.enableDlssMotion(useDlss);
     if (!useDlss) {
+        state.params.handle=useClusterViewTransform()?state.cluster_view_handle:defaultScene.rootNode.handle;
         // Keep NGX initialized for this renderer context. Repeated SDK
         // shutdown/init cycles during viewport toggles are not reliable.
         if (state.dlss) state.dlss->suspend();
@@ -2684,14 +2690,16 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     static const bool batchPickReadback=[] {
         const auto* v=std::getenv("ZENO_CLAS_BATCH_PICK_READBACK");return !(v&&std::strcmp(v,"0")==0);
     }();
-    // Keep multi-sample, offline, denoising and legacy picking on their
+    // Keep multi-sample, offline, OptiX denoising and legacy picking on their
     // established stream; those paths can reuse d_params within one frame.
+    // Single-sample RR orders its guide resolve and denoiser after the ray
+    // stream completion event before display reads stream 0.
     // For a single-sample SHARC preview, update, resolve and the query-params
     // copy stay ordered on stream 0. launchSubframe's resource event fences
     // that complete prefix before the nonblocking query and display copy.
     // Interactive display completion fences every previous ray launch before
     // Runtime::update can retire its CLAS scene at the start of the next frame.
-    const auto renderStream=asyncClusterRays && interactive && samples==1 && !denoise &&
+    const auto renderStream=asyncClusterRays && interactive && samples==1 && (!denoise || useDlss) &&
         output_buffer_type==sutil::CUDAOutputBufferType::CUDA_DEVICE &&
         (!state.params.click_dirty||(asyncClusterPicking&&!runtimeOptions.get2<bool>("optix-sharc",true))) &&
         (!runtimeOptions.get2<bool>("optix-sharc",true)||asyncSharcRays) &&
@@ -2757,7 +2765,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     const double clusterSubmitWaitMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-clusterSubmitStart).count();
     // Select the completed CLAS scene before uploading camera-relative root
     // transforms. A moving frame needs one root update, even when both change.
-    if(viewMoving || clusterChanged || waterChanged || megaSurfaceChanged || defaultScene.clusterRootDirty || defaultScene.waterRootDirty || defaultScene.megaSurfaceRootDirty || useClusterViewTransform())updateRootIAS();
+    if(motionTrackingChanged || viewMoving || clusterChanged || waterChanged || megaSurfaceChanged || defaultScene.clusterRootDirty || defaultScene.waterRootDirty || defaultScene.megaSurfaceRootDirty || useClusterViewTransform())updateRootIAS();
     // Logical hierarchy edits can change depth without a CLAS/water update.
     // The pipeline cache makes an unchanged depth/program set a no-op.
     OptixUtil::createPipeline(defaultScene.maxNodeDepth,false);
@@ -2841,10 +2849,13 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     state.params.max_bounce = static_cast<unsigned int>(std::clamp(
         ud.get2<int>("optix-max-bounce", 4), 1, 255));
     if (useDlss) {
+        state.params.dlss.reflectionMotion = state.dlss->reflectionMotionEnabled();
         state.dlssReset |= !defaultScene.prepareDlssMotion(state.params.cam,state.params.dlss);
+        state.params.handle=defaultScene.dlssMotion.handle();
         state.dlss->beginFrame(state.params.cam,
             state.dlssReset || state.dlssMaxBounce!=state.params.max_bounce,
-            state.params.dlss,state.params.dlss_previous_camera);
+            state.params.dlss,state.params.dlss_previous_camera,
+            bool(defaultScene.water || defaultScene.megaSurfaces));
         state.dlssReset=false;
         state.dlssMaxBounce=state.params.max_bounce;
     }
@@ -3118,7 +3129,21 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     // another stream and disjoint back-scene storage, so the preparation
     // worker can submit its next phase while this frame is tracing.
     if(clusterSubmission.owns_lock())clusterSubmission.unlock();
-    if(deferMegaSurfaces)defaultScene.prepareMegaSurfaces();
+    // Rays may use a nonblocking stream. Their completed event was queued as
+    // a dependency of stream 0 above; RR, display conversion and readback now
+    // use that same ordered stream rather than copying before denoising ends.
+    if(useDlss)output_buffer_o->setStream(nullptr);
+    if(useDlss && state.params.dlss.surfaceHits) {
+        SurfaceMotionInput input{state.params.dlss.surfaceHits,state.params.dlss.instances,state.params.dlss.motion,
+            state.params.cam,state.params.dlss_previous_camera,unsigned(state.params.width),unsigned(state.params.height),state.params.dlss.historyValid,state.params.dlss.jitter};
+        if(defaultScene.megaSurfaces)defaultScene.megaSurfaces->resolveMotion(input);
+        if(defaultScene.water)defaultScene.water->resolveMotion(input);
+    } else {
+        if(defaultScene.megaSurfaces)defaultScene.megaSurfaces->clearMotion();
+        if(defaultScene.water)defaultScene.water->clearMotion();
+    }
+    const bool finishMegaBeforeDenoise=!useDlss;
+    if(deferMegaSurfaces && finishMegaBeforeDenoise)defaultScene.prepareMegaSurfaces();
     float traceMs=0;
     if(profile){
         if(!traceEndRecorded)CUDA_CHECK(cudaEventRecord(traceEnd,renderStream));
@@ -3143,6 +3168,8 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         }
         if (useDlss) {
             defaultScene.dlssMotion.commit();
+            if(defaultScene.megaSurfaces)defaultScene.megaSurfaces->commitMotion();
+            if(defaultScene.water)defaultScene.water->commitMotion();
             defaultScene.dlssSceneChanged = false;
         } else state.denoiser.exec();
         if (!state.denoiserDisplay) state.denoiserDisplay=std::make_unique<DenoiserDisplay>();
@@ -3169,6 +3196,9 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
                 state.params.frame_time,up2x?2u:1u);
         }
     }
+    // NGX may drain the context before inference. Submit the next pose after
+    // that boundary, so it overlaps RR/display instead of delaying this image.
+    if(deferMegaSurfaces && !finishMegaBeforeDenoise)defaultScene.prepareMegaSurfaces();
     const auto unmapStart=std::chrono::steady_clock::now();
     if(!queuedViewportReadback)output_buffer_o->unmap();
     if(profile)outputUnmapMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-unmapStart).count();

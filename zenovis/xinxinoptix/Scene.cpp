@@ -10,53 +10,50 @@
 #include <glm/gtx/transform.hpp>
 
 #include <vector>
+#include <limits>
 #include <zeno/utils/orthonormal.h>
 
-bool OptixScene::prepareDlssMotion(const CameraInfo &camera, DlssLaunchParameters &launch)
-{
-    if (!dlssSceneChanged) return dlssMotion.prepare({}, camera, false, launch);
-    std::vector<xinxinoptix::DlssSceneMotion::Instance> instances;
-    SceneNode scratch;
-    InstanceCollector collector(scratch);
-    // Streamed CLAS has no stable previous vertex indices. Camera-only frames
-    // can reuse world-space reprojection, but changed procedural surfaces must
-    // reset RR rather than borrow motion from an unrelated triangle mesh.
-    bool complete = std::none_of(streamedGeometry.begin(),streamedGeometry.end(),
-        [](const auto& source){return source.second.handle!=0;});
-    for (const std::string category : {"Dynamic", "Static"}) {
-        const auto groups = sceneJson.find(category + "RenderGroups");
-        const auto entries = sceneJson.find(category + "Entries");
-        if (groups == sceneJson.end() || entries == sceneJson.end()) continue;
-        std::function<void(const std::string&, const m3r4c&, const std::string&, unsigned)> visit;
-        visit = [&](const std::string &key, const m3r4c &world, const std::string &path, unsigned depth) {
-            if (depth > 32) { complete = false; return; }
-            auto candidate = candidates.find(key);
-            if (candidate != candidates.end()) {
-                if (!candidate->second.handle) return;
-                const auto geometry = sceneJson[brikey][key]["Geom"].get<std::string>();
-                auto mesh = _meshes_.find(geometry);
-                instances.push_back({path, candidate->second.handle, world,
-                    mesh == _meshes_.end() ? nullptr : mesh->second});
-                return;
-            }
-            auto group = groups->find(key);
-            if (group == groups->end()) return;
-            forEachGroupChildInstance(*group, collector,
-                [&](const std::string &child, const m3r4c &local, uint32_t, const std::string &identity) {
-                    visit(child, composeAffine(world, local), path + "/" + child + "[" + identity + "]", depth + 1);
-                });
-        };
-        for (const auto &entry : entries->items()) {
-            for (const auto &matrixKey : entry.value()) {
-                const auto key = matrixKey.get<std::string>();
-                auto matrices = matrix_map.find(key);
-                if (matrices == matrix_map.end()) continue;
-                for (size_t i = 0; i < matrices->second.size(); ++i)
-                    visit(entry.key(), matrices->second[i], category + "/" + entry.key() + "[" + key + ":" + std::to_string(i) + "]", 0);
-            }
+bool OptixScene::prepareDlssMotion(const CameraInfo& camera,DlssLaunchParameters& launch) {
+    using namespace xinxinoptix;
+    const auto native=[](SceneNode* node){
+        DlssNativeInstances view;view.identity=node->motionIdentity;view.revision=node->revision;
+        view.transformRevision=node->revision;view.host=node->hostInstances.data();view.count=unsigned(node->hostInstances.size());
+        view.placementIds=node->hostPlacementIds.data();
+        view.device=node->gpuDirty?nullptr:reinterpret_cast<const OptixInstance*>(node->buildWorkspace.instances.handle);return view;
+    };
+    const auto resolve=[&](OptixTraversableHandle handle)->std::optional<DlssNativeInstances> {
+        if(lightsWrapper.lightIasHandle && handle==lightsWrapper.lightIasHandle){DlssNativeInstances out;out.passthrough=true;return out;}
+        const auto owned=ownedGroupHandles.find(handle);
+        if(owned!=ownedGroupHandles.end())return native(owned->second.node);
+        for(const auto& [name,source]:streamedGeometry)if(source.handle==handle && source.depth>1){
+            if(!source.instances.data)throw std::runtime_error("Streamed IAS is missing its published instance input: "+name);
+            DlssNativeInstances out;out.identity=source.identity;out.revision=source.version;out.transformRevision=source.instances.transformRevision;
+            out.device=source.instances.data;out.count=source.instances.count;out.deviceLeaves=true;return out;
         }
-    }
-    return dlssMotion.prepare(std::move(instances), camera, dlssSceneChanged, launch) && complete;
+        return std::nullopt;
+    };
+    const auto geometry=[&](OptixTraversableHandle handle){
+        DlssNativeGeometry out;
+        const auto name=gas_to_obj_id.find(handle);
+        if(name!=gas_to_obj_id.end()){
+            out.identity=name->second;const auto mesh=_meshes_.find(name->second);
+            if(mesh!=_meshes_.end())out.mesh=mesh->second;
+        }else{
+            for(const auto& [key,source]:streamedGeometry)if(source.handle==handle){out.identity="stream:"+key;out.rigid=true;break;}
+            if(out.identity.empty())out.identity="gas:"+std::to_string(handle);
+        }
+        return out;
+    };
+    DlssNativeInstances root;const bool direct=bool(dlssDirectMotion);
+    if(direct){
+        OptixInstance instance{};instance.traversableHandle=dlssDirectMotion->gas;instance.visibilityMask=255;
+        std::copy(dlssDirectMotion->transform.begin(),dlssDirectMotion->transform.end(),instance.transform);
+        instance.transform[3]-=camera.eye.x;instance.transform[7]-=camera.eye.y;instance.transform[11]-=camera.eye.z;
+        if(!dlssNativeRootRevision || std::memcmp(&instance,dlssNativeRoot.data(),sizeof(instance))){dlssNativeRoot[0]=instance;++dlssNativeRootRevision;}
+        root.identity=rootNode.motionIdentity;root.revision=dlssNativeRootRevision;
+        root.transformRevision=dlssNativeRootRevision;root.host=dlssNativeRoot.data();root.count=1;
+    }else root=native(&rootNode);
+    return dlssMotion.prepareIndexed(OptixUtil::context,root,direct,resolve,geometry,camera,dlssSceneChanged,launch);
 }
 
 void OptixScene::preload_mesh(const std::string &key, const std::string &mtlid, 
@@ -159,6 +156,7 @@ void OptixScene::updateDrawObjects(uint16_t sbt_count) {
 
     bool matChange = mesh->dirty & GeoChange::MateChange;
     if (matChange) {
+        ++mesh->motionMaterialRevision;
 
         if (dat.mtlidList.size()>1) {
 

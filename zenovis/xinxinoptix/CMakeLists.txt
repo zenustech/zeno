@@ -6,6 +6,14 @@ endif()
 
 set(OPTIX_PATH ${CMAKE_CURRENT_SOURCE_DIR})
 add_subdirectory(${CMAKE_SOURCE_DIR}/projects/rtxmg rtxmg)
+
+enable_language(CUDA)
+add_library(zeno_dlss_motion STATIC DlssMotionGpu.cu)
+set_target_properties(zeno_dlss_motion PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+  CUDA_ARCHITECTURES "75-real;89-real;75-virtual")
+target_link_libraries(zeno_dlss_motion PUBLIC CUDA::cudart_static)
+target_compile_options(zeno_dlss_motion PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
+target_link_libraries(zenovis PRIVATE zeno_dlss_motion)
 target_link_libraries(zenovis PRIVATE zeno_cluster_runtime)
 target_link_libraries(zenovis PRIVATE zeno_water_surface)
 target_link_libraries(zenovis PRIVATE zeno_mega_surface)
@@ -34,6 +42,8 @@ target_sources(zenovis PRIVATE
   DlssReflection.h
   DlssSceneMotion.cpp
   DlssSceneMotion.h
+  DlssInstanceGraph.cpp
+  DlssInstanceGraph.h
   RenderCamera.h
   DenoiserDisplay.cpp
   DenoiserDisplay.h
@@ -218,6 +228,7 @@ set(OPTIX_VERSION
     "${_optix_version_major}.${_optix_version_minor}.${_optix_version_patch}")
 set(OptiX_VERSION "${OPTIX_VERSION}")
 set(OptiX_INCLUDE_DIR "${OptiX_ROOT_DIR}/include")
+target_include_directories(zeno_dlss_motion PRIVATE "${OptiX_INCLUDE_DIR}")
 set(OptiX_FOUND TRUE)
 if (NOT TARGET OptiX::OptiX)
     add_library(OptiX::OptiX INTERFACE IMPORTED GLOBAL)
@@ -337,6 +348,7 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@WaterGeometry.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@WaterHitShader.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/@MegaSurfaceGeometry.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@SurfaceMotion.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@MegaSurfaceHitShader.cu
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@ClusterDevice.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@ClusterMaterialDevice.h

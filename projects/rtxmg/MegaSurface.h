@@ -2,7 +2,10 @@
 #include "MegaSceneSource.h"
 #include "MegaSurfaceDevice.h"
 #include "WaterSurface.h"
+#include "PublishedInstances.h"
 #include <optix_types.h>
+
+struct SurfaceMotionInput;
 
 namespace zeno::mega {
 inline std::string surfaceShaderKey(const std::string &material) {
@@ -20,6 +23,8 @@ struct SurfaceSettings {
 };
 struct SurfaceStats {
   uint64_t version = 0, bytes = 0;
+  // Changes with the published pose/placements, independently of its LOD cut.
+  uint64_t contentRevision = 0;
   unsigned objects = 0, clusters = 0, triangles = 0, maxSegments = 0;
   float evaluateMs = 0, selectMs = 0, tessellateMs = 0, clasMs = 0, gasMs = 0,
         iasMs = 0;
@@ -50,8 +55,12 @@ public:
   void prepare(OptixDeviceContext, unsigned maxSbt, const SurfaceSettings &,
                 water::View);
   void rendered(cudaStream_t, bool auxiliary = false);
+  void resolveMotion(const SurfaceMotionInput&);
+  void commitMotion();
+  void clearMotion();
   OptixTraversableHandle handle() const;
   unsigned depth() const;
+  PublishedInstances publishedInstances() const;
   unsigned objectCount() const;
   void setFirstSlot(unsigned);
   const std::vector<zeno_mega_surface::Object> &objects() const;
@@ -67,6 +76,8 @@ struct SurfacePublication {
   OptixTraversableHandle handle = 0;
   uint64_t version = 0;
   unsigned depth = 0;
+  uint64_t contentVersion = 0;
+  PublishedInstances instances{};
 };
 class SurfaceScene {
   struct Impl;
@@ -80,6 +91,9 @@ public:
               bool deferBuild = false);
   void prepare(OptixDeviceContext);
   void rendered(cudaStream_t, bool auxiliary = false);
+  void resolveMotion(const SurfaceMotionInput&);
+  void commitMotion();
+  void clearMotion();
   zeno_mega_surface::Launch launch() const;
   const std::vector<SurfacePublication> &publications() const;
   SurfaceStats statistics() const;

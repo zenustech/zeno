@@ -2083,5 +2083,9 @@ std::array<uint64_t,2> Runtime::residencyMemory() const {
 uint64_t Runtime::allocatorCacheLimit() const {return impl->residencyHeap.cacheBytes;}
 void Runtime::setAllocatorCacheBudget(uint64_t bytes) {impl->residencyHeap.setCacheBudget(bytes);}
 std::vector<ReferenceCut> Runtime::referenceCut() const { return impl->referenceCuts(); }
+zeno::mega::PublishedInstances Runtime::publishedInstances() const {
+    if(impl->front<0)return {};
+    return {ptr<const OptixInstance>(impl->scenes[impl->front].instances.p),uint32_t(impl->placementHost.size()),1};
+}
 void Runtime::validateCut() const { impl->validateCut(); }
 } // namespace zeno::cluster

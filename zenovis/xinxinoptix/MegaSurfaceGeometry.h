@@ -74,6 +74,17 @@ __forceinline__ __device__ bool sourceMaterial() {
   const Object *o;
   return cluster(o) && o->sourceMaterials && o->materials;
 }
+__device__ inline void motionHit(SurfaceMotionHit& hit,float3 point,unsigned transform) {
+  unsigned id=optixGetClusterId();hit.object=id>>ObjectBits;
+  const Object* o;const auto* c=cluster(o);
+  if(!c){hit.object=SurfaceMotionInvalid;return;}
+  hit.point=point;hit.transform=transform;hit.instance=dlssOriginalInstanceId(params.dlss.instances,params.dlss.instanceCount,optixGetGASTraversableHandle(),optixGetInstanceId());
+  const auto bary=optixGetTriangleBarycentrics();
+  if(!c->segments){hit.face=(c->face+optixGetPrimitiveIndex())|SurfaceMotionRaw;hit.uv=bary;return;}
+  hit.face=c->face;const auto indices=triangle(optixGetPrimitiveIndex(),c->segments);
+  hit.uv=(1-bary.x-bary.y)*vertexDomain(*o,*c,indices.x)+
+      bary.x*vertexDomain(*o,*c,indices.y)+bary.y*vertexDomain(*o,*c,indices.z);
+}
 __forceinline__ __device__ MatOutput evaluate(const MatInput &attrs,
                                               float footprint) {
   const Object *o;

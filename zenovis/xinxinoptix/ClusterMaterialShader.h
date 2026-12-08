@@ -54,7 +54,7 @@ struct Surface {
 };
 __forceinline__ __device__ const Material* resolve(const Cluster& c,const PlacementMaterials*& placement) {
     const auto& launch=params.cluster_materials;
-    const unsigned int p=optixGetInstanceId(),triangle=optixGetPrimitiveIndex();
+    const unsigned int p=dlssOriginalInstanceId(params.dlss.instances,params.dlss.enabled?params.dlss.instanceCount:0,optixGetGASTraversableHandle(),optixGetInstanceId()),triangle=optixGetPrimitiveIndex();
     if(p>=launch.placementCount||triangle>=c.triangles||!c.materials){atomicOr(launch.missing,2u);return nullptr;}
     placement=launch.placements+p;const unsigned int slot=c.materials[triangle];
     if(slot>=placement->count){atomicOr(launch.missing,2u);return nullptr;}

@@ -14,7 +14,7 @@ bool equal(const zeno_water_device::Launch& a,const zeno_water_device::Launch& b
 }
 }
 struct SceneRuntime::Impl {
-    struct Source {std::unique_ptr<Runtime> runtime;unsigned slot=0;bool visible=false;uint64_t nativeVersion=0,version=0;};
+    struct Source {std::unique_ptr<Runtime> runtime;unsigned slot=0;bool visible=false;uint64_t nativeVersion=0,version=0,nativeContentVersion=0,contentVersion=0;};
     std::map<std::string,Source> sources;
     std::vector<PublishedSurface> published;
     std::vector<zeno_water_device::Launch> directory;
@@ -22,7 +22,7 @@ struct SceneRuntime::Impl {
     zeno_water_device::Launch* upload=nullptr;
     cudaEvent_t copied{};
     bool haveCopy=false;
-    uint64_t slots=0,nextVersion=0;
+    uint64_t slots=0,nextVersion=0,nextContentVersion=0;
     Statistics stats;
     Impl() {
         try {
@@ -64,12 +64,14 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
     for(const auto& input:surfaces) {
         auto inserted=p.sources.try_emplace(input.key);auto& source=inserted.first->second;
         if(inserted.second){source.slot=p.allocateSlot();source.version=++p.nextVersion;changed=true;}
-        bool sourceChanged=source.visible!=input.visible;source.visible=input.visible;
+        bool sourceChanged=source.visible!=input.visible,contentChanged=sourceChanged;source.visible=input.visible;
         if(input.visible) {
             if(!source.runtime)source.runtime=std::make_unique<Runtime>();
             auto settings=input.settings;settings.clusterIdBase=source.slot*zeno_water_device::ObjectClusterSpan;
             source.runtime->update(context,maxSbt,{settings},view,interactive);
             const auto s=source.runtime->statistics();sourceChanged|=source.nativeVersion!=s.revision;
+            contentChanged|=source.nativeContentVersion!=s.contentRevision;
+            source.nativeContentVersion=s.contentRevision;
             if(source.nativeVersion!=s.revision) {
                 total.fftMs+=s.fftMs;total.tessellationMs+=s.tessellationMs;total.clasMs+=s.clasMs;total.gasMs+=s.gasMs;
                 total.reusedTopology&=s.reusedTopology;
@@ -82,6 +84,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
         }
         if(source.runtime)total.bytes+=source.runtime->statistics().bytes;
         if(sourceChanged){source.version=++p.nextVersion;changed=true;}
+        if(contentChanged)source.contentVersion=++p.nextContentVersion;
     }
     std::vector<zeno_water_device::Launch> directory;
     p.published.clear();p.published.reserve(p.sources.size());
@@ -89,7 +92,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
         if(directory.size()<=source.slot)directory.resize(source.slot+1);
         const auto handle=source.visible && source.runtime?source.runtime->handle():0;
         if(handle)directory[source.slot]=source.runtime->launch();
-        p.published.push_back({key,handle,source.version});
+        p.published.push_back({key,handle,source.version,source.contentVersion});
     }
     const bool directoryChanged=directory.size()!=p.directory.size() ||
         !std::equal(directory.begin(),directory.end(),p.directory.begin(),equal);
@@ -101,6 +104,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
     }
     total.bytes+=sizeof(zeno_water_device::Launch)*zeno_water_device::MaxSceneSurfaces;
     total.revision=p.stats.revision+(changed?1:0);if(total.minDepth==~0u)total.minDepth=0;
+    total.contentRevision=p.nextContentVersion;
     total.submitMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     p.stats=total;return changed;
 }
@@ -108,6 +112,15 @@ void SceneRuntime::rendered(cudaStream_t stream,bool auxiliary) {
     for(auto& [_,source]:impl->sources)if(source.visible && source.runtime)source.runtime->rendered(stream,auxiliary);
 }
 zeno_water_device::SceneLaunch SceneRuntime::launch() const {return {impl->deviceDirectory,unsigned(impl->directory.size())};}
+void SceneRuntime::resolveMotion(const SurfaceMotionInput& input) {
+    for(auto& [_,source]:impl->sources)if(source.visible && source.runtime)source.runtime->resolveMotion(input);
+}
+void SceneRuntime::commitMotion() {
+    for(auto& [_,source]:impl->sources)if(source.visible && source.runtime)source.runtime->commitMotion();
+}
+void SceneRuntime::clearMotion() {
+    for(auto& [_,source]:impl->sources)if(source.runtime)source.runtime->clearMotion();
+}
 const std::vector<PublishedSurface>& SceneRuntime::publications() const {return impl->published;}
 Statistics SceneRuntime::statistics() const {return impl->stats;}
 } // namespace zeno::water

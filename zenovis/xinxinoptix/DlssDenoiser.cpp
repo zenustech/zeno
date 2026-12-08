@@ -187,6 +187,8 @@ struct DlssDenoiser::Impl
     CameraInfo previous = {};
     float2 jitter = {};
     Image color, diffuse, specular, normal, depth, motion, specularHitDistance, output;
+    SurfaceMotionHit* surfaceHits=nullptr;
+    size_t surfaceHitBytes=0;
     CUcontext context = nullptr;
     std::unique_ptr<DenoiserDisplay> conversion = std::make_unique<DenoiserDisplay>();
     void checkContext() const
@@ -199,6 +201,7 @@ struct DlssDenoiser::Impl
     {
         // No allocation is released while NGX is using its surfaces.
         CUDA_CHECK(cudaStreamSynchronize(0));
+        if(surfaceHits){CUDA_CHECK(cudaFree(surfaceHits));surfaceHits=nullptr;surfaceHitBytes=0;}
         if (feature)
             ngxCheck(NVSDK_NGX_CUDA_ReleaseFeature(feature), "Release DLSS RR");
         feature = nullptr;
@@ -217,6 +220,7 @@ struct DlssDenoiser::Impl
             ContextScope scope(context);
             trace("synchronize");
             cudaStreamSynchronize(0);
+            if(surfaceHits)cudaFree(surfaceHits);
             trace("release feature");
             if (feature) NVSDK_NGX_CUDA_ReleaseFeature(feature);
             trace("destroy parameters");
@@ -381,8 +385,17 @@ void DlssDenoiser::invalidate()
     impl->reset = true;
 #endif
 }
+bool DlssDenoiser::reflectionMotionEnabled() const
+{
+#ifdef ZENO_WITH_DLSS
+    return impl->reflectionMotion;
+#else
+    return false;
+#endif
+}
+
 void DlssDenoiser::beginFrame(const CameraInfo &c, bool reset, DlssLaunchParameters &launch,
-                              CameraInfo &previous)
+                              CameraInfo &previous,bool proceduralMotion)
 {
 #ifdef ZENO_WITH_DLSS
     auto &s = *impl;
@@ -393,11 +406,11 @@ void DlssDenoiser::beginFrame(const CameraInfo &c, bool reset, DlssLaunchParamet
     if (s.hasPrevious)
     {
         const auto &p = s.previous;
-        const float3 delta = {c.eye.x - p.eye.x, c.eye.y - p.eye.y, c.eye.z - p.eye.z};
+        // Translation is covered by reprojection. Lens focus distance does
+        // not measure scene scale and cannot distinguish travel from a cut.
         reset |= c.width != p.width || c.height != p.height || c.focal_length != p.focal_length ||
                  c.horizontal_shift != p.horizontal_shift || c.vertical_shift != p.vertical_shift ||
-                 dot3(c.front, p.front) < .5f || dot3(c.up, p.up) < .5f ||
-                 dot3(delta, delta) > std::pow(std::fmax(1.f, c.focal_distance * .5f), 2.f);
+                 dot3(c.front, p.front) < .5f || dot3(c.up, p.up) < .5f;
     }
     s.reset |= reset;
     previous = s.hasPrevious && !s.reset ? s.previous : c;
@@ -408,6 +421,13 @@ void DlssDenoiser::beginFrame(const CameraInfo &c, bool reset, DlssLaunchParamet
     launch.depth = static_cast<float *>(s.depth.staging);
     launch.specularHitDistance = static_cast<float *>(s.specularHitDistance.staging);
     launch.motion = static_cast<float2 *>(s.motion.staging);
+    const auto surfaceBytes=proceduralMotion?size_t(s.width)*s.height*sizeof(SurfaceMotionHit):0;
+    if(surfaceBytes!=s.surfaceHitBytes) {
+        if(s.surfaceHits)CUDA_CHECK(cudaFreeAsync(s.surfaceHits,0));
+        s.surfaceHits=nullptr;s.surfaceHitBytes=surfaceBytes;
+        if(surfaceBytes)CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&s.surfaceHits),surfaceBytes,0));
+    }
+    launch.surfaceHits=s.surfaceHits;
     launch.jitter = s.jitter;
     launch.sampleIndex = 0;
     launch.frameIndex = s.frame;

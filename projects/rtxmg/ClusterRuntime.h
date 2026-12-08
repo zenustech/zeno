@@ -1,5 +1,6 @@
 #pragma once
 #include "ClusterCache.h"
+#include "PublishedInstances.h"
 #include "ClusterDevice.h"
 #include "ClusterLod.h"
 #include "ClusterOpacity.h"
@@ -87,6 +88,7 @@ class Runtime {
     // Physical allocator counters for budget checks and resource snapshots.
     std::array<uint64_t,2> residencyMemory() const; // Reserved, used bytes.
     std::vector<ReferenceCut> referenceCut() const;
+    zeno::mega::PublishedInstances publishedInstances() const;
     void validateCut() const;
 
   private:

@@ -39,6 +39,17 @@ __forceinline__ __device__ void attributes(MatInput& attrs,float2* uv) {
     }
     attrs.proceduralTriangle=true;attrs.triangleUVs=uv;attrs.vertex_idx=make_uint3(0,1,2);
 }
+__device__ inline void motionHit(SurfaceMotionHit& hit,float3 point,unsigned transform) {
+    auto id=optixGetClusterId();const unsigned slot=id>>zeno_water_device::ObjectClusterBits;
+    const auto* o=object(id);
+    if(!o || id>=o->patchCount){hit.object=SurfaceMotionInvalid;return;}
+    hit.face=o->patches[id].surface;
+    if(hit.face>=o->surfaceCount){hit.object=SurfaceMotionInvalid;return;}
+    const auto& s=o->surfaces[hit.face];
+    const auto local=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,point):point;
+    hit.object=SurfaceMotionWater|slot;hit.point=point;hit.transform=transform;hit.instance=0;
+    hit.uv=make_float2((local.x-s.center[0])/s.size[0],(local.z-s.center[2])/s.size[1]);
+}
 __forceinline__ __device__ float3 debug(unsigned int mode) {
     auto id=optixGetClusterId();const auto* o=object(id);
     if(!o || id>=o->patchCount)return make_float3(1,0,1);

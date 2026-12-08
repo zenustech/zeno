@@ -9,6 +9,7 @@
 #include <optix_types.h>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace zeno::mega::surface {
@@ -93,6 +94,11 @@ struct Buffer {
     if (p && owner) owner->releaseDrained(p, bytes);
     else if (p)
       cudaFree(ptr<void>(p));
+  }
+  void swap(Buffer& other) noexcept {
+    using std::swap;
+    swap(p,other.p);swap(bytes,other.bytes);swap(owner,other.owner);
+    swap(defaultOwner,other.defaultOwner);swap(dedicatedScratch,other.dedicatedScratch);
   }
   void reserve(size_t n, cudaStream_t stream, BuildPool* pool = nullptr) {
     if (n <= bytes)

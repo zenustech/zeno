@@ -5,6 +5,7 @@
 #include "MegaSurfaceSampling.h"
 #include "MegaSurfaceTopology.h"
 #include "ScenePlacements.h"
+#include "../../zenovis/xinxinoptix/SurfaceMotion.h"
 #include <algorithm>
 #include <chrono>
 #include <cub/cub.cuh>
@@ -435,9 +436,72 @@ void evalStencils(const StencilGPU &s, const Buffer &input, Buffer &output,
         ptr<float>(s.weights.p), ptr<float3>(input.p),
         ptr<float3>(output.p) + offset);
 }
+void evaluatePoints(const MeshGPU& mesh,FrameSample sample,Buffer& control,
+                    Buffer& quad,Buffer& points,cudaStream_t stream,BuildPool* pool=nullptr) {
+  const auto& topology=mesh.topology;
+  const auto count=unsigned(mesh.mesh->frames[0].size());
+  control.reserve(size_t(count)*sizeof(float3),stream,pool);
+  animate<<<(count+127)/128,128,0,stream>>>(ptr<float3>(mesh.frames.p),count,
+      sample.first,sample.second,sample.blend,ptr<float3>(control.p));
+  points.reserve(size_t(topology.refinedCount)*sizeof(float3),stream,pool);
+  const Buffer* input=&control;
+  if(topology.quadrangulation.size()) {
+    quad.reserve(size_t(topology.controlCount)*sizeof(float3),stream,pool);
+    evalStencils(mesh.quadrangulation,control,quad,0,stream);input=&quad;
+  }
+  check(cudaMemcpyAsync(ptr<void>(points.p),ptr<void>(input->p),
+      size_t(topology.controlCount)*sizeof(float3),cudaMemcpyDeviceToDevice,stream));
+  evalStencils(mesh.refinement,*input,points,topology.controlCount,stream);
+}
+struct MotionDescriptor {
+  Evaluation current,previous;
+  unsigned valid;
+};
+__global__ void resolveSurfaceMotion(SurfaceMotionInput input,const MotionDescriptor* objects,
+                                    unsigned first,unsigned count) {
+  const auto pixel=blockIdx.x*blockDim.x+threadIdx.x;
+  if(pixel>=input.width*input.height)return;
+  const auto hit=input.hits[pixel];
+  if(hit.object<first || hit.object-first>=count)return;
+  const auto& object=objects[hit.object-first];
+  if(!object.valid || hit.transform==SurfaceMotionInvalid) {
+    input.output[pixel]=make_float2(1.e9f);return;
+  }
+  float3 previous=hit.point;
+  if(object.current.animated && object.current.points!=object.previous.points) {
+    const unsigned face=hit.face&~SurfaceMotionRaw;
+    if(hit.face&SurfaceMotionRaw) {
+      const auto f=object.current.faces[face];
+      if(object.previous.displace && hasTexture(object.previous.materials[f.material].displacementMap)) {
+        // Raw CLAS displaces its three corners before interpolation. Use the
+        // same evaluator as construction so motion follows the actual surface.
+        float3 a,b,c,normal;
+        evaluate(object.previous,face,edgeUV(0,0),a,normal);
+        evaluate(object.previous,face,edgeUV(1,0),b,normal);
+        evaluate(object.previous,face,edgeUV(2,0),c,normal);
+        previous=(1-hit.uv.x-hit.uv.y)*a+hit.uv.x*b+hit.uv.y*c;
+      } else previous=(1-hit.uv.x-hit.uv.y)*object.previous.points[f.vertices[0]]+
+          hit.uv.x*object.previous.points[f.vertices[1]]+hit.uv.y*object.previous.points[f.vertices[2]];
+    } else {
+      float3 current,normal;
+      evaluate(object.current,face,hit.uv,current,normal);
+      evaluate(object.previous,face,hit.uv,previous,normal);
+      // Move material displacement with the deformed frame, while preserving
+      // the residual between the tessellated hit and the evaluated surface.
+      previous+=hit.point-current;
+    }
+  }
+  surfaceMotionWrite(input,pixel,hit,previous);
+}
 } // namespace
 struct SurfaceRuntime::Impl {
   struct ModelBank;
+  struct MotionPose {
+    Buffer points[2],control,quad;
+    FrameSample samples[2]{};
+    bool valid[2]{};
+    int previous=-1,current=-1;
+  };
   struct PoseCorners {
     Buffer samples;
     FrameSample sample{};
@@ -449,6 +513,7 @@ struct SurfaceRuntime::Impl {
     std::vector<Matrix> transforms;
     std::shared_ptr<ModelBank> snapshots[2];
     std::unique_ptr<PoseCorners> corners;
+    std::unique_ptr<MotionPose> motion;
   };
   struct ModelBank {
     Buffer control, quad, refined, rates, counts, prefix, scan, transforms, storage;
@@ -533,6 +598,8 @@ struct SurfaceRuntime::Impl {
     bool wasRead = false, wasAuxiliary = false;
     SurfaceStats stats;
     uint64_t requestedUpdate = 0, poseGeneration = 0;
+    std::vector<Matrix> placements;
+    std::vector<InstancePlacement> authoredInstances;
     float frame = 0;
     Playback playback = Playback::Loop;
     bool isIAS = false;
@@ -553,8 +620,14 @@ struct SurfaceRuntime::Impl {
   std::vector<unsigned> instanceModels;
   unsigned firstSlot = 0;
   Bank banks[2];
+  Buffer motionDescriptors;
+  int motionActive=-1;
+  Pinned<MotionDescriptor> motionUpload;
+  Event motionCopied;
+  bool haveMotionCopy=false,haveMotionHistory=false,retainMotionPoints=false;
+  bool motionSourceMaterials=false,previousMotionSourceMaterials=false;
   int active = -1, pending = -1;
-  uint64_t revision = 0;
+  uint64_t revision = 0, contentRevision = 0;
   uint64_t updates = 0, evaluatedPoses = 0, comparedFaces = 0,
            changedFaces = 0, rebuiltClusters = 0;
   uint64_t poseGeneration = 0;
@@ -774,6 +847,11 @@ struct SurfaceRuntime::Impl {
     check(cudaEventSynchronize(b.done.event));
     buildPool.maintain(true);
     outputPool.maintain(true);
+    if (active < 0 || b.poseGeneration != banks[active].poseGeneration ||
+        b.placements != banks[active].placements ||
+        b.authoredInstances != banks[active].authoredInstances)
+      ++contentRevision;
+    b.stats.contentRevision = contentRevision;
     active = pending;
     pending = -1;
     if (!b.isIAS)
@@ -1128,13 +1206,13 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
             ptr<Cluster>(m.clusters.p),
             ptr<float3>(positions), ptr<Vertex>(m.attributes.p));
       }
-      // These are construction inputs, not ray-visible pose data. Their last
-      // consumers are ordered before the frees on this stream. Keeping them in
-      // both pose banks otherwise pins every character's high-water allocation
-      // long after animation stops. Rates remain for stitched UV reconstruction.
+      // Release construction inputs after their last consumers on this stream.
+      // Keep refined animated points only until motion resolution takes ownership;
+      // otherwise both banks pin every character's high-water allocation.
+      // Rates remain for stitched UV reconstruction.
       m.control.release(p.stream);
       m.quad.release(p.stream);
-      m.refined.release(p.stream);
+      if(!p.retainMotionPoints || mesh.mesh->frames.size()<2)m.refined.release(p.stream);
       m.counts.release(p.stream);
       m.prefix.release(p.stream);
       m.scan.release(p.stream);
@@ -1350,6 +1428,8 @@ bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
   b.stats = {};
   b.requestedUpdate = p.updates;
   b.poseGeneration = p.poseGeneration;
+  b.placements = settings.placements;
+  b.authoredInstances = settings.instances;
   b.frame = settings.frame;
   b.playback = settings.playback;
   b.stats.objects = unsigned(p.models.size());
@@ -1518,6 +1598,12 @@ void SurfaceRuntime::rendered(cudaStream_t stream, bool auxiliary) {
 OptixTraversableHandle SurfaceRuntime::handle() const {
   return impl->active < 0 ? 0 : impl->banks[impl->active].handle;
 }
+PublishedInstances SurfaceRuntime::publishedInstances() const {
+  if(impl->active<0)return {};
+  const auto& bank=impl->banks[impl->active];
+  if(!bank.isIAS)return {};
+  return {ptr<const OptixInstance>(bank.instances.p),uint32_t(bank.instanceUpload.size()),1};
+}
 unsigned SurfaceRuntime::depth() const {
   return impl->active < 0 ? (impl->needsIAS() ? 2u : 1u)
                           : (impl->banks[impl->active].isIAS ? 2u : 1u);
@@ -1529,6 +1615,72 @@ void SurfaceRuntime::setFirstSlot(unsigned slot) {
   if (impl->active >= 0 || slot + impl->models.size() > MaxObjects)
     throw std::runtime_error("Invalid Mega surface directory reassignment");
   impl->firstSlot = slot;
+}
+void SurfaceRuntime::resolveMotion(const SurfaceMotionInput& input) {
+  auto& p=*impl;if(p.active<0 || !input.hits)return;
+  p.motionActive=p.active;p.retainMotionPoints=true;
+  const auto& bank=p.banks[p.active];
+  p.motionSourceMaterials=bank.objects.front().sourceMaterials!=0;
+  if(p.haveMotionCopy)check(cudaEventSynchronize(p.motionCopied.event));
+  p.motionUpload.reserve(p.models.size());
+  for(size_t i=0;i<p.models.size();++i) {
+    auto& model=p.models[i];const auto& mesh=*model.mesh;
+    MotionDescriptor descriptor{};
+    descriptor.valid=p.haveMotionHistory && p.motionSourceMaterials==p.previousMotionSourceMaterials;
+    descriptor.current={ptr<Face>(mesh.faces.p),ptr<Patch>(mesh.patches.p),ptr<Node>(mesh.nodes.p),
+        ptr<int>(mesh.indices.p),nullptr,ptr<Material>(mesh.materials.p),mesh.linear,mesh.mesh->frames.size()>1,
+        p.motionSourceMaterials};
+    descriptor.previous=descriptor.current;
+    if(descriptor.current.animated) {
+      if(!model.motion)model.motion=std::make_unique<Impl::MotionPose>();
+      auto& motion=*model.motion;
+      const auto sample=animationSample(double(bank.frame)+model.offset,unsigned(mesh.mesh->frames.size()),bank.playback);
+      const auto same=[&](int slot){return slot>=0 && motion.valid[slot] &&
+          motion.samples[slot].first==sample.first && motion.samples[slot].second==sample.second && motion.samples[slot].blend==sample.blend;};
+      motion.current=same(motion.previous)?motion.previous:(motion.previous==0?1:0);
+      if(!same(motion.current)) {
+        auto& built=bank.models[i]->refined;
+        if(built.p)built.swap(motion.points[motion.current]);
+        else {
+          // First enable, or a cut built before motion tracking was enabled.
+          evaluatePoints(mesh,sample,motion.control,motion.quad,motion.points[motion.current],0);
+          motion.control.release(0);motion.quad.release(0);
+        }
+        motion.samples[motion.current]=sample;motion.valid[motion.current]=true;
+      }
+      // This is either the displaced old history buffer after the swap, or a
+      // redundant build of an already cached held pose. Its AS readers finished
+      // before this bank was published; current/previous RR points stay owned.
+      bank.models[i]->refined.release(0);
+      descriptor.current.points=ptr<float3>(motion.points[motion.current].p);
+      descriptor.previous.points=motion.previous<0?descriptor.current.points:ptr<float3>(motion.points[motion.previous].p);
+      descriptor.valid&=motion.previous>=0;
+    }
+    p.motionUpload.data[i]=descriptor;
+  }
+  const auto bytes=p.models.size()*sizeof(MotionDescriptor);
+  p.motionDescriptors.reserve(bytes,0);
+  check(cudaMemcpyAsync(ptr<void>(p.motionDescriptors.p),p.motionUpload.data,bytes,cudaMemcpyHostToDevice,0));
+  p.motionCopied.record(0);p.haveMotionCopy=true;
+  if(input.historyValid)resolveSurfaceMotion<<<(input.width*input.height+127)/128,128,0,0>>>(
+      input,ptr<MotionDescriptor>(p.motionDescriptors.p),p.firstSlot,unsigned(p.models.size()));
+  check(cudaGetLastError());
+  rendered(0,true);
+}
+void SurfaceRuntime::commitMotion() {
+  auto& p=*impl;if(p.motionActive<0)return;
+  for(auto& model:p.models)if(model.motion)model.motion->previous=model.motion->current;
+  p.haveMotionHistory=true;
+  p.previousMotionSourceMaterials=p.motionSourceMaterials;
+}
+void SurfaceRuntime::clearMotion() {
+  auto& p=*impl;if(!p.retainMotionPoints && !p.haveMotionHistory && !p.haveMotionCopy)return;
+  check(cudaStreamSynchronize(0));
+  p.retainMotionPoints=false;
+  for(auto& bank:p.banks)for(auto& model:bank.models)if(model)model->refined.release(p.stream);
+  for(auto& model:p.models)model.motion.reset();
+  p.motionDescriptors.release(0);
+  p.motionActive=-1;p.haveMotionHistory=false;p.haveMotionCopy=false;
 }
 const std::vector<Object> &SurfaceRuntime::objects() const {
   static const std::vector<Object> empty;
@@ -1559,6 +1711,7 @@ SurfaceStats SurfaceRuntime::statistics() const {
   s.bytes = p.textures.bytes() + p.buildPositions.bytes + p.scratch.bytes + p.templateData.bytes +
             p.templateHandles.bytes + p.templateArgs.bytes +
             p.templateSizes.bytes + p.templateSizeArgs.bytes + p.rawIndices.bytes;
+  s.bytes+=p.motionDescriptors.bytes;
   for (const auto &b : p.banks)
     s.bytes += b.gasHandles.bytes + b.handleSources.bytes + b.instances.bytes +
                b.instanceModels.bytes + b.ias.bytes + b.temp.bytes +
@@ -1567,6 +1720,8 @@ SurfaceStats SurfaceRuntime::statistics() const {
   for (const auto &model : p.models) {
     if (model.corners)
       s.bytes += model.corners->samples.bytes;
+    if(model.motion)s.bytes+=model.motion->points[0].bytes+model.motion->points[1].bytes+
+        model.motion->control.bytes+model.motion->quad.bytes;
     const auto &mesh = *model.mesh;
     if (seen.insert(&mesh).second)
       s.bytes += mesh.frames.bytes + mesh.faces.bytes + mesh.patches.bytes +

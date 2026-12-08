@@ -413,6 +413,7 @@ extern "C" __global__ void __raygen__rg()
             // A NaN z marks untracked history; all slots are finalized below.
             params.dlss.motion[dlss_index] = make_float2(0.f);
             params.dlss.depth[dlss_index] = __int_as_float(0x7fc00000);
+            if(params.dlss.surfaceHits)params.dlss.surfaceHits[dlss_index].object=SurfaceMotionInvalid;
             if(params.dlss.reflectionMotion)params.dlss.specularHitDistance[dlss_index]=__int_as_float(0x7fc00000);
         }
 #endif

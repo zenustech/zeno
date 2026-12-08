@@ -1,4 +1,5 @@
 #include "WaterSurface.h"
+#include "../../zenovis/xinxinoptix/SurfaceMotion.h"
 #include "WaterTessellation.h"
 #include "WaterSampling.h"
 #include "ClusterRuntime.h"
@@ -165,6 +166,24 @@ __global__ void fill(const Patch* patches,const Surface* surfaces,const Tessella
 __global__ void gasArguments(const TessellationStats* stats,CUdeviceptr handles,OptixClusterAccelBuildInputClustersArgs* args) {
     if(!threadIdx.x)*args={stats->clusters,0,handles};
 }
+__global__ void resolveWaterMotion(SurfaceMotionInput input,const zeno_water_device::Surface* current,
+                                  const zeno_water_device::Surface* previous,unsigned count,
+                                  unsigned previousCount,unsigned object) {
+    const unsigned pixel=blockIdx.x*blockDim.x+threadIdx.x;
+    if(pixel>=input.width*input.height)return;
+    const auto hit=input.hits[pixel];
+    if(hit.object!=(SurfaceMotionWater|object))return;
+    if(hit.face>=count || hit.face>=previousCount || hit.transform==SurfaceMotionInvalid) {
+        input.output[pixel]=make_float2(1.e9f,1.e9f);return;
+    }
+    const auto& a=current[hit.face];const auto& b=previous[hit.face];
+    const auto point=a.transformed?zeno_water_device::transformPoint(a.geometryToObject,hit.point):hit.point;
+    const float x=b.center[0]+hit.uv.x*b.size[0],z=b.center[2]+hit.uv.y*b.size[1];
+    const float residual=point.y-a.center[1]-zeno_water_device::sample(a,point.x,point.z).height;
+    auto previousPoint=make_float3(x,b.center[1]+zeno_water_device::sample(b,x,z).height+residual,z);
+    if(b.transformed)previousPoint=zeno_water_device::transformPoint(b.objectToGeometry,previousPoint);
+    surfaceMotionWrite(input,pixel,hit,previousPoint);
+}
 
 }
 
@@ -190,6 +209,14 @@ struct Runtime::Impl {
     };
     cudaStream_t stream{};
     Bank banks[2];
+    std::vector<std::unique_ptr<Buffer>> motionFields;
+    Buffer motionSurfaces;
+    Pinned<zeno_water_device::Surface> motionUpload;
+    Event motionCopied;
+    bool haveMotionCopy=false;
+    unsigned motionCount=0;
+    int motionActive=-1;
+    uint64_t motionRevision=~uint64_t(0);
     Buffer positions,scratch{true},templateData,templateHandle,templateArgs;
     Buffer workA,workB,workCut,hashKeys,hashValues,split;
     uint32_t templateSbtLimit=0;
@@ -200,7 +227,7 @@ struct Runtime::Impl {
     View plannedView{};
     bool havePlan=false;
     int active=-1,pending=-1;
-    uint64_t revision=0,topologyRevision=0;
+    uint64_t revision=0,topologyRevision=0,contentRevision=0;
     Impl(){check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));}
     ~Impl(){
         if(stream)cudaStreamSynchronize(stream);
@@ -235,7 +262,10 @@ struct Runtime::Impl {
         templateSbtLimit=sbt;
     }
     void publish() {
-        auto& b=banks[pending];active=pending;pending=-1;b.stats.pending=false;b.stats.revision=++revision;
+        auto& b=banks[pending];
+        if(active<0 || b.settings!=banks[active].settings)++contentRevision;
+        b.stats.contentRevision=contentRevision;
+        active=pending;pending=-1;b.stats.pending=false;b.stats.revision=++revision;
         check(cudaEventElapsedTime(&b.stats.fftMs,b.begin.event,b.fftEnd.event));
         check(cudaEventElapsedTime(&b.stats.tessellationMs,b.fftEnd.event,b.tessellationEnd.event));
         check(cudaEventElapsedTime(&b.stats.clasMs,b.tessellationEnd.event,b.clasEnd.event));
@@ -416,6 +446,43 @@ void Runtime::rendered(cudaStream_t stream,bool auxiliary) {
     if(auxiliary){b.auxiliary.record(stream);b.wasAuxiliary=true;}else{b.read.record(stream);b.wasRead=true;}
 }
 OptixTraversableHandle Runtime::handle() const {return impl->active<0?0:impl->banks[impl->active].result.data[0];}
+void Runtime::resolveMotion(const SurfaceMotionInput& input) {
+    auto& p=*impl;if(p.active<0 || !input.hits)return;
+    p.motionActive=p.active;const auto& bank=p.banks[p.active];
+    if(input.historyValid) {
+        const unsigned object=bank.settings.front().clusterIdBase/zeno_water_device::ObjectClusterSpan;
+        resolveWaterMotion<<<(input.width*input.height+127)/128,128,0,0>>>(input,
+            ptr<const zeno_water_device::Surface>(bank.surfaces.p),ptr<const zeno_water_device::Surface>(p.motionSurfaces.p),
+            unsigned(bank.settings.size()),p.motionCount,object);
+        check(cudaGetLastError());
+    }
+    rendered(0,true);
+}
+void Runtime::commitMotion() {
+    auto& p=*impl;if(p.motionActive<0)return;
+    const auto& bank=p.banks[p.motionActive];
+    if(p.motionRevision==bank.stats.contentRevision)return;
+    if(p.haveMotionCopy)check(cudaEventSynchronize(p.motionCopied.event));
+    const auto count=unsigned(bank.settings.size());p.motionUpload.reserve(count);
+    while(p.motionFields.size()<count)p.motionFields.push_back(std::make_unique<Buffer>());
+    for(unsigned i=0;i<count;++i) {
+        auto surface=bank.uploadSurfaces.data[i];
+        const auto bytes=size_t(surface.resolution)*surface.resolution*sizeof(float4);
+        p.motionFields[i]->reserve(bytes,0);
+        check(cudaMemcpyAsync(ptr<void>(p.motionFields[i]->p),surface.field,bytes,cudaMemcpyDeviceToDevice,0));
+        surface.field=ptr<const float4>(p.motionFields[i]->p);p.motionUpload.data[i]=surface;
+    }
+    const auto bytes=size_t(count)*sizeof(zeno_water_device::Surface);
+    p.motionSurfaces.reserve(bytes,0);
+    if(bytes)check(cudaMemcpyAsync(ptr<void>(p.motionSurfaces.p),p.motionUpload.data,bytes,cudaMemcpyHostToDevice,0));
+    p.motionCopied.record(0);p.haveMotionCopy=true;p.motionCount=count;p.motionRevision=bank.stats.contentRevision;
+    rendered(0,true);
+}
+void Runtime::clearMotion() {
+    auto& p=*impl;if(p.motionActive<0 && !p.haveMotionCopy)return;
+    check(cudaStreamSynchronize(0));p.motionFields.clear();p.motionSurfaces.release(0);
+    p.motionCount=0;p.motionActive=-1;p.haveMotionCopy=false;p.motionRevision=~uint64_t(0);
+}
 zeno_water_device::Launch Runtime::launch() const {
     if(impl->active<0)return {};const auto& b=impl->banks[impl->active];
     return {ptr<const zeno_water_device::Surface>(b.surfaces.p),ptr<const zeno_water_device::Patch>(b.patches.p),uint32_t(b.settings.size()),b.stats.clusters};
@@ -429,6 +496,8 @@ Statistics Runtime::statistics() const {
         for(const auto& field:b.fields)s.bytes+=field->bytes;
     }
     for(const auto& spectrum:p.spectra)if(spectrum)s.bytes+=spectrum->initial.bytes+spectrum->transform.bytes+spectrum->workspace.bytes;
+    s.bytes+=p.motionSurfaces.bytes;
+    for(const auto& field:p.motionFields)s.bytes+=field->bytes;
     return s;
 }
 }

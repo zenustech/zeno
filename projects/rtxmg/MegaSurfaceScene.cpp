@@ -15,7 +15,7 @@ struct SurfaceScene::Impl {
     bool subdivision = true, visible = false;
     std::vector<InstancePlacement> instances;
     unsigned slot = 0, count = 0;
-    uint64_t nativeVersion = 0, version = 0;
+    uint64_t nativeVersion = 0, version = 0, nativeContentVersion = 0, contentVersion = 0;
   };
   std::map<std::string, Source> sources;
   std::array<bool, zeno_mega_surface::MaxObjects> used{};
@@ -25,7 +25,7 @@ struct SurfaceScene::Impl {
   Pinned<zeno_mega_surface::Object> upload;
   Event copied, read, auxiliary;
   bool copyPending = false, wasRead = false, wasAuxiliary = false;
-  uint64_t version = 0;
+  uint64_t version = 0, contentVersion = 0;
   SurfaceStats stats;
   std::vector<SceneSurface> requested;
   water::View requestedView{};
@@ -114,11 +114,13 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
     const auto &input = *item.input;
     auto &source = p.sources[input.key];
     bool sourceChanged = source.visible != input.visible;
+    bool contentChanged = sourceChanged;
     if (source.runtime && (source.path != input.settings.source ||
                            source.subdivision != input.settings.subdivision ||
                            !sameInstancePoses(source.instances, input.settings.instances))) {
       p.release(source);
       sourceChanged = true;
+      contentChanged = true;
     }
     if (!source.runtime && input.visible) {
       auto runtime = std::make_unique<SurfaceRuntime>(
@@ -131,6 +133,7 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
       source.path = input.settings.source;
       source.subdivision = input.settings.subdivision;
       sourceChanged = true;
+      contentChanged = true;
     }
     source.visible = input.visible;
     source.instances = input.settings.instances;
@@ -139,6 +142,8 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
                              interactive, p.deferred);
       const auto s = source.runtime->statistics();
       sourceChanged |= s.version != source.nativeVersion;
+      contentChanged |= s.contentRevision != source.nativeContentVersion;
+      source.nativeContentVersion = s.contentRevision;
       source.nativeVersion = s.version;
       stats.objects += s.objects;
       stats.clusters += s.clusters;
@@ -166,6 +171,7 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
       source.version = ++p.version;
       changed = true;
     }
+    if (contentChanged) source.contentVersion = ++p.contentVersion;
   }
   std::vector<zeno_mega_surface::Object> directory;
   p.publications.clear();
@@ -179,7 +185,9 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
     }
     p.publications.push_back(
         {key, source.visible && source.runtime ? source.runtime->handle() : 0,
-         source.version, source.runtime ? source.runtime->depth() : 0});
+         source.version, source.runtime ? source.runtime->depth() : 0, source.contentVersion,
+         source.runtime ? source.runtime->publishedInstances() : PublishedInstances{}});
+    p.publications.back().instances.transformRevision=source.contentVersion;
   }
   const auto equal = [](const auto &a, const auto &b) {
     return a.clusters == b.clusters && a.vertices == b.vertices &&
@@ -209,6 +217,7 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
     p.directory = std::move(directory);
   }
   stats.version = p.version;
+  stats.contentRevision = p.contentVersion;
   p.stats = stats;
   return changed;
 }
@@ -255,6 +264,15 @@ void SurfaceScene::rendered(cudaStream_t stream, bool auxiliary) {
     p.read.record(stream);
     p.wasRead = true;
   }
+}
+void SurfaceScene::resolveMotion(const SurfaceMotionInput& input) {
+  for(auto& item:impl->sources)if(item.second.visible && item.second.runtime)item.second.runtime->resolveMotion(input);
+}
+void SurfaceScene::commitMotion() {
+  for(auto& item:impl->sources)if(item.second.visible && item.second.runtime)item.second.runtime->commitMotion();
+}
+void SurfaceScene::clearMotion() {
+  for(auto& item:impl->sources)if(item.second.runtime)item.second.runtime->clearMotion();
 }
 zeno_mega_surface::Launch SurfaceScene::launch() const {
   return {ptr<zeno_mega_surface::Object>(impl->device.p),

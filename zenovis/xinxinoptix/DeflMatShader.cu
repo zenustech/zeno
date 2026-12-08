@@ -135,7 +135,7 @@ template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
     attrs.gas = gas;
     attrs.priIdx = primIdx;
     attrs.sbtIdx = sbtGASIndex;
-    attrs.instId = optixGetInstanceId();
+    attrs.instId = dlssOriginalInstanceId(params.dlss.instances,params.dlss.enabled?params.dlss.instanceCount:0,gas,optixGetInstanceId());
     attrs.instIdx = optixGetInstanceIndex();
     attrs.rayLength = optixGetRayTmax();
     attrs.isBackFace = optixIsBackFaceHit();
@@ -430,7 +430,7 @@ extern "C" __global__ void __closesthit__radiance()
     attrs.gas = gas;
     attrs.priIdx = primIdx;
     attrs.sbtIdx = sbtGASIndex;
-    attrs.instId = optixGetInstanceId();
+    attrs.instId = dlssOriginalInstanceId(params.dlss.instances,params.dlss.enabled?params.dlss.instanceCount:0,gas,optixGetInstanceId());
     attrs.instIdx = optixGetInstanceIndex();
     attrs.rayLength = optixGetRayTmax();
     attrs.isBackFace = optixIsBackFaceHit();
@@ -738,19 +738,23 @@ extern "C" __global__ void __closesthit__radiance()
     if (prd->denoise && prd->depth==0) {
 
         prd->denoiser_albedo = denoiserPack3(mats.basecolor);
-        prd->denoiser_normal = denoiserPack3(shadingNorm);
+        // Interpolated mesh normals need not be unit length; RR requires it.
+        prd->denoiser_normal = denoiserPack3(normalize(shadingNorm));
         if (params.dlss.enabled) {
             const auto pixel = optixGetLaunchIndex();
             const unsigned imageIndex = pixel.y * params.width + pixel.x;
             const unsigned guideIndex = (params.height - 1 - pixel.y) * params.width + pixel.x;
             if (params.dlss.historyValid) {
-                const auto *motion = dlssFindInstance(params.dlss.instances, params.dlss.instanceCount,
-                                                       gas, (const float *)attrs.objectToWorld);
-                if(clusterHit || waterHit || megaSurfaceHit) {
-                    // The host rejects history when procedural geometry
-                    // changes. A retained surface needs only camera motion;
-                    // its CLAS has no legacy previous-vertex buffer.
-                    const auto previous=wldPos+params.cam.eye-params.dlss_previous_camera.eye;
+                const auto *motion = dlssFindInstance(params.dlss.instances,params.dlss.instanceCount,
+                                                       gas,optixGetInstanceId());
+                if(motion && (motion->flags&DlssMotionHistoryValid) && (clusterHit || waterHit || megaSurfaceHit)) {
+                    if(params.dlss.surfaceHits && (waterHit || megaSurfaceHit)) {
+                        auto& hit=params.dlss.surfaceHits[guideIndex];
+                        const unsigned transform=motion?unsigned(motion-params.dlss.instances):SurfaceMotionInvalid;
+                        if(waterHit)waterGeometry::motionHit(hit,objPos,transform);
+                        else megaSurfaceGeometry::motionHit(hit,objPos,transform);
+                    }
+                    const auto previous=dlssPreviousPoint(*motion,objPos,params.dlss_previous_camera.eye);
                     params.dlss.motion[guideIndex]=make_float2(previous.x,previous.y);
                     params.dlss.depth[guideIndex]=previous.z;
                     if(params.dlss.reflectionMotion) {
@@ -758,7 +762,7 @@ extern "C" __global__ void __closesthit__radiance()
                         params.dlss.specular[guideIndex].w=denoiserHalf(shadingNorm.y);
                         params.dlss.specularHitDistance[guideIndex]=shadingNorm.z;
                     }
-                } else if (motion) {
+                } else if (motion && (motion->flags&DlssMotionHistoryValid)) {
                     float3 previous = objPos;
                     bool valid = false;
 #if _P_TYPE_ == 0
@@ -775,7 +779,7 @@ extern "C" __global__ void __closesthit__radiance()
                     if (valid) {
                         // Reuse these pixel slots until raygen finalizes motion/depth.
                         // Storing the point also preserves the original projection rounding.
-                        const float3 point = dlssTransformPoint(motion->previous, previous);
+                        const float3 point = dlssPreviousPoint(*motion,previous,params.dlss_previous_camera.eye);
                         params.dlss.motion[guideIndex] = make_float2(point.x, point.y);
                         params.dlss.depth[guideIndex] = point.z;
                         if(params.dlss.reflectionMotion){
@@ -823,19 +827,18 @@ extern "C" __global__ void __closesthit__radiance()
         const auto pixel=optixGetLaunchIndex();const unsigned image=pixel.y*params.width+pixel.x;
         const unsigned guide=(params.height-1-pixel.y)*params.width+pixel.x;
         float3 previousPoint=wldPos;bool valid=false;
-        if(clusterHit || waterHit || megaSurfaceHit) {
-            previousPoint=wldPos+params.cam.eye-params.dlss_previous_camera.eye;
-            valid=params.dlss.historyValid;
-        } else if(const auto* motion=dlssFindInstance(params.dlss.instances,params.dlss.instanceCount,gas,(const float*)attrs.objectToWorld)){
-            float3 previous=objPos;
+        if(const auto* motion=dlssFindInstance(params.dlss.instances,params.dlss.instanceCount,gas,optixGetInstanceId())){
+            if(motion->flags&DlssMotionHistoryValid){
+                float3 previous=objPos;valid=true;
 #if _P_TYPE_ == 0
-            const auto indices=attrs.vertex_idx;
-            valid=motion->vertices && indices.x<motion->vertexCount && indices.y<motion->vertexCount && indices.z<motion->vertexCount;
-            if(valid)previous=interp(attrs.barys2,motion->vertices[indices.x],motion->vertices[indices.y],motion->vertices[indices.z]);
-#else
-            valid=true;
+                if(!clusterHit && !waterHit && !megaSurfaceHit){
+                    const auto indices=attrs.vertex_idx;
+                    valid=motion->vertices && indices.x<motion->vertexCount && indices.y<motion->vertexCount && indices.z<motion->vertexCount;
+                    if(valid)previous=interp(attrs.barys2,motion->vertices[indices.x],motion->vertices[indices.y],motion->vertices[indices.z]);
+                }
 #endif
-            previousPoint=dlssTransformPoint(motion->previous,previous);
+                previousPoint=dlssPreviousPoint(*motion,previous,params.dlss_previous_camera.eye);
+            }
         }
         dlssWriteReflection(params,guide,image,optixGetWorldRayOrigin(),wldPos,previousPoint,valid);
         prd->denoise=false;

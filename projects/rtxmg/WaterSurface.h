@@ -9,6 +9,7 @@
 #include <optix_types.h>
 #include "WaterDevice.h"
 static_assert(std::is_trivial_v<zeno_water_device::Launch>,"OptiX constant launch parameters require a trivial water descriptor");
+struct SurfaceMotionInput;
 
 namespace zeno::water {
 // A geometry-specific SBT variant of an ordinary bound material. The material
@@ -39,6 +40,8 @@ struct View {
 struct Statistics {
     uint32_t clusters=0, triangles=0, minDepth=0, maxDepth=0;
     uint64_t revision=0, topologyRevision=0, bytes=0;
+    // Published surface contents; camera-only tessellation keeps this stable.
+    uint64_t contentRevision=0;
     double submitMs=0;
     float fftMs=0, tessellationMs=0, clasMs=0, gasMs=0, effectiveEdgePixels=0;
     bool pending=false, qualityLimited=false, reusedTopology=false;
@@ -56,6 +59,9 @@ public:
     // previous complete surface while its replacement builds on another stream.
     bool update(OptixDeviceContext context,uint32_t maxSbt,const std::vector<Settings>& surfaces,View view,bool interactive);
     void rendered(cudaStream_t stream,bool auxiliary=false);
+    void resolveMotion(const SurfaceMotionInput&);
+    void commitMotion();
+    void clearMotion();
     OptixTraversableHandle handle() const;
     zeno_water_device::Launch launch() const;
     Statistics statistics() const;

@@ -96,6 +96,9 @@ private:
         OptixTraversableHandle handle=0;
         uint64_t version=0;
         uint8_t depth=0;
+        uint64_t contentVersion=0;
+        zeno::mega::PublishedInstances instances{};
+        uint64_t identity=0;
     };
     std::map<std::string,GeometryPublication> streamedGeometry;
     std::set<std::pair<bool,std::string>> mutableGroups;
@@ -107,23 +110,36 @@ private:
     bool skipFusedRootBuild=false,sourceTopologyDirty=true;
     bool rootBoundsDirty=true;
     std::optional<m3r4c> rootCamera;
+    uint64_t nextMotionSource=1,dlssNativeRootRevision=0;
+    std::array<OptixInstance,1> dlssNativeRoot{};
+    struct DirectMotionRoot {
+        std::string source;
+        uint64_t gas;
+        m3r4c transform;
+    };
+    std::optional<DirectMotionRoot> dlssDirectMotion;
 
     void refreshMutableGroups() {
         mutableGroups.clear();
         for(const auto& [name,_]:streamedGeometry)
             for(const auto& group:sceneDependencies.ancestors(name))mutableGroups.emplace(group.isStatic,group.name);
     }
-    void publishGeometry(const std::string& name,OptixTraversableHandle handle,uint64_t version,uint8_t depth) {
+    void publishGeometry(const std::string& name,OptixTraversableHandle handle,uint64_t version,uint8_t depth,uint64_t contentVersion=0,zeno::mega::PublishedInstances instances={}) {
         auto inserted=streamedGeometry.try_emplace(name);
         auto& previous=inserted.first->second;
-        if(!inserted.second && previous.handle==handle && previous.version==version && previous.depth==depth)return;
+        if(!inserted.second && previous.handle==handle && previous.version==version && previous.depth==depth && previous.contentVersion==contentVersion)return;
+        // Re-resolve changed handles without discarding image history. Motion
+        // correspondence controls local invalidation independently of LOD.
+        dlssSceneChanged=true;
         sourceTopologyDirty|=inserted.second || bool(previous.handle)!=bool(handle) || previous.depth!=depth;
-        previous={handle,version,depth};
+        if(inserted.second)previous.identity=(uint64_t(1)<<63)|nextMotionSource++;
+        previous.handle=handle;previous.version=version;previous.depth=depth;previous.contentVersion=contentVersion;previous.instances=instances;
         sceneDependencies.geometryChanged(name);rootBoundsDirty=true;
         if(inserted.second)refreshMutableGroups();
     }
     void removePublishedGeometry(const std::string& name) {
         if(!streamedGeometry.erase(name))return;
+        dlssSceneChanged=true;
         sourceTopologyDirty=true;
         sceneDependencies.geometryChanged(name);rootBoundsDirty=true;refreshMutableGroups();
     }
@@ -233,6 +249,7 @@ public:
     }
     bool streamedGeometryInScene(const std::string& name) const {return sceneDependencies.references(name);}
     void clearScenePublications() {
+        dlssDirectMotion.reset();
         streamedGeometry.clear();mutableGroups.clear();rootCamera.reset();rootBoundsDirty=true;
         fusedRootGroup=nullptr;fusedRootName.clear();sourceTopologyDirty=true;
         // A renderer can be destroyed while the unchanged logical scene remains.
@@ -291,7 +308,7 @@ public:
         const bool changed=water->update(OptixUtil::context,maxSbt,settings,view,interactive);
         waterVisible=false;
         for(const auto& source:water->publications()) {
-            publishGeometry(source.key,source.handle,source.version,1);
+            publishGeometry(source.key,source.handle,source.version,1,source.contentVersion);
             waterVisible|=source.handle!=0;
         }
         waterRootDirty|=changed;return changed;
@@ -304,7 +321,7 @@ public:
         const auto& camera=params.cam;const float projection=params.physical_camera_panorama_camera?float(params.height)/3.14159265358979323846f:float(params.height)*camera.focal_length/std::max(camera.height,.001f);
         zeno::water::View view{{camera.eye.x,camera.eye.y,camera.eye.z},projection};view.right={camera.right.x,camera.right.y,camera.right.z};view.up={camera.up.x,camera.up.y,camera.up.z};view.front={camera.front.x,camera.front.y,camera.front.z};
         const bool changed=megaSurfaces->update(OptixUtil::context,maxSbt,settings,view,interactive,deferBuild);
-        for(const auto& source:megaSurfaces->publications())publishGeometry(source.key,source.handle,source.version,uint8_t(source.depth));
+        for(const auto& source:megaSurfaces->publications())publishGeometry(source.key,source.handle,source.version,uint8_t(source.depth),source.contentVersion,source.instances);
         megaSurfaceRootDirty|=changed;return changed;
     }
     void prepareMegaSurfaces() {
@@ -382,7 +399,7 @@ public:
         const bool changed=clusterAsset->update(OptixUtil::context,index,
             {primary.eye[0],primary.eye[1],primary.eye[2]},primary.projection,interactive,primary.zoom,control,
             views.size()>1?views:std::vector<zeno::cluster::LodCamera>{});
-        publishGeometry(clusterObjectName,clusterAsset->handle(),clusterAsset->stats().sceneVersion,2);
+        publishGeometry(clusterObjectName,clusterAsset->handle(),clusterAsset->stats().sceneVersion,2,0,clusterAsset->publishedInstances());
         clusterRootDirty|=changed;return changed;
     }
     static zeno::cluster::LodCamera cameraInAsset(const m3r4c& world,const zeno::cluster::LodCamera& base) {
@@ -581,6 +598,7 @@ public:
             matrix_dirty.insert(key);placementsDirty=true;changes.matrices=true;
         }
         pendingMatrices.clear();
+        if(changes.scene || changes.matrices)dlssSceneChanged=true;
         return changes;
     }
 
@@ -747,7 +765,34 @@ public:
 
     xinxinoptix::DlssSceneMotion dlssMotion;
     bool dlssSceneChanged{true};
+    bool dlssMotionTracking=false;
+    bool enableDlssMotion(bool enabled) {
+        if(enabled==dlssMotionTracking)return false;
+        dlssMotionTracking=enabled;dlssSceneChanged=true;
+        if(!enabled) {
+            dlssDirectMotion.reset();dlssMotion.clear();
+        }
+        // The RR tree alone is traced while tracking is enabled. Keep the old
+        // AS outputs as source identities, but retire their unused workspaces.
+        // On either toggle, revisit folded ancestors as well as actual IASs.
+        for(auto* cache:{&nodeCacheStatic,&nodeCache})
+            for(auto& [_,node]:*cache)if(node) {
+                node->valid=false;
+                if(enabled && node->handle && node->buffer.handle) {
+                    node->gpuDirty=true;
+                    node->buildWorkspace.instances.reset();node->buildWorkspace.temp.reset();
+                }
+            }
+        rootBoundsDirty=true;
+        return true;
+    }
     bool prepareDlssMotion(const CameraInfo &camera, DlssLaunchParameters &launch);
+    void setStreamedMotionRoot(const std::string& name,uint64_t handle,const m3r4c& transform) {
+        if(!dlssMotionTracking)return;
+        if(dlssDirectMotion && dlssDirectMotion->source==name && dlssDirectMotion->gas==handle && dlssDirectMotion->transform==transform)return;
+        dlssDirectMotion=DirectMotionRoot{name,handle,transform};
+        dlssSceneChanged=true;
+    }
 
 private:
     static m3r4c composeAffine(const m3r4c& parent, const m3r4c& local) {
@@ -767,8 +812,17 @@ private:
         return result;
     }
 
+    static uint64_t motionIdentity(uint64_t parent, uint64_t child) {
+        return (parent ^ (child + 0x9e3779b97f4a7c15ull + (parent<<6) + (parent>>2)));
+    }
+    static uint64_t motionIdentity(const std::string& name) {
+        uint64_t result=14695981039346656037ull;
+        for(unsigned char c:name)result=(result^c)*1099511628211ull;
+        return result;
+    }
+
     static void appendInstance(InstanceCollector& collector, OptixTraversableHandle handle, const m3r4c& transform,
-                               uint32_t instance_id, uint32_t sbt_offset = 0, uint8_t visibility_mask = EverythingMask) {
+                               uint32_t instance_id, uint32_t sbt_offset = 0, uint8_t visibility_mask = EverythingMask,uint64_t placementId=0) {
         if(!zeno::mega::visible(transform))return;
         OptixInstance instance{};
         memcpy(instance.transform, transform.data(), sizeof(float) * 12);
@@ -776,7 +830,7 @@ private:
         instance.sbtOffset = sbt_offset;
         instance.visibilityMask = visibility_mask;
         instance.traversableHandle = handle;
-        collector.append(instance);
+        collector.append(instance,placementId);
     }
 
     template <class Visitor>
@@ -785,6 +839,8 @@ private:
             const auto& item_key = item.key();
             const auto& matrix_keys = item.value();
             const auto candidate_it = candidates.find(item_key);
+            const auto childIdentity=motionIdentity(item_key);
+            auto matrixIdentity=motionIdentity(childIdentity,0);
 
             glm::mat4 geometry_transform(1.0f);
             const bool has_geometry_transform =
@@ -798,6 +854,8 @@ private:
             }
 
             auto visitMatrix = [&](const m3r4c& matrix, size_t matrix_index, const std::vector<int>* instance_ids, const std::string& matrix_key) {
+                // Independent of visibility and of other children's array sizes.
+                const auto placementId=motionIdentity(matrixIdentity,matrix_index+1);
                 const bool has_custom_id = instance_ids != nullptr && matrix_index < instance_ids->size();
                 const uint32_t instance_id = has_custom_id? static_cast<uint32_t>((*instance_ids)[matrix_index]) : 0u;
 
@@ -808,7 +866,9 @@ private:
                     matrix_with_geometry = geometry_transform * matrix_with_geometry;
                     memcpy(local_transform.data(), glm::value_ptr(matrix_with_geometry), sizeof(float) * 12);
                 }
-                if constexpr (std::is_invocable_v<Visitor, const std::string&, const m3r4c&, uint32_t, const std::string&>) {
+                if constexpr (std::is_invocable_v<Visitor, const std::string&, const m3r4c&, uint32_t, uint64_t>) {
+                    visit(item_key,local_transform,instance_id,placementId);
+                } else if constexpr (std::is_invocable_v<Visitor, const std::string&, const m3r4c&, uint32_t, const std::string&>) {
                     const auto identity = matrix_key + ":" + std::to_string(matrix_index) + ":" + std::to_string(instance_id);
                     visit(item_key, local_transform, instance_id, identity);
                 } else visit(item_key, local_transform, instance_id);
@@ -822,6 +882,9 @@ private:
 
             for (const auto& matrix_key_json : matrix_keys.items()) {
                 const auto& matrix_key = matrix_key_json.value().get_ref<const std::string&>();
+                // Repeated references to the same matrix array are still
+                // separate placements under this parent.
+                matrixIdentity=motionIdentity(childIdentity,motionIdentity(motionIdentity(matrix_key),motionIdentity(matrix_key_json.key())));
                 const auto matrix_it = matrix_map.find(matrix_key);
                 if (matrix_it == matrix_map.end()) continue;
                 const auto& matrix_list = matrix_it->second;
@@ -929,13 +992,13 @@ public:
     // the floating-origin camera translation.
     uint8_t emitSceneNode(OptixDeviceContext& context,const std::string& key,Json& groups,
                          std::unordered_map<std::string,std::shared_ptr<SceneNode>>& cache,
-                         InstanceCollector& destination,const m3r4c& transform,uint32_t instanceId,bool isStatic) {
+                         InstanceCollector& destination,const m3r4c& transform,uint32_t instanceId,bool isStatic,uint64_t placementId) {
         if(sceneJson.contains(brikey) && sceneJson.at(brikey).contains(key)) {
             const auto name=sceneJson.at(brikey).at(key).value("Geom",std::string{});
             const auto source=streamedGeometry.find(name);
             if(source!=streamedGeometry.end()) {
                 if(!source->second.handle)return 0;
-                appendInstance(destination,source->second.handle,transform,instanceId);
+                appendInstance(destination,source->second.handle,transform,instanceId,0,EverythingMask,placementId);
                 return source->second.depth;
             }
             if(isStreamedGeometry(name))return 0; // Its first complete publication is not ready.
@@ -943,7 +1006,7 @@ public:
         const auto candidate=candidates.find(key);
         if(candidate!=candidates.end()) {
             const auto& c=candidate->second;if(!c.handle)return 0;
-            appendInstance(destination,c.handle,transform,instanceId,c.sbt,c.vmask);return 1;
+            appendInstance(destination,c.handle,transform,instanceId,c.sbt,c.vmask,placementId);return 1;
         }
         const auto group=groups.find(key);
         if(group==groups.end())return 0;
@@ -955,25 +1018,32 @@ public:
             memcpy(local.data(),instance.transform,sizeof(instance.transform));
             const auto world=composeAffine(transform,local);
             memcpy(instance.transform,world.data(),sizeof(instance.transform));
-            if(zeno::mega::visible(world))destination.append(instance);
-        } else appendInstance(destination,node->handle,transform,instanceId);
+            if(zeno::mega::visible(world))destination.append(instance,motionIdentity(placementId,node->singleChildPlacementId));
+        } else appendInstance(destination,node->handle,transform,instanceId,0,EverythingMask,placementId);
         return node->depth;
     }
 
     void buildSceneGroup(OptixDeviceContext& context,const std::string& key,const Json& children,Json& groups,
                          std::unordered_map<std::string,std::shared_ptr<SceneNode>>& cache,SceneNode& node,bool isStatic) {
         InstanceCollector collector(node);uint8_t childDepth=0;
-        forEachGroupChildInstance(children,collector,[&](const std::string& child,const m3r4c& matrix,uint32_t id) {
-            childDepth=std::max(childDepth,emitSceneNode(context,child,groups,cache,collector,matrix,id,isStatic));
+        forEachGroupChildInstance(children,collector,[&](const std::string& child,const m3r4c& matrix,uint32_t id,uint64_t placementId) {
+            childDepth=std::max(childDepth,emitSceneNode(context,child,groups,cache,collector,matrix,id,isStatic,placementId));
         });
         node.singleChild.reset();
         if(collapseDynamicSingleChildIAS && node.hostInstances.size()==1) {
-            node.singleChild=node.hostInstances.front();node.depth=childDepth;++node.revision;
+            node.singleChild=node.hostInstances.front();node.singleChildPlacementId=node.hostPlacementIds.front();node.depth=childDepth;++node.revision;
         } else if(skipFusedRootBuild && &node==fusedRootGroup) {
             // This local instance layout is copied into root with its outer
             // transform. Keep its world-space GPU cache lazy until it is needed
             // as an actual child again (for example, after adding a root light).
             node.gpuDirty=true;node.depth=node.hostInstances.empty()?0:childDepth+1;++node.revision;
+        } else if(dlssMotionTracking && node.handle && node.buffer.handle) {
+            // Retain its old AS as a stable source identity. The RR specializer
+            // builds the current native input once, including unique leaf IDs.
+            // Its history reads this host input, rather than stale GPU input.
+            node.gpuDirty=true;
+            node.buildWorkspace.instances.reset();node.buildWorkspace.temp.reset();
+            node.depth=node.hostInstances.empty()?0:childDepth+1;++node.revision;
         } else {
             // Logical static placement does not imply immutable acceleration
             // bounds. Streamed descendants make their ancestors updateable.
@@ -1007,8 +1077,8 @@ public:
     }
 
     inline void make_scene(OptixDeviceContext& context,float3 cam,bool camera_only) {
-        if(!matrix_dirty.empty() || sceneGraphDirty || candidateBindingsDirty || !dirtyTasks.empty() ||
-           waterRootDirty || megaSurfaceRootDirty)
+        if(dlssDirectMotion){dlssDirectMotion.reset();dlssSceneChanged=true;}
+        if(!matrix_dirty.empty() || sceneGraphDirty || candidateBindingsDirty || !dirtyTasks.empty())
             dlssSceneChanged=true;
         finalizeSceneRegistration();
         cameraPos=cam;
@@ -1082,11 +1152,11 @@ public:
         if(!rootBoundsDirty && rootCamera && *rootCamera==camera)return;
         InstanceCollectorT<CudaPinnedAllocator> collector(rootNode);
         collector.reserveAdditional(4+clusterPlacements.size()+waterSettings.size());
-        auto append=[&](OptixTraversableHandle handle,const m3r4c& local,uint32_t id,uint8_t mask=EverythingMask) {
+        auto append=[&](OptixTraversableHandle handle,const m3r4c& local,uint32_t id,uint8_t mask=EverythingMask,uint64_t placementId=0) {
             if(!handle)return;
             OptixInstance instance{};instance.traversableHandle=handle;instance.instanceId=id;instance.visibilityMask=mask;
             const auto world=composeAffine(camera,local);memcpy(instance.transform,world.data(),sizeof(instance.transform));
-            if(zeno::mega::visible(world))collector.append(instance);
+            if(zeno::mega::visible(world))collector.append(instance,placementId?placementId:uint64_t(id)+1);
         };
         if(lightsWrapper.lightIasHandle) {
             append(lightsWrapper.lightIasHandle,IdentityMatrix,0,LightMatMask);maxNodeDepth=std::max(maxNodeDepth,uint8_t(3));
@@ -1096,7 +1166,8 @@ public:
             if(!folded){append(handle,IdentityMatrix,id);return;}
             auto instance=*folded;m3r4c local;memcpy(local.data(),instance.transform,sizeof(instance.transform));
             const auto world=composeAffine(camera,local);memcpy(instance.transform,world.data(),sizeof(instance.transform));
-            collector.append(instance);
+            const auto* group=id==1?nodeCacheStatic.at("StaticRenderGroups").get():nodeCache.at("DynamicRenderGroups").get();
+            collector.append(instance,motionIdentity(uint64_t(id)+1,group->singleChildPlacementId));
         };
         if(fusedRootGroup) {
             auto outer=IdentityMatrix;
@@ -1104,10 +1175,11 @@ public:
             if(folded)memcpy(outer.data(),folded->transform,sizeof(folded->transform));
             const auto rootTransform=composeAffine(camera,outer);
             collector.reserveAdditional(fusedRootGroup->hostInstances.size());
+            size_t placementIndex=0;
             for(auto instance:fusedRootGroup->hostInstances) {
                 m3r4c local;memcpy(local.data(),instance.transform,sizeof(instance.transform));
                 const auto world=composeAffine(rootTransform,local);memcpy(instance.transform,world.data(),sizeof(instance.transform));
-                collector.append(instance);
+                collector.append(instance,fusedRootGroup->hostPlacementIds[placementIndex++]);
             }
         } else {
             appendGroup(staticRenderGroup,staticRootInstance,1);
@@ -1116,13 +1188,21 @@ public:
         // Preserve direct VIEW-node graphs, but grouped resources enter through
         // their actual scene parents and must never also appear under root.
         for(const auto& [name,source]:streamedGeometry)if(source.handle && !streamedGeometryInScene(name)) {
-            if(name==clusterObjectName)for(const auto& placement:clusterPlacements)append(source.handle,placement,3);
-            else append(source.handle,IdentityMatrix,4);
+            if(name==clusterObjectName){
+                size_t i=0;for(const auto& placement:clusterPlacements)append(source.handle,placement,3,EverythingMask,motionIdentity(source.identity,++i));
+            }else append(source.handle,IdentityMatrix,4,EverythingMask,source.identity);
             maxNodeDepth=std::max(maxNodeDepth,uint8_t(source.depth+1));
         }
         // Child identity/layout decides UPDATE legality; bounds versions decide
         // whether it is necessary. Stable handles still require ancestor refits.
-        xinxinoptix::buildIAS(context,rootNode.hostInstances,rootNode,collector.canUpdate(),false);
+        if(dlssMotionTracking && rootNode.handle && rootNode.buffer.handle) {
+            rootNode.gpuDirty=true;
+            rootNode.buildWorkspace.instances.reset();rootNode.buildWorkspace.temp.reset();
+            ++rootNode.revision;
+        } else {
+            xinxinoptix::buildIAS(context,rootNode.hostInstances,rootNode,!rootNode.gpuDirty && collector.canUpdate(),false);
+            rootNode.gpuDirty=false;
+        }
         collector.commit();rootNode.frame=frameid;rootNode.valid=true;rootCamera=camera;rootBoundsDirty=false;
         clusterRootDirty=false;waterRootDirty=false;megaSurfaceRootDirty=false;
     }

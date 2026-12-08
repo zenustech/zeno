@@ -44,18 +44,20 @@ __host__ __device__ inline float2 snappedUV(const Face &f, const unsigned *rates
   }
   return uv;
 }
-__host__ __device__ inline float2 vertexUV(const Object &object,
+__host__ __device__ inline float2 vertexDomain(const Object &object,
                                           const Cluster &cluster,
                                           unsigned vertex) {
-  if (!cluster.segments)
-    return object.faces[cluster.face + vertex / 3].uv[vertex % 3];
   // LOD grids differ between poses. Keep the authored face mapping shared and
   // reconstruct the same snapped vertex UVs that generated each pose's grid.
   const unsigned stride = cluster.segments + 1, side = (cluster.rate + 7) / 8;
   const unsigned x = (cluster.tile % side) * 8 + vertex % stride,
                  y = (cluster.tile / side) * 8 + vertex / stride;
   const auto &face = object.faces[cluster.face];
-  return authoredUV(face, snappedUV(face, object.rates, x, y, cluster.rate));
+  return snappedUV(face, object.rates, x, y, cluster.rate);
+}
+__host__ __device__ inline float2 vertexUV(const Object &object,const Cluster &cluster,unsigned vertex) {
+  if(!cluster.segments)return object.faces[cluster.face+vertex/3].uv[vertex%3];
+  return authoredUV(object.faces[cluster.face],vertexDomain(object,cluster,vertex));
 }
 __device__ inline bool hasTexture(const Texture &texture) {
   return texture.tile.texture || texture.udim;
