@@ -155,6 +155,8 @@ struct PickInfo {
 
 struct Params
 {
+    // CPU and raygen share this bound. Larger frame sample counts use successive launches.
+    static constexpr int maxSamplesPerLaunch = 1;
     uint32_t subframe_index;
     uint32_t history_samples; // Effective history weight, independent of the RNG sequence.
     uint16_t     frame_time;

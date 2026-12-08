@@ -111,6 +111,10 @@ static CppTimer timer, localTimer;
 
 namespace xinxinoptix {
 
+
+enum class RaygenDenoiser { None, Optix, Dlss, DlssReflected };
+static auto raygenConfig = std::make_tuple(false, RaygenDenoiser::None);
+
 bool resize_dirty = false;
 bool minimized    = false;
 
@@ -1780,7 +1784,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
                 "PTKernel.cu",
                 raygen_macros)) throw std::runtime_error("base ray module failed to compile");
 
-            OptixUtil::raygen_config = std::tuple {false, false};
+            raygenConfig = {false, RaygenDenoiser::None};
             OptixUtil::createRenderGroups(OptixUtil::context, OptixUtil::raygen_module);
         });
 
@@ -2500,26 +2504,29 @@ static void save_png_color(std::string path, int w, int h, float* ptr) {
     stbi_write_png(native_path.c_str(), w, h, 3, data.data(),0);
 }
 
-static void updateRayGen(bool aov, bool denoise) {
+static void updateRayGen(bool aov, RaygenDenoiser denoiser) {
     using namespace OptixUtil;
 
-    auto new_config = std::tuple {aov, denoise};
-    if (new_config == raygen_config) return;
-    raygen_config = new_config;
+    const auto newConfig = std::make_tuple(aov, denoiser);
+    if (newConfig == raygenConfig) return;
     state.params.subframe_index = 0;
 
     auto source = sutil::lookupIncFile("PTKernel.cu");
     std::vector<std::string> macros {
         "--define-macro=__AOV__="+std::to_string(aov),
-        "--define-macro=DENOISE="+std::to_string(denoise),
+        "--define-macro=DENOISE="+std::to_string(denoiser != RaygenDenoiser::None),
+        "--define-macro=DLSS_RAYGEN="+std::to_string(denoiser == RaygenDenoiser::Dlss || denoiser == RaygenDenoiser::DlssReflected),
+        "--define-macro=DLSS_REFLECTED_MOTION="+std::to_string(denoiser == RaygenDenoiser::DlssReflected),
         "--define-macro=SHARC_UPDATE_PASS=0",
     };
 
-    createModule(raygen_module.reset(), context, source, "PTKernel.cu", macros);
+    if (!createModule(raygen_module.reset(), context, source, "PTKernel.cu", macros))
+        throw std::runtime_error("raygen module failed to compile");
     createRenderGroups(context, raygen_module);
 
     createSBT(state, true);
     createPipeline(defaultScene.maxNodeDepth, true);
+    raygenConfig = newConfig;
 }
 
 void optixBeginFrame() {
@@ -2660,7 +2667,10 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         state.dlssReset=true;
     }
     state.params.pathSampling.seed = 0x1234abcdu;
-    updateRayGen(enable_output_aov, denoise);
+    RaygenDenoiser raygenDenoiser = denoise ? RaygenDenoiser::Optix : RaygenDenoiser::None;
+    if (useDlss)
+        raygenDenoiser = state.dlss->reflectionMotionEnabled() ? RaygenDenoiser::DlssReflected : RaygenDenoiser::Dlss;
+    updateRayGen(enable_output_aov, raygenDenoiser);
     const bool viewMoving=camera_changed||resize_dirty;
     const bool pickingForFrame=state.params.click_dirty;
     updateState( *output_buffer_o, state.params, enable_output_aov );
@@ -2851,7 +2861,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         state.dlssReset=false;
         state.dlssMaxBounce=state.params.max_bounce;
     }
-    const int max_samples_once = 1;
+    constexpr int max_samples_once = Params::maxSamplesPerLaunch;
     const double stateSetupMs=setupCheckpoint();
     uchar4* result_buffer_data = output_buffer_o->map();
     const double mapSetupMs=setupCheckpoint();
