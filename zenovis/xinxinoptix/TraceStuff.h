@@ -177,6 +177,9 @@ struct RadiancePRD : CommonPRD {
     uint8_t hit_type  : 4;
 
     uint8_t _mask_ = EverythingMask;
+    // Unwritten on a primary miss. A valid roughness is FP16 in [0, 1].
+    static constexpr unsigned short noGuideRoughness = 0xffffu;
+    unsigned short rrMaterialRoughness = noGuideRoughness;
     float   _tmin_ = 0.0f;
     float   _tmax_ = FLT_MAX;
 

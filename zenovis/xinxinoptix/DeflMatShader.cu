@@ -822,11 +822,23 @@ extern "C" __global__ void __closesthit__radiance()
             const float3 specular=dlssSpecularAlbedo(f0,mats.roughness,nv);
             const auto guide=params.dlss.materialGuides ? dlssMaterialGuide(diffuse,specular,mats.roughness) :
                 DlssMaterialGuide{diffuse,specular,mats.roughness};
-            const auto previousNx=params.dlss.diffuse[guideIndex].w,previousNy=params.dlss.specular[guideIndex].w;
-            params.dlss.diffuse[guideIndex] = denoiserPack4(guide.diffuse, 1.f);
-            params.dlss.specular[guideIndex] = denoiserPack4(guide.specular, 1.f);
-            if(params.dlss.reflectionMotion){params.dlss.diffuse[guideIndex].w=previousNx;params.dlss.specular[guideIndex].w=previousNy;}
-            params.normal_buffer[imageIndex].w = denoiserHalf(guide.roughness);
+            if (params.dlss.reflectionMotion) {
+                const auto previousNx = params.dlss.diffuse[guideIndex].w;
+                const auto previousNy = params.dlss.specular[guideIndex].w;
+                auto d = denoiserPack4(guide.diffuse, 1.f);
+                auto s = denoiserPack4(guide.specular, 1.f);
+                d.w = previousNx;
+                s.w = previousNy;
+                params.dlss.diffuse[guideIndex] = d;
+                params.dlss.specular[guideIndex] = s;
+                params.normal_buffer[imageIndex].w = denoiserHalf(guide.roughness);
+            } else {
+                const auto& dst = *params.dlss.guideSurfaces;
+                const unsigned row = params.height - 1 - pixel.y;
+                surf2Dwrite(denoiserPack4(guide.diffuse, 1.f), dst.diffuse, pixel.x * sizeof(ushort4), row);
+                surf2Dwrite(denoiserPack4(guide.specular, 1.f), dst.specular, pixel.x * sizeof(ushort4), row);
+                prd->rrMaterialRoughness = denoiserHalf(guide.roughness);
+            }
         }
     }
     if(params.dlss.enabled && params.dlss.reflectionMotion && prd->denoise && prd->depth==1){

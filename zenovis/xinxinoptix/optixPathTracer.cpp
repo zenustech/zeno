@@ -2180,15 +2180,7 @@ bool getDlssGuideFrame(DlssGuideFrame &frame)
             CUDA_CHECK(cudaMemcpy(destination.data(), source, count*sizeof(*source), cudaMemcpyDeviceToHost));
         };
         copy(frame.color, state.params.dlss.color);
-        const auto copyHalf = [count](std::vector<float4> &destination, const ushort4 *source) {
-            std::vector<ushort4> packed(count);
-            CUDA_CHECK(cudaMemcpy(packed.data(), source, count*sizeof(ushort4), cudaMemcpyDeviceToHost));
-            destination.resize(count);
-            for (size_t i=0; i<count; ++i) destination[i] = denoiserUnpack4(packed[i]);
-        };
-        copyHalf(frame.diffuse, state.params.dlss.diffuse);
-        copyHalf(frame.specular, state.params.dlss.specular);
-        state.dlss->readNormalGuide(frame.normal);
+        state.dlss->readMaterialGuides(frame.diffuse, frame.specular, frame.normal);
         frame.roughness.resize(count);
         for (size_t i=0; i<count; ++i) frame.roughness[i] = frame.normal[i].w;
         if(frame.reflectionMotion){

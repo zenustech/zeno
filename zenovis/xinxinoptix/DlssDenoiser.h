@@ -48,8 +48,8 @@ class DlssDenoiser
     void beginFrame(const CameraInfo &camera, bool reset, DlssLaunchParameters &launch, CameraInfo &previous,
                     bool proceduralMotion=false);
     bool evaluate(const CameraInfo &camera, const ushort4 *normal, float3 *output, std::string &reason);
-    // Diagnostic readback of the exact packed normal/roughness texture.
-    void readNormalGuide(std::vector<float4> &pixels) const;
+    // Diagnostic readback of the three material textures submitted to RR.
+    void readMaterialGuides(std::vector<float4> &diffuse, std::vector<float4> &specular, std::vector<float4> &normal) const;
     void invalidate();
     void suspend();
 

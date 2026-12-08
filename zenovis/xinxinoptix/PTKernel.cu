@@ -406,9 +406,12 @@ extern "C" __global__ void __raygen__rg()
 #if DENOISE
         if (use_dlss) {
             // Primary misses and untracked geometry keep these defaults.
-            params.dlss.diffuse[dlss_index] = denoiserPack4(make_float3(0.f), 1.f);
-            params.dlss.specular[dlss_index] = denoiserPack4(make_float3(0.f), 1.f);
-            params.normal_buffer[image_index].w = denoiserHalf(1.f);
+            if (params.dlss.reflectionMotion) {
+                const auto black = denoiserPack4(make_float3(0.f), 1.f);
+                params.dlss.diffuse[dlss_index] = black;
+                params.dlss.specular[dlss_index] = black;
+                params.normal_buffer[image_index].w = denoiserHalf(1.f);
+            }
             // During the primary trace motion.xy/depth hold the previous point.
             // A NaN z marks untracked history; all slots are finalized below.
             params.dlss.motion[dlss_index] = make_float2(0.f);
@@ -461,7 +464,14 @@ extern "C" __global__ void __raygen__rg()
                     motion = dlssReproject(cam,params.dlss_previous_camera,p,background ? p : previousPoint,w,h);
                 else motion = make_float2(1.e9f);
             }
-            dlssSurfaceMotion = motion;
+            // Reflected motion still needs the previous point in these slots
+            // at the second hit. Primary motion can publish its final values now.
+            if (params.dlss.reflectionMotion) {
+                dlssSurfaceMotion = motion;
+            } else {
+                params.dlss.motion[dlss_index] = motion;
+                params.dlss.depth[dlss_index] = dlssViewDepth;
+            }
         }
 #endif
         if(params.pause) return;
@@ -484,8 +494,27 @@ extern "C" __global__ void __raygen__rg()
     #endif
 
     #if DENOISE
-        tmp_albedo = denoiserUnpack3(prd.denoiser_albedo);
-        tmp_normal = denoiserUnpack3(prd.denoiser_normal);
+        if (use_dlss && !params.dlss.reflectionMotion) {
+            // The primary hit already returned half precision. Keep the
+            // fallback denoiser inputs valid without carrying floats across bounces.
+            const ushort3 n = prd.denoiser_normal;
+            const auto& dst = *params.dlss.guideSurfaces;
+            const unsigned row = h - 1 - idx.y;
+            auto roughness = prd.rrMaterialRoughness;
+            if (roughness == RadiancePRD::noGuideRoughness) {
+                const auto black = denoiserPack4(make_float3(0.f), 1.f);
+                surf2Dwrite(black, dst.diffuse, idx.x * sizeof(ushort4), row);
+                surf2Dwrite(black, dst.specular, idx.x * sizeof(ushort4), row);
+                roughness = denoiserHalf(1.f);
+            }
+            const ushort4 normalRoughness = {n.x, n.y, n.z, roughness};
+            surf2Dwrite(normalRoughness, dst.normalRoughness, idx.x * sizeof(ushort4), row);
+            params.albedo_buffer[image_index] = prd.denoiser_albedo;
+            params.normal_buffer[image_index] = {n.x, n.y, n.z, denoiserHalf(1.f)};
+        } else {
+            tmp_albedo = denoiserUnpack3(prd.denoiser_albedo);
+            tmp_normal = denoiserUnpack3(prd.denoiser_normal);
+        }
         prd.denoise = false;
     #endif
 
@@ -583,13 +612,11 @@ extern "C" __global__ void __raygen__rg()
         }
         primaryTextureMissing=primaryTextureMissing||prd.primaryTextureMissing;
 #if DENOISE
-        if(use_dlss){
+        if (use_dlss && params.dlss.reflectionMotion) {
             params.dlss.motion[dlss_index]=dlssSurfaceMotion;
             params.dlss.depth[dlss_index]=dlssViewDepth;
-            if(params.dlss.reflectionMotion){
-                if(dlssSpecularDistancePending)reinterpret_cast<ushort2*>(params.dlss.specularHitDistance)[dlss_index]={0,0};
-                params.dlss.diffuse[dlss_index].w=params.dlss.specular[dlss_index].w=denoiserHalf(1.f);
-            }
+            if(dlssSpecularDistancePending)reinterpret_cast<ushort2*>(params.dlss.specularHitDistance)[dlss_index]={0,0};
+            params.dlss.diffuse[dlss_index].w=params.dlss.specular[dlss_index].w=denoiserHalf(1.f);
         }
 #endif
         seed = prd.seed;
@@ -678,10 +705,12 @@ extern "C" __global__ void __raygen__rg()
 
     params.accum_buffer[ image_index ] = accum_color;
     #if DENOISE
-        params.albedo_buffer[ image_index ] = denoiserPack3(tmp_albedo);
-        auto normal = denoiserPack4(tmp_normal, 1.f);
-        if (use_dlss) normal.w = params.normal_buffer[image_index].w;
-        params.normal_buffer[ image_index ] = normal;
+        if (!use_dlss || params.dlss.reflectionMotion) {
+            params.albedo_buffer[image_index] = denoiserPack3(tmp_albedo);
+            auto normal = denoiserPack4(tmp_normal, 1.f);
+            if (use_dlss) normal.w = params.normal_buffer[image_index].w;
+            params.normal_buffer[image_index] = normal;
+        }
     #endif
 
     #if __AOV__
