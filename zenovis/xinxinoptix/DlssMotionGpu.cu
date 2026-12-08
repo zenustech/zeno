@@ -160,13 +160,35 @@ __device__ bool visible(const float *m) {
                double(m[2]) * (double(m[4]) * m[9] - double(m[5]) * m[8]) !=
            0.;
 }
+constexpr unsigned blockSize = 128;
+struct Dispatch {
+    DlssIndexedRange direct{};
+    unsigned count = 0;
+    std::vector<DlssIndexedRange> blocks;
+    void set(const std::vector<DlssIndexedRange> &ranges) {
+        blocks.clear();
+        direct = ranges.size() == 1 ? ranges[0] : DlssIndexedRange{};
+        if (ranges.size() > 1)
+            for (auto r : ranges)
+                for (unsigned i = 0; i < r.count; i += blockSize)
+                    blocks.push_back({r.first + i, std::min(blockSize, r.count - i)});
+        count = direct.count ? (direct.count + blockSize - 1) / blockSize : unsigned(blocks.size());
+    }
+};
+__device__ unsigned workIndex(const DlssIndexedRange *blocks, DlssIndexedRange direct) {
+    const auto range = direct.count ? direct : blocks[blockIdx.x];
+    const unsigned n = (direct.count ? blockIdx.x * blockDim.x : 0) + threadIdx.x;
+    return n < range.count ? range.first + n : ~0u;
+}
 __global__ void composeIndexedMotion(const DlssIndexedJob *jobs, const DlssIndexedStep *steps,
-                                     const DlssIndexedSource *sources, DlssIndexedRange range, float3 eye,
+                                     const DlssIndexedSource *sources, const DlssIndexedRange *blocks,
+                                     DlssIndexedRange direct, float3 eye,
                                      State *world) {
-    const auto n = blockIdx.x * blockDim.x + threadIdx.x;
-    if (n >= range.count)
+    const auto n = workIndex(blocks, direct);
+    if (n == ~0u)
         return;
-    const auto job = jobs[range.first + n];
+    const auto job = jobs[n];
+    if (!job.generation) return;
     float m[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     for (unsigned p = 0; p <= job.depth; ++p) {
         const auto step = p < job.depth ? steps[job.path + p] : DlssIndexedStep{job.source, job.element};
@@ -200,16 +222,23 @@ __global__ void composeIndexedMotion(const DlssIndexedJob *jobs, const DlssIndex
         out.world[i] = m[i];
     out.generation = visible(m) ? job.generation : 0;
 }
-__global__ void indexedMotionRecords(const DlssIndexedJob *jobs, unsigned count, const DlssIndexedStep *steps,
+__global__ void indexedMotionRecords(const DlssIndexedJob *jobs, const DlssIndexedRange *blocks,
+                                     DlssIndexedRange direct,
                                      const DlssIndexedSource *sources, const State *world,
                                      const State *previous, State *current,
                                      const DlssMotionGeometry *geometries, unsigned geometryCount,
                                      const GeometryHash *hashes, const GeometryHash *previousHashes,
-                                     DlssMotionRecord *records, bool sceneChanged) {
-    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count)
+                                     DlssMotionRecord *records, DlssMaterialIdentity *materials, bool sceneChanged, bool reuseHitVertices) {
+    const auto i = workIndex(blocks, direct);
+    if (i == ~0u)
         return;
     const auto job = jobs[i];
+    if (!job.generation) {
+        records[job.slot] = {};
+        materials[job.slot] = {};
+        current[job.slot] = {};
+        return;
+    }
     const auto last = DlssIndexedStep{job.source, job.element};
     const auto &instance = sources[last.source].instances[last.element];
     auto next = world[job.slot];
@@ -236,10 +265,15 @@ __global__ void indexedMotionRecords(const DlssIndexedJob *jobs, unsigned count,
     }
     if (valid) {
         record.flags = DlssMotionHistoryValid;
+        // A clean geometry snapshot covers both positions and index ordering.
+        // The placement can still have moved through any of its ancestors.
+        if (reuseHitVertices && job.geometry < geometryCount && !geometries[job.geometry].indicesChanged)
+            record.flags |= DlssMotionPositionsUnchanged;
         for (unsigned j = 0; j < 12; ++j)
             record.previous[j] = old.world[j];
     }
     records[job.slot] = record;
+    materials[job.slot] = {record.gas, record.originalInstanceId, 0};
     current[job.slot] = next;
 }
 __global__ void copyIndexedInstances(OptixInstance *out, const OptixInstance *input, const uint32_t *ids,
@@ -251,36 +285,106 @@ __global__ void copyIndexedInstances(OptixInstance *out, const OptixInstance *in
         out[i] = value;
     }
 }
+template<class T> struct Patch { unsigned index; T value; };
+template<class T> __global__ void scatter(T *out, const Patch<T> *patches, unsigned count) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) out[patches[i].index] = patches[i].value;
+}
+// Contiguous edits use DMA directly. Fragmented edits share one upload and
+// one scatter launch, including when recycled robot slots are far apart.
+template<class T> struct PatchUpload {
+    const std::vector<DlssIndexedRange> &ranges;
+    unsigned count = 0;
+    explicit PatchUpload(const std::vector<DlssIndexedRange> &r) : ranges(r) {
+        for (auto range : ranges) count += range.count;
+    }
+    size_t bytes() const { return size_t(count) * (ranges.size() > 4 ? sizeof(Patch<T>) : sizeof(T)); }
+    void submit(Buffer &dest, Buffer &scratch, char *p, const std::vector<T> &values) const {
+        if (!count) return;
+        dest.reserve(values.size() * sizeof(T), true);
+        if (ranges.size() > 4) {
+            auto *patch = reinterpret_cast<Patch<T> *>(p);
+            for (auto r : ranges)
+                for (unsigned i = r.first; i < r.first + r.count; ++i)
+                    *patch++ = {i, values[i]};
+            scratch.reserve(bytes());
+            check(cudaMemcpyAsync(scratch.data, p, bytes(), cudaMemcpyHostToDevice, 0));
+            scatter<<<(count + blockSize - 1) / blockSize, blockSize>>>(
+                dest.as<T>(), scratch.as<Patch<T>>(), count);
+        } else {
+            for (auto r : ranges) {
+                const size_t bytes = size_t(r.count) * sizeof(T);
+                std::memcpy(p, values.data() + r.first, bytes);
+                check(cudaMemcpyAsync(dest.as<T>() + r.first, p, bytes, cudaMemcpyHostToDevice, 0));
+                p += bytes;
+            }
+        }
+    }
+};
 } // namespace
 struct DlssMotionGpu::Impl {
     Buffer jobs, steps, sources, geometry, world, current, previous, records, hashes, previousHashes;
+    Buffer jobPatches, stepPatches, transformBlocks, recordBlocks;
+    Dispatch transformDispatch, recordDispatch;
+    std::vector<DlssIndexedRange> previousDirty, currentDirty, recordWork;
     Upload upload;
-    unsigned count = 0, jobsCount = 0;
+    unsigned count = 0, storageSlots = 0;
+
+    DlssMaterialIdentity *materialIds() const {
+        return reinterpret_cast<DlssMaterialIdentity *>(records.as<DlssMotionRecord>() + storageSlots);
+    }
+    void reserveRecords(unsigned count) {
+        const unsigned slots = dlssMotionStorageSlots(count);
+        if (slots == storageSlots)
+            return;
+        Buffer next;
+        next.reserve(size_t(slots) * (sizeof(DlssMotionRecord) + sizeof(DlssMaterialIdentity)), true);
+        const auto keep = std::min(storageSlots, slots);
+        if (keep) {
+            check(cudaMemcpyAsync(next.data, records.data, size_t(keep) * sizeof(DlssMotionRecord),
+                                  cudaMemcpyDeviceToDevice, 0));
+            check(cudaMemcpyAsync(next.as<DlssMotionRecord>() + slots, materialIds(), size_t(keep) * sizeof(DlssMaterialIdentity),
+                                  cudaMemcpyDeviceToDevice, 0));
+        }
+        records.swap(next);
+        storageSlots = slots;
+    }
 };
 DlssMotionGpu::DlssMotionGpu() : impl(std::make_unique<Impl>()) {}
 DlssMotionGpu::~DlssMotionGpu() = default;
 void DlssMotionGpu::prepareIndexed(const std::vector<DlssIndexedJob> &jobs,
                                    const std::vector<DlssIndexedStep> &paths,
                                    const std::vector<DlssIndexedSource> &sources,
-                                   const std::vector<DlssIndexedRange> &dirty, unsigned capacity,
-                                   bool changed, const DlssMotionGeometry *geometries, unsigned geometryCount,
-                                   float3 eye, bool sceneChanged) {
+                                   const DlssMotionUpdates &updates, unsigned capacity,
+                                   const DlssMotionGeometry *geometries, unsigned geometryCount,
+                                   float3 eye, bool sceneChanged, bool reuseHitVertices) {
     auto &s = *impl;
     s.count = capacity;
-    s.jobsCount = unsigned(jobs.size());
+    s.currentDirty = updates.records;
+    dlssMergeRanges(s.currentDirty);
     if (jobs.empty())
         return;
+    // A changed placement needs one more draw after it stops moving: its last
+    // rendered transform becomes the previous transform and both state banks
+    // agree. All unaffected records and state slots stay resident untouched.
+    s.recordWork = s.currentDirty;
+    s.recordWork.insert(s.recordWork.end(), s.previousDirty.begin(), s.previousDirty.end());
+    dlssMergeRanges(s.recordWork);
+    s.transformDispatch.set(updates.transforms);
+    s.recordDispatch.set(s.recordWork);
     s.world.reserve(size_t(capacity) * sizeof(State), true);
     s.current.reserve(size_t(capacity) * sizeof(State), true);
     s.previous.reserve(size_t(capacity) * sizeof(State), true);
-    s.records.reserve(size_t(capacity) * sizeof(DlssMotionRecord), true);
+    s.reserveRecords(capacity);
     const auto align = [](size_t n) { return (n + 15) & ~size_t(15); };
-    const auto jobBytes = changed ? jobs.size() * sizeof(jobs[0]) : 0,
-               pathBytes = changed ? paths.size() * sizeof(paths[0]) : 0;
+    const PatchUpload<DlssIndexedJob> jobUpload(updates.jobs);
+    const PatchUpload<DlssIndexedStep> pathUpload(updates.paths);
     const auto sourceBytes = sources.size() * sizeof(sources[0]),
                geometryBytes = size_t(geometryCount) * sizeof(geometries[0]);
-    const auto pathAt = align(jobBytes), sourceAt = align(pathAt + pathBytes),
-               geometryAt = align(sourceAt + sourceBytes), total = geometryAt + geometryBytes;
+    const auto pathAt = align(jobUpload.bytes()), sourceAt = align(pathAt + pathUpload.bytes()),
+               geometryAt = align(sourceAt + sourceBytes), transformAt = align(geometryAt + geometryBytes),
+               recordAt = align(transformAt + s.transformDispatch.blocks.size() * sizeof(DlssIndexedRange)),
+               total = recordAt + s.recordDispatch.blocks.size() * sizeof(DlssIndexedRange);
     auto *bytes = static_cast<char *>(s.upload.reserve(total));
     const auto copy = [&](Buffer &buffer, size_t offset, const void *input, size_t n) {
         if (!n)
@@ -289,10 +393,12 @@ void DlssMotionGpu::prepareIndexed(const std::vector<DlssIndexedJob> &jobs,
         std::memcpy(bytes + offset, input, n);
         check(cudaMemcpyAsync(buffer.data, bytes + offset, n, cudaMemcpyHostToDevice, 0));
     };
-    copy(s.jobs, 0, jobs.data(), jobBytes);
-    copy(s.steps, pathAt, paths.data(), pathBytes);
+    jobUpload.submit(s.jobs, s.jobPatches, bytes, jobs);
+    pathUpload.submit(s.steps, s.stepPatches, bytes + pathAt, paths);
     copy(s.sources, sourceAt, sources.data(), sourceBytes);
     copy(s.geometry, geometryAt, geometries, geometryBytes);
+    copy(s.transformBlocks, transformAt, s.transformDispatch.blocks.data(), s.transformDispatch.blocks.size() * sizeof(DlssIndexedRange));
+    copy(s.recordBlocks, recordAt, s.recordDispatch.blocks.data(), s.recordDispatch.blocks.size() * sizeof(DlssIndexedRange));
     s.upload.record();
     if (geometryCount) {
         s.hashes.reserve(size_t(geometryCount) * sizeof(GeometryHash), true);
@@ -304,19 +410,20 @@ void DlssMotionGpu::prepareIndexed(const std::vector<DlssIndexedJob> &jobs,
             s.geometry.as<DlssMotionGeometry>(), geometryCount, s.previousHashes.as<GeometryHash>(),
             s.hashes.as<GeometryHash>());
     }
-    for (const auto range : dirty)
-        if (range.count)
-            composeIndexedMotion<<<(range.count + 127) / 128, 128>>>(
-                s.jobs.as<DlssIndexedJob>(), s.steps.as<DlssIndexedStep>(), s.sources.as<DlssIndexedSource>(),
-                range, eye, s.world.as<State>());
-    indexedMotionRecords<<<(s.jobsCount + 127) / 128, 128>>>(
-        s.jobs.as<DlssIndexedJob>(), s.jobsCount, s.steps.as<DlssIndexedStep>(),
-        s.sources.as<DlssIndexedSource>(), s.world.as<State>(), s.previous.as<State>(), s.current.as<State>(),
-        s.geometry.as<DlssMotionGeometry>(), geometryCount, s.hashes.as<GeometryHash>(),
-        s.previousHashes.as<GeometryHash>(), s.records.as<DlssMotionRecord>(), sceneChanged);
+    if (s.transformDispatch.count)
+        composeIndexedMotion<<<s.transformDispatch.count, blockSize>>>(
+            s.jobs.as<DlssIndexedJob>(), s.steps.as<DlssIndexedStep>(), s.sources.as<DlssIndexedSource>(),
+            s.transformBlocks.as<DlssIndexedRange>(), s.transformDispatch.direct, eye, s.world.as<State>());
+    if (s.recordDispatch.count)
+        indexedMotionRecords<<<s.recordDispatch.count, blockSize>>>(
+            s.jobs.as<DlssIndexedJob>(), s.recordBlocks.as<DlssIndexedRange>(), s.recordDispatch.direct,
+            s.sources.as<DlssIndexedSource>(), s.world.as<State>(), s.previous.as<State>(), s.current.as<State>(),
+            s.geometry.as<DlssMotionGeometry>(), geometryCount, s.hashes.as<GeometryHash>(),
+            s.previousHashes.as<GeometryHash>(), s.records.as<DlssMotionRecord>(), s.materialIds(), sceneChanged, reuseHitVertices);
     check(cudaGetLastError());
 }
 void DlssMotionGpu::commit() {
+    impl->currentDirty.swap(impl->previousDirty);
     impl->current.swap(impl->previous);
     impl->hashes.swap(impl->previousHashes);
 }

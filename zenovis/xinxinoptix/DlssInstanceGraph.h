@@ -41,7 +41,8 @@ class DlssInstanceGraph {
     const std::vector<DlssIndexedJob> &jobs() const;
     const std::vector<DlssIndexedStep> &paths() const;
     const std::vector<DlssIndexedSource> &sources() const;
-    const std::vector<DlssIndexedRange> &dirty() const;
+    const DlssMotionUpdates &updates() const;
+    void addGeometryUpdates(unsigned geometry);
     const std::vector<std::shared_ptr<MeshObject>> &meshes() const;
 };
 } // namespace xinxinoptix

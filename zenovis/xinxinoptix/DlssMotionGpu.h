@@ -1,6 +1,7 @@
 #pragma once
 #include "DlssMotion.h"
 #include <optix_types.h>
+#include <algorithm>
 #include <memory>
 #include <vector>
 
@@ -25,6 +26,29 @@ struct DlssIndexedJob {
 struct DlssIndexedRange {
     uint32_t first, count;
 };
+inline void dlssAppendRange(std::vector<DlssIndexedRange> &ranges, unsigned first, unsigned count = 1) {
+    if (!count) return;
+    if (!ranges.empty() && ranges.back().first + ranges.back().count == first)
+        ranges.back().count += count;
+    else
+        ranges.push_back({first, count});
+}
+inline void dlssMergeRanges(std::vector<DlssIndexedRange> &ranges) {
+    std::sort(ranges.begin(), ranges.end(), [](auto a, auto b) { return a.first < b.first; });
+    size_t out = 0;
+    for (auto r : ranges) {
+        if (out && r.first <= ranges[out - 1].first + ranges[out - 1].count) {
+            auto &last = ranges[out - 1];
+            last.count = std::max(last.count, r.first + r.count - last.first);
+        } else
+            ranges[out++] = r;
+    }
+    ranges.resize(out);
+}
+// A job keeps its address when other branches insert, remove or reorder leaves.
+struct DlssMotionUpdates {
+    std::vector<DlssIndexedRange> jobs, paths, transforms, records;
+};
 struct DlssIndexedSource {
     const OptixInstance *instances;
     uint32_t count, reserved;
@@ -38,9 +62,9 @@ class DlssMotionGpu {
     ~DlssMotionGpu();
     void prepareIndexed(const std::vector<DlssIndexedJob> &jobs, const std::vector<DlssIndexedStep> &paths,
                         const std::vector<DlssIndexedSource> &sources,
-                        const std::vector<DlssIndexedRange> &dirty, unsigned capacity, bool planChanged,
+                        const DlssMotionUpdates &updates, unsigned capacity,
                         const DlssMotionGeometry *geometry, unsigned geometryCount, float3 eye,
-                        bool sceneChanged = false);
+                        bool sceneChanged = false, bool reuseHitVertices = true);
     void commit();
     const DlssMotionRecord *records() const;
     unsigned count() const;

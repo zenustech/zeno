@@ -767,7 +767,13 @@ extern "C" __global__ void __closesthit__radiance()
                     bool valid = false;
 #if _P_TYPE_ == 0
                     const auto indices = attrs.vertex_idx;
-                    if (motion->vertices && indices.x < motion->vertexCount &&
+                    const bool rigid = (motion->flags & DlssMotionPositionsUnchanged) != 0;
+                    if (rigid) {
+                        // Use the same barycentric evaluation as the deforming path.
+                        // The spawn point uses a different rounding convention.
+                        previous = interp(attrs.barys2, v0, v1, v2);
+                        valid = true;
+                    } else if (motion->vertices && indices.x < motion->vertexCount &&
                         indices.y < motion->vertexCount && indices.z < motion->vertexCount) {
                         previous = interp(attrs.barys2, motion->vertices[indices.x],
                                           motion->vertices[indices.y], motion->vertices[indices.z]);

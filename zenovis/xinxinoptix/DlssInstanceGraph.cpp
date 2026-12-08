@@ -13,20 +13,26 @@
 namespace xinxinoptix {
 struct DlssInstanceGraph::Impl {
     struct Node;
+    struct MeshUse {
+        unsigned slot = DlssNoGeometry, refs = 0;
+        std::shared_ptr<MeshObject> mesh;
+        std::string identity;
+    };
     struct Child {
         std::unique_ptr<Node> nested;
         OptixTraversableHandle original = 0;
         std::string geometryIdentity;
-        std::shared_ptr<MeshObject> mesh;
-        unsigned slot = ~0u, generation = 0, first = 0, count = 0;
-        uint64_t placementId = 0;
+        MeshUse *binding = nullptr;
+        unsigned slot = ~0u, generation = 0, originalId = ~0u;
+        uint64_t placementId = 0, moved = 0, rebound = 0;
         std::array<float, 12> local{};
         bool rigid = false;
     };
     struct Node {
         uint64_t identity = 0, revision = ~0ull, transformRevision = ~0ull;
-        unsigned source = 0;
-        bool staticRoot = false;
+        unsigned source = ~0u, path = 0, depth = 0;
+        uint64_t visited = 0, deviceTransforms = 0;
+        bool staticRoot = false, deviceLeaves = false;
         SceneNode as;
         std::vector<Child> children, childScratch;
         std::unordered_map<uint64_t, unsigned> placementLookup;
@@ -38,6 +44,7 @@ struct DlssInstanceGraph::Impl {
     struct Source {
         uint64_t identity = 0, revision = ~0ull;
         DlssIndexedSource view{};
+        unsigned users = 0;
         raii<CUdeviceptr> owned;
         std::vector<OptixInstance, CudaPinnedAllocator<OptixInstance>> upload;
         CudaUploadFence copied;
@@ -48,13 +55,16 @@ struct DlssInstanceGraph::Impl {
     std::vector<DlssIndexedSource> sourceViews;
     std::vector<DlssIndexedJob> jobs;
     std::vector<DlssIndexedStep> paths;
-    std::vector<DlssIndexedRange> ranges;
+    DlssMotionUpdates changes;
+    std::vector<unsigned> freeSources, freePaths[32], memberIndex, untracked;
+    std::vector<std::vector<unsigned>> geometryMembers;
+    std::unordered_map<MeshObject *, MeshUse> meshUses;
     std::vector<std::shared_ptr<MeshObject>> meshes;
-    std::vector<Child *> dirtyChildren;
     std::vector<unsigned> generations, freeSlots;
     raii<CUdeviceptr> buildInstances, buildScratch;
     uint32_t maxId = 0;
-    bool newPlan = false, worldChanged = false, layoutDirty = false;
+    bool meshSetChanged = false;
+    uint64_t draw = 0;
     float3 camera{};
     Resolve resolve;
     Geometry geometry;
@@ -92,17 +102,34 @@ struct DlssInstanceGraph::Impl {
         }
     };
 
-    unsigned source(const DlssNativeInstances &input) {
+    void dropSource(unsigned index) {
+        if (index == ~0u || --sourceStorage[index]->users) return;
+        sourceIds.erase(sourceStorage[index]->identity);
+        sourceStorage[index].reset();
+        sourceViews[index] = {};
+        freeSources.push_back(index);
+    }
+    unsigned source(const DlssNativeInstances &input, unsigned previous) {
         auto found = sourceIds.find(input.identity);
         unsigned index;
         if (found == sourceIds.end()) {
-            index = unsigned(sourceStorage.size());
+            if (freeSources.empty()) {
+                index = unsigned(sourceStorage.size());
+                sourceStorage.emplace_back();
+                sourceViews.emplace_back();
+            } else {
+                index = freeSources.back();
+                freeSources.pop_back();
+            }
             sourceIds.emplace(input.identity, index);
-            sourceStorage.push_back(std::make_unique<Source>());
-            sourceViews.emplace_back();
+            sourceStorage[index] = std::make_unique<Source>();
         } else
             index = found->second;
         auto &out = *sourceStorage[index];
+        if (previous != index) {
+            ++out.users;
+            dropSource(previous);
+        }
         if (input.device)
             out.view = {input.device, input.count, 0};
         else if (out.revision != input.revision || out.view.count != input.count ||
@@ -125,19 +152,71 @@ struct DlssInstanceGraph::Impl {
         sourceViews[index] = out.view;
         return index;
     }
+    void bindMesh(Child &child, const std::shared_ptr<MeshObject> &mesh, const std::string &identity) {
+        if (child.binding ? child.binding->mesh == mesh : !mesh) return;
+        if (child.binding) {
+            if (--child.binding->refs == 0) {
+                meshUses.erase(child.binding->mesh.get());
+                meshSetChanged = true;
+            }
+        }
+        child.binding = nullptr;
+        if (mesh) {
+            auto entry = meshUses.try_emplace(mesh.get());
+            if (entry.second) {
+                entry.first->second.mesh = mesh;
+                entry.first->second.identity = identity;
+                meshSetChanged = true;
+            }
+            ++entry.first->second.refs;
+            child.binding = &entry.first->second;
+        }
+    }
+    std::vector<unsigned> *members(const DlssIndexedJob &job) {
+        if (!job.generation) return nullptr;
+        if (job.geometry == DlssNoGeometry)
+            return job.flags & DlssIndexedRigid ? nullptr : &untracked;
+        if (geometryMembers.size() <= job.geometry) geometryMembers.resize(size_t(job.geometry) + 1);
+        return &geometryMembers[job.geometry];
+    }
+    bool setJob(const DlssIndexedJob &job) {
+        auto &old = jobs[job.slot];
+        static_assert(sizeof(job) == 8 * sizeof(uint32_t));
+        if (std::memcmp(&old, &job, sizeof(job)) == 0) return false;
+        if (auto *slots = members(old)) {
+            const unsigned i = memberIndex[old.slot], last = slots->back();
+            (*slots)[i] = last;
+            memberIndex[last] = i;
+            slots->pop_back();
+        }
+        if (auto *slots = members(job)) {
+            memberIndex[job.slot] = unsigned(slots->size());
+            slots->push_back(job.slot);
+        }
+        old = job;
+        dlssAppendRange(changes.jobs, job.slot);
+        dlssAppendRange(changes.records, job.slot);
+        if (job.generation) dlssAppendRange(changes.transforms, job.slot);
+        return true;
+    }
+    void dropNode(Node &node) {
+        for (auto &item : node.children) release(item);
+        if (node.depth) freePaths[node.depth].push_back(node.path);
+        dropSource(node.source);
+    }
     void release(Child &child) {
         if (child.nested) {
-            for (auto &item : child.nested->children)
-                release(item);
+            dropNode(*child.nested);
             child.nested.reset();
         }
         if (child.slot != ~0u) {
+            DlssIndexedJob empty{};
+            empty.slot = child.slot;
+            setJob(empty);
             freeSlots.push_back(child.slot);
             child.slot = ~0u;
         }
-        child.mesh.reset();
-        child.count = 0;
-        layoutDirty = true;
+        bindMesh(child, {}, {});
     }
     void allocate(Child &child) {
         if (child.slot != ~0u)
@@ -147,6 +226,8 @@ struct DlssInstanceGraph::Impl {
                 throw std::runtime_error("DLSS placement IDs exceed the device instance-ID limit");
             child.slot = unsigned(generations.size());
             generations.push_back(0);
+            jobs.emplace_back();
+            memberIndex.emplace_back();
         } else {
             child.slot = freeSlots.back();
             freeSlots.pop_back();
@@ -154,7 +235,6 @@ struct DlssInstanceGraph::Impl {
         child.generation = ++generations[child.slot];
         if (!child.generation)
             throw std::runtime_error("DLSS placement generation overflow");
-        layoutDirty = true;
     }
     static std::array<float, 12> matrix(const OptixInstance &instance, bool root, float3 eye) {
         std::array<float, 12> out;
@@ -173,7 +253,6 @@ struct DlssInstanceGraph::Impl {
             release(node.children[i]);
         node.children.resize(count);
         node.placementLookup.clear();
-        layoutDirty = true;
     }
     void reorder(Node &node, const DlssNativeInstances &input) {
         const auto id = [&](unsigned i) {
@@ -206,7 +285,8 @@ struct DlssInstanceGraph::Impl {
                     throw std::runtime_error("Duplicate published DLSS placement identity");
                 auto &previous = node.children[entry.first->second];
                 next.push_back(std::move(previous));
-                previous.slot = ~0u; // Moving a Child copies its scalar ID; ownership moves once.
+                previous.slot = ~0u;
+                previous.binding = nullptr; // The placement and mesh reference moved together.
                 entry.first->second = ~0u;
             } else
                 next.emplace_back();
@@ -222,7 +302,6 @@ struct DlssInstanceGraph::Impl {
         node.children.swap(next);
         for (unsigned i = 0; i < node.children.size(); ++i)
             node.placementLookup.at(node.children[i].placementId) = i;
-        layoutDirty = true;
     }
     void staticBuild(OptixDeviceContext context, Node &node) {
         if (node.as.hostInstances.size() != 1)
@@ -269,6 +348,7 @@ struct DlssInstanceGraph::Impl {
             throw std::runtime_error("DLSS native instance graph exceeds its depth limit");
         if (node.identity == input.identity && node.revision == input.revision && node.as.handle)
             return false;
+        node.visited = draw;
         const bool identityChanged = node.identity && node.identity != input.identity;
         if (identityChanged) {
             for (auto &child : node.children)
@@ -277,7 +357,8 @@ struct DlssInstanceGraph::Impl {
             node.placementLookup.clear();
         }
         node.identity = input.identity;
-        node.source = source(input);
+        node.source = source(input, node.source);
+        node.deviceLeaves = input.deviceLeaves;
         if (input.deviceLeaves)
             resize(node, input.count);
         else
@@ -286,6 +367,8 @@ struct DlssInstanceGraph::Impl {
             WorkspaceLease workspace(node.as.buildWorkspace, buildInstances, buildScratch);
             bool idsChanged = node.ids.size() != input.count || identityChanged;
             for (auto &child : node.children) {
+                if (child.nested) release(child);
+                bindMesh(child, {}, {});
                 child.rigid = true; // Its procedural resolver supplies deformation motion.
                 const bool fresh = child.slot == ~0u;
                 allocate(child);
@@ -303,9 +386,8 @@ struct DlssInstanceGraph::Impl {
                                                input.count * sizeof(uint32_t), cudaMemcpyHostToDevice, 0));
                 node.idsCopied.record(0);
             }
-            if (node.transformRevision != input.transformRevision)
-                for (auto &child : node.children)
-                    dirtyChildren.push_back(&child);
+            if (node.transformRevision != input.transformRevision || identityChanged)
+                node.deviceTransforms = draw;
             if (input.count) {
                 reserveDeviceBuffer(node.as.buildWorkspace.instances,
                                     size_t(input.count) * sizeof(OptixInstance));
@@ -341,8 +423,10 @@ struct DlssInstanceGraph::Impl {
                 const auto local = matrix(instance, isRoot, camera);
                 if (child.local != local) {
                     child.local = local;
-                    dirtyChildren.push_back(&child);
+                    child.moved = draw;
                 }
+                if (child.originalId != instance.instanceId) child.rebound = draw;
+                child.originalId = instance.instanceId;
                 const auto &nested = resolveInput(instance.traversableHandle);
                 if (nested && nested->passthrough) {
                     if (child.slot != ~0u || child.nested)
@@ -356,7 +440,6 @@ struct DlssInstanceGraph::Impl {
                         release(child);
                     if (!child.nested) {
                         child.nested = std::make_unique<Node>();
-                        layoutDirty = true;
                     }
                     update(context, *child.nested, *nested, false, depth + 1);
                     instance.traversableHandle = child.nested->as.handle;
@@ -367,13 +450,12 @@ struct DlssInstanceGraph::Impl {
                         const auto &info = geometryInput(instance.traversableHandle);
                         if (child.slot != ~0u && child.geometryIdentity != info.identity)
                             release(child);
-                        if (child.mesh != info.mesh)
-                            layoutDirty = true;
                         child.geometryIdentity = info.identity;
-                        child.mesh = info.mesh;
+                        bindMesh(child, info.mesh, info.identity);
                         child.rigid = info.rigid;
                         allocate(child);
                         child.original = instance.traversableHandle;
+                        child.rebound = draw;
                     }
                     instance.instanceId = child.slot;
                 }
@@ -391,58 +473,52 @@ struct DlssInstanceGraph::Impl {
         node.transformRevision = input.transformRevision;
         return true;
     }
-    void compile(Node &node, std::vector<DlssIndexedStep> &prefix,
-                 std::unordered_map<MeshObject *, unsigned> &seen) {
-        // Every leaf in this native IAS shares the same ancestor path. Store that
-        // prefix once, rather than duplicating it per placed GAS.
-        const auto prefixAt = unsigned(paths.size());
-        paths.insert(paths.end(), prefix.begin(), prefix.end());
+    void refresh(Node &node, std::vector<DlssIndexedStep> &prefix, bool parentMoved) {
+        // Ancestor indices can change when an instance list is reordered, even
+        // if this native IAS itself was not rebuilt. Keep its prefix address
+        // stable so its leaves need no new job descriptions in that case.
+        const auto depth = unsigned(prefix.size());
+        bool pathChanged = depth != node.depth;
+        if (pathChanged) {
+            if (node.depth) freePaths[node.depth].push_back(node.path);
+            node.depth = depth;
+            if (!depth) node.path = 0;
+            else if (freePaths[depth].empty()) {
+                node.path = unsigned(paths.size());
+                paths.resize(paths.size() + depth);
+            } else {
+                node.path = freePaths[depth].back();
+                freePaths[depth].pop_back();
+            }
+        }
+        if (depth && (pathChanged || std::memcmp(paths.data() + node.path, prefix.data(),
+                                                depth * sizeof(prefix[0])) != 0)) {
+            std::copy(prefix.begin(), prefix.end(), paths.begin() + node.path);
+            dlssAppendRange(changes.paths, node.path, depth);
+            pathChanged = true;
+        }
+        const bool moved = parentMoved || pathChanged || node.deviceTransforms == draw;
+        if (!moved && node.visited != draw) return;
         for (unsigned i = 0; i < node.children.size(); ++i) {
-            auto &child = node.children[i];
-            child.first = unsigned(jobs.size());
+            const auto &child = node.children[i];
+            const bool childMoved = moved || child.moved == draw;
             if (child.nested) {
                 prefix.push_back({node.source, i});
-                compile(*child.nested, prefix, seen);
+                refresh(*child.nested, prefix, childMoved);
                 prefix.pop_back();
             } else if (child.slot != ~0u) {
-                unsigned geo = DlssNoGeometry;
-                if (child.mesh) {
-                    const auto entry = seen.try_emplace(child.mesh.get(), DlssNoGeometry);
-                    if (entry.second) {
-                        entry.first->second = registerGeometry(child.mesh, child.geometryIdentity);
-                        meshes.push_back(child.mesh);
-                    }
-                    geo = entry.first->second;
-                }
-                jobs.push_back({child.slot, prefixAt, unsigned(prefix.size()), geo, child.generation,
-                                child.rigid ? DlssIndexedRigid : 0u, node.source, i});
+                if (setJob({child.slot, node.path, depth, child.binding ? child.binding->slot : DlssNoGeometry, child.generation,
+                            child.rigid ? DlssIndexedRigid : 0u, node.source, i}))
+                    continue;
+                if (childMoved) dlssAppendRange(changes.transforms, child.slot);
+                // A published device array can change GAS handles independently
+                // of transformRevision. It stays on the device throughout.
+                if (childMoved || child.rebound == draw || (node.deviceLeaves && node.visited == draw))
+                    dlssAppendRange(changes.records, child.slot);
             }
-            child.count = unsigned(jobs.size()) - child.first;
         }
     }
-    void compactSources() {
-        std::vector<unsigned> remap(sourceStorage.size(), ~0u);
-        std::vector<std::unique_ptr<Source>> kept;
-        const auto visit = [&](const auto &self, Node &node) -> void {
-            auto &index = remap[node.source];
-            if (index == ~0u) {
-                index = unsigned(kept.size());
-                kept.push_back(std::move(sourceStorage[node.source]));
-            }
-            node.source = index;
-            for (auto &child : node.children)
-                if (child.nested)
-                    self(self, *child.nested);
-        };
-        visit(visit, *root);
-        sourceStorage = std::move(kept);
-        sourceIds.clear();
-        sourceViews.clear();
-        for (unsigned i = 0; i < sourceStorage.size(); ++i) {
-            sourceIds.emplace(sourceStorage[i]->identity, i);
-            sourceViews.push_back(sourceStorage[i]->view);
-        }
-    }
+
 };
 DlssInstanceGraph::DlssInstanceGraph() : impl(std::make_unique<Impl>()) {}
 DlssInstanceGraph::~DlssInstanceGraph() = default;
@@ -460,61 +536,48 @@ void DlssInstanceGraph::prepare(OptixDeviceContext context, const DlssNativeInst
     p.registerGeometry = registration;
     p.resolved.clear();
     p.geometryViews.clear();
-    p.newPlan = false;
-    p.worldChanged = false;
-    p.layoutDirty = false;
-    p.dirtyChildren.clear();
-    p.ranges.clear();
+    ++p.draw;
+    p.meshSetChanged = false;
+    p.changes.jobs.clear();
+    p.changes.paths.clear();
+    p.changes.records.clear();
+    p.changes.transforms.clear();
     if (!p.maxId)
         OPTIX_CHECK(optixDeviceContextGetProperty(context, OPTIX_DEVICE_PROPERTY_LIMIT_MAX_INSTANCE_ID,
                                                   &p.maxId, sizeof(p.maxId)));
-    if (!p.root) {
-        p.root = std::make_unique<Impl::Node>();
-        p.layoutDirty = true;
+    if (p.root && p.root->staticRoot != staticRoot) {
+        p.dropNode(*p.root);
+        p.root.reset();
     }
-    if (p.root->staticRoot != staticRoot) {
-        for (auto &child : p.root->children)
-            p.release(child);
-        p.root = std::make_unique<Impl::Node>();
-        p.layoutDirty = true;
-    }
+    if (!p.root) p.root = std::make_unique<Impl::Node>();
     p.root->staticRoot = staticRoot;
     p.update(context, *p.root, root, true);
-    if (p.layoutDirty) {
-        p.compactSources();
-        p.jobs.clear();
-        p.paths.clear();
+    if (p.meshSetChanged) {
+        // A frame-cache replacement may have the same name as a mesh that is
+        // still drawn through another parent. Claim surviving slots first.
+        for (auto &[key, use] : p.meshUses)
+            if (use.slot != DlssNoGeometry) p.registerGeometry(use.mesh, use.identity);
         p.meshes.clear();
-        std::vector<DlssIndexedStep> prefix;
-        std::unordered_map<MeshObject *, unsigned> seen;
-        p.compile(*p.root, prefix, seen);
-        p.newPlan = true;
-        p.ranges.push_back({0, unsigned(p.jobs.size())});
-    } else {
-        for (const auto *child : p.dirtyChildren)
-            if (child->count)
-                p.ranges.push_back({child->first, child->count});
-        std::sort(p.ranges.begin(), p.ranges.end(), [](auto a, auto b) { return a.first < b.first; });
-        size_t out = 0;
-        for (const auto range : p.ranges) {
-            if (out && range.first <= p.ranges[out - 1].first + p.ranges[out - 1].count)
-                p.ranges[out - 1].count =
-                    std::max(p.ranges[out - 1].count, range.first + range.count - p.ranges[out - 1].first);
-            else
-                p.ranges[out++] = range;
+        for (auto &[key, use] : p.meshUses) {
+            if (use.slot == DlssNoGeometry) use.slot = p.registerGeometry(use.mesh, use.identity);
+            p.meshes.push_back(use.mesh);
         }
-        p.ranges.resize(out);
     }
-    p.worldChanged = !p.ranges.empty();
+    std::vector<DlssIndexedStep> prefix;
+    p.refresh(*p.root, prefix, false);
+    dlssMergeRanges(p.changes.jobs);
+    dlssMergeRanges(p.changes.paths);
+    dlssMergeRanges(p.changes.transforms);
+    // Geometry changes are appended by DlssSceneMotion before GPU preparation.
 }
 OptixTraversableHandle DlssInstanceGraph::handle() const {
     return impl->root ? impl->root->as.handle : 0;
 }
 bool DlssInstanceGraph::planChanged() const {
-    return impl->newPlan;
+    return !impl->changes.jobs.empty() || !impl->changes.paths.empty();
 }
 bool DlssInstanceGraph::changed() const {
-    return impl->worldChanged;
+    return !impl->changes.records.empty();
 }
 unsigned DlssInstanceGraph::capacity() const {
     return unsigned(impl->generations.size());
@@ -528,8 +591,14 @@ const std::vector<DlssIndexedStep> &DlssInstanceGraph::paths() const {
 const std::vector<DlssIndexedSource> &DlssInstanceGraph::sources() const {
     return impl->sourceViews;
 }
-const std::vector<DlssIndexedRange> &DlssInstanceGraph::dirty() const {
-    return impl->ranges;
+const DlssMotionUpdates &DlssInstanceGraph::updates() const {
+    return impl->changes;
+}
+void DlssInstanceGraph::addGeometryUpdates(unsigned geometry) {
+    auto &p = *impl;
+    if (geometry != DlssNoGeometry && geometry >= p.geometryMembers.size()) return;
+    const auto &slots = geometry == DlssNoGeometry ? p.untracked : p.geometryMembers[geometry];
+    for (auto slot : slots) dlssAppendRange(p.changes.records, slot);
 }
 const std::vector<std::shared_ptr<MeshObject>> &DlssInstanceGraph::meshes() const {
     return impl->meshes;
