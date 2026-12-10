@@ -307,9 +307,15 @@ extern "C" __global__ void __anyhit__shadow_cutout()
         light_index = primitiveIdx + params.firstSphereLightIdx;
     } else {
 
-        ignore = params.firstRectLightIdx == UINT_MAX;
-        auto rect_idx = primitiveIdx / 2;
-        light_index = rect_idx + params.firstRectLightIdx;
+        if (isTriangleLightGAS(instanceId)) {
+            ignore = params.firstTriangleLightIdx == UINT_MAX;
+            light_index = primitiveIdx + params.firstTriangleLightIdx;
+        } else if (isPlaneLightGAS(instanceId)) {
+            ignore = params.firstRectLightIdx == UINT_MAX;
+            light_index = primitiveIdx / 2 + params.firstRectLightIdx;
+        } else {
+            ignore = true;
+        }
     }
 
     if (light_index == prd->lightIdx) {

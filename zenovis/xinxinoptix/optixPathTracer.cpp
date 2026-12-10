@@ -964,7 +964,10 @@ void load_triangle_light(std::string const &key, LightDat& ld,
     ld.v1.assign(v1.begin(), v1.end());
     ld.v2.assign(v2.begin(), v2.end());
 
-    if (pn0 != nullptr && pn1 != nullptr, pn2 != nullptr) {
+    ld.normalBufferOffset = UINT_MAX;
+    ld.coordsBufferOffset = UINT_MAX;
+
+    if (pn0 != nullptr && pn1 != nullptr && pn2 != nullptr) {
         ld.normalBufferOffset = triangleLightNormals.size();
         triangleLightNormals.push_back(*(float3*)pn0);
         triangleLightNormals.push_back(*(float3*)pn1);

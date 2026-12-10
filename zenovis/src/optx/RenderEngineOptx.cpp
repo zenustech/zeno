@@ -1026,23 +1026,26 @@ struct GraphicsManager {
                             pn2 = &prim_in->verts.attr<zeno::vec3f>("nrm")[ prim_in->tris[i][2] ];
                         }
 
-                        if (prim_in->verts.has_attr("uv")) {
-                            #if 1
+                        if (prim_in->tris.has_attr("uv0") &&
+                            prim_in->tris.has_attr("uv1") &&
+                            prim_in->tris.has_attr("uv2")) {
+                            uv0 = &prim_in->tris.attr<zeno::vec3f>("uv0")[i];
+                            uv1 = &prim_in->tris.attr<zeno::vec3f>("uv1")[i];
+                            uv2 = &prim_in->tris.attr<zeno::vec3f>("uv2")[i];
+                        } else if (prim_in->verts.has_attr("uv")) {
                             uv0 = &prim_in->verts.attr<zeno::vec3f>("uv")[ prim_in->tris[i][0] ];
                             uv1 = &prim_in->verts.attr<zeno::vec3f>("uv")[ prim_in->tris[i][1] ];
                             uv2 = &prim_in->verts.attr<zeno::vec3f>("uv")[ prim_in->tris[i][2] ];
-                            #else
-                            auto uv0 = prim_in->tris.attr<zeno::vec3f>("uv0")[i];
-                            auto uv1 = prim_in->tris.attr<zeno::vec3f>("uv1")[i];
-                            auto uv2 = prim_in->tris.attr<zeno::vec3f>("uv2")[i];
-                            #endif
                         }
 
-                        nor = zeno::normalize(zeno::cross(_e1_, _e2_));
+                        const auto faceCross = zeno::cross(_e1_, _e2_);
+                        const auto twiceArea = zeno::length(faceCross);
+                        if (!(twiceArea > 0)) continue;
+                        nor = faceCross / twiceArea;
                         clr = color ;//prim_in->verts.attr<zeno::vec3f>("clr")[ prim_in->tris[i][0] ];
                         extraStep();
 
-                        auto compound = key + std::to_string(i);
+                        auto compound = key + ":triangle:" + std::to_string(i);
                         xinxinoptix::load_triangle_light(compound, ld, _p0_, _p1_, _p2_, pn0, pn1, pn2, uv0, uv1, uv2); 
                     }
                 } 
