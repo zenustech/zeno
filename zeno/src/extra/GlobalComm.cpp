@@ -590,6 +590,7 @@ bool GlobalComm::fromDisk(std::string cachedir, int frameid, GlobalComm::ViewObj
 
     for (int i = 0; i < cachepath.size(); i++)
     {
+        if(runtype=="RunMaterial" && cachepath[i].filename()!="materialObj.zencache")continue;
         //if (runtype == "RunLightCamera" && i != 0 || runtype == "RunMaterial" && i != 1 || runtype == "RunMatrix" && i != 2) {
         //    continue;
         //}
@@ -722,6 +723,7 @@ bool GlobalComm::fromDiskByStampinfo(std::string cachedir, int frameid, GlobalCo
     std::array<int, 4> order = {0, 1, 2, 3};
     if (runCategory >= 0) std::swap(order[0], order[runCategory]);
     for (const int category : order) {
+        if(runtype=="RunMaterial" && !switchTimeline && category!=1)continue;
         const bool fromAssets = !switchTimeline && !loadasset && category < 3 &&
             (runtype == "RunAll" || category == runCategory);
         const auto& source = fromAssets ? assetDoc : doc;
@@ -729,7 +731,7 @@ bool GlobalComm::fromDiskByStampinfo(std::string cachedir, int frameid, GlobalCo
         for (const auto& node : source[categories[category]].GetObject()) {
             const std::string key = node.name.GetString();
             const auto nodeid = key.substr(0, secondLastColonIdx(key));
-            if (runtype != "RunAll" && runtype != "LoadAsset" &&
+            if (runtype != "RunAll" && runtype != "LoadAsset" && !(runtype=="RunMaterial" && switchTimeline) &&
                 currViewNodes.find(nodeid.substr(0, nodeid.find_first_of(':'))) == std::string::npos) continue;
             if (!node.value.IsObject()) return false;
             const auto& value = node.value;
@@ -1203,6 +1205,8 @@ void GlobalComm::releaseCachedFrame(int frameid) {
 
 GlobalComm::ViewObjects const* GlobalComm::_getViewObjects(const int frameid, uintptr_t sceneIdn, std::string& runtype, bool& hasStamp) {
     bool reloadTimelineFrame=false;
+    if(!maxCachedFrames){runtype.clear();hasStamp=false;}
+    const bool switchingFrame=frameid!=currentFrameNumber && !m_inCacheFrames.empty();
     int frameIdx = frameid - beginFrameNumber;
     if (frameIdx < 0 || frameIdx >= m_frames.size())
         return nullptr;
@@ -1220,7 +1224,9 @@ GlobalComm::ViewObjects const* GlobalComm::_getViewObjects(const int frameid, ui
                     }
                     if(!wasResident || currentFrameNumber!=frameid)
                         for(auto& [scene,flags]:sceneLoadedFlag)std::get<2>(flags)=true;
-                    runtype=std::get<0>(prepared->second.runInfo);hasStamp=true;currentFrameNumber=frameid;
+                    runtype=std::get<0>(prepared->second.runInfo);
+                    if(switchingFrame && runtype=="RunMaterial")runtype="RunAll";
+                    hasStamp=true;currentFrameNumber=frameid;
                     while(m_inCacheFrames.size()>maxCachedFrames) {
                         auto old=m_inCacheFrames.begin();if(old->first==frameid)++old;
                         if(old==m_inCacheFrames.end())break;releaseCachedFrame(old->first);
@@ -1250,7 +1256,7 @@ GlobalComm::ViewObjects const* GlobalComm::_getViewObjects(const int frameid, ui
             if (std::filesystem::exists(stampInfoPath)) {
                 if (m_inCacheFrames.empty()) {//重新运行了
                     if (!assetsInitialized || runtype == "LoadAsset") {//
-                        bool ret = fromDiskByStampinfo(cacheFramePath, frameid, m_frames[frameIdx].view_objects, baseframeinfo, runtype, false, true);
+                        bool ret = fromDiskByStampinfo(cacheFramePath, frameid, m_frames[frameIdx].view_objects, baseframeinfo, runtype, false, true, currViewNodes);
                         if (!ret)
                             return nullptr;
                         //for (auto& [k, obj] : m_frames[frameIdx].view_objects.m_curr) {
@@ -1285,6 +1291,7 @@ GlobalComm::ViewObjects const* GlobalComm::_getViewObjects(const int frameid, ui
                 }
                 hasStamp = true;
             } else {
+                if(switchingFrame && runtype=="RunMaterial")runtype="RunAll";
                 bool ret = fromDisk(cacheFramePath, frameid, m_frames[frameIdx].view_objects, runtype);
                 if (!ret)
                     return nullptr;
@@ -1331,6 +1338,9 @@ GlobalComm::ViewObjects const* GlobalComm::_getViewObjects(const int frameid, ui
             }
         }
     }
+    // Partial reruns patch the current scene. Moving the timeline still loads
+    // a complete cached frame, including its geometry and transforms.
+    if(switchingFrame && runtype=="RunMaterial")runtype="RunAll";
     currentFrameNumber = frameid;
     return &m_frames[frameIdx].view_objects;
 }

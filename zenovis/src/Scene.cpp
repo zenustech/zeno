@@ -109,7 +109,12 @@ bool Scene::loadFrameObjects(int frameid) {
     ud.set2<int>("frameid", std::move(frameid));
 
     const auto& cbLoadObjs = [this](std::map<std::string, std::shared_ptr<zeno::IObject>> const& objs, std::string& runtype) -> bool {
-        return this->objectsMan->load_objects(objs, runtype, renderMan && renderMan->getDefaultEngineName()=="optx");
+        if(runtype=="RunMaterial")drawOptions->updateMatlOnly=true;
+        else if(!runtype.empty())drawOptions->updateMatlOnly=false;
+        // Uncached runner packets use the viewport's requested run mode.
+        auto updateType=runtype;
+        if(updateType.empty() && drawOptions->updateMatlOnly)updateType="RunMaterial";
+        return this->objectsMan->load_objects(objs, updateType, renderMan && renderMan->getDefaultEngineName()=="optx");
     };
     auto cbUpdate = [this](int frameid, bool inserted, bool hasstamp) {
         if (renderMan->getDefaultEngineName() == "optx") {
@@ -129,7 +134,9 @@ bool Scene::loadFrameObjects(int frameid) {
                     }
                 });
                 if (assetNeedLoad) {
-                    renderMan->getEngine()->assetLoad();
+                    // A new cache connection can accompany a shader-only run.
+                    // Its payload must not reset the renderer's resident scene.
+                    if(!drawOptions->updateMatlOnly)renderMan->getEngine()->assetLoad();
                     assetNeedLoad = false;
                 }
                 if (needRun) {

@@ -21,6 +21,7 @@ struct ObjectsManager : zeno::disable_copy {
     bool needUpdateLight = true;
     SceneChanges changes;
     std::map<std::string,SceneChanges::Kind> resourceKinds;
+    std::map<std::string,std::string> shaderObjectKeys;
 
     template <class T = void>
     auto pairs() const {

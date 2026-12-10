@@ -1470,6 +1470,41 @@ struct GraphicsManager {
         return false;
     }
 
+    bool load_materials(const std::vector<std::pair<std::string,zeno::IObject*>>& objects) {
+        std::map<std::string,std::unique_ptr<ZxxGraphic>> next;
+        std::map<std::string,MaterialState> states;
+        std::map<std::string,int> order;
+        std::map<std::string,std::string> winners;
+        bool changed=false;
+        for(const auto& [key,object]:objects)if(auto* material=dynamic_cast<zeno::MaterialObject*>(object)) {
+            const auto owner=stable_object_key(key);
+            auto signature=material->serialize();
+            const auto previous=materialStates.find(owner);
+            const bool dirty=previous==materialStates.end() || previous->second.signature!=signature;
+            auto graphic=std::make_unique<ZxxGraphic>(key,material);
+            std::get<DetMaterial>(graphic->det).dirty=dirty;changed|=dirty;
+            states.emplace(owner,MaterialState{key,std::move(signature)});
+            order.emplace(key,int(order.size()));
+            winners.try_emplace(material->mtlidkey,key);
+            next.emplace(key,std::move(graphic));
+        }
+        changed|=states.size()!=materialStates.size() || winners.size()!=materialWinners.size();
+        for(const auto& [name,key]:winners) {
+            const auto previous=materialWinners.find(name);
+            if(previous==materialWinners.end() || stable_object_key(previous->second)!=stable_object_key(key)) {
+                std::get<DetMaterial>(next.at(key)->det).dirty=true;changed=true;
+            }
+        }
+        // Replace only material carriers. Geometry destructors unregister GPU
+        // resources, so they must never participate in this insertion pass.
+        for(auto it=graphics.m_curr.begin();it!=graphics.m_curr.end();)
+            if(std::holds_alternative<DetMaterial>(it->second->det))it=graphics.m_curr.erase(it);
+            else ++it;
+        for(auto& [key,graphic]:next)graphics.m_curr.emplace(key,std::move(graphic));
+        materialStates=std::move(states);objOrder=std::move(order);materialWinners=std::move(winners);
+        return changed;
+    }
+
     void load_matrix_objects(std::vector<std::shared_ptr<zeno::IObject>> matrixs) {
         std::unordered_map<std::string, std::shared_ptr<zeno::IObject>> map;
         for (auto i = 0; i < matrixs.size(); i++) {
@@ -2380,6 +2415,22 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
             xinxinoptix::resetDlssHistory();
         dlssLightStateValid=dlssTracking;
         dlssShowBackground=background;
+        if(scene->drawOptions->updateMatlOnly) {
+            if(changes.changed.empty() && changes.removed.empty())return;
+            const auto objects=scene->objectsMan->pairs();
+            xinxinoptix::optixBeginFrame();
+            const bool changed=graphicsMan->load_materials(objects);
+            const bool uniforms=std::any_of(changes.changed.begin(),changes.changed.end(),[](const auto& resource) {
+                return resource.object && resource.object->userData().get2<int>("ShaderUniforms",0)!=0;
+            });
+            if(uniforms)graphicsMan->load_shader_uniforms(objects);
+            matNeedUpdate|=changed;
+            if(changed || uniforms) {
+                scene->drawOptions->needRefresh=true;
+                xinxinoptix::resetDlssHistory();
+            }
+            return;
+        }
         if(updateResourceChanges(changes))return;
         const auto registeredObjects=scene->objectsMan->pairs();
         unsigned int clusterDescriptors=0;
@@ -3097,7 +3148,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 xinxinoptix::prepareScene();
             }
 
-            if (scene->drawOptions->updateMatlOnly)
+            if (scene->drawOptions->updateMatlOnly && matNeedUpdate)
                 xinxinoptix::resetDlssHistory();
 
             lightNeedUpdate = false;
