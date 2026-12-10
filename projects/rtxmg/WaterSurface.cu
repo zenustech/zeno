@@ -155,13 +155,18 @@ __global__ void packField(const float2* transformed,float4* field,uint32_t count
         field[i]=make_float4(transformed[i].x/count,transformed[count+i].x/count,transformed[2*count+i].x/count,0.f);
 }
 __global__ void fill(const Patch* patches,const Surface* surfaces,const TessellationStats* stats,float3* vertices,
-                     const CUdeviceptr* templates,OptixClusterAccelBuildInputTemplatesArgs* arguments) {
+                     const CUdeviceptr* templates,OptixClusterAccelBuildInputTemplatesArgs* arguments,
+                     CUdeviceptr output,uint32_t stride,CUdeviceptr* handles) {
     const auto id=blockIdx.x;if(id>=stats->clusters)return;const auto p=patches[id];const auto s=surfaces[p.surface];
     for(unsigned v=threadIdx.x;v<GridVertices;v+=blockDim.x)vertices[id*GridVertices+v]=position(s,p,v%(GridSegments+1),v/(GridSegments+1));
     if(!threadIdx.x) {
         OptixClusterAccelBuildInputTemplatesArgs a{};a.clusterIdOffset=s.clusterIdBase+id;a.sbtIndexOffset=s.sbt;
         a.clusterTemplate=templates[0];a.vertexBuffer=reinterpret_cast<CUdeviceptr>(vertices+id*GridVertices);a.vertexStrideInBytes=sizeof(float3);arguments[id]=a;
+        handles[id]=output+size_t(id)*stride;
     }
+}
+__global__ void templateSizeArguments(const CUdeviceptr* handle,OptixClusterAccelBuildInputTemplatesArgs* arguments) {
+    if(!threadIdx.x){OptixClusterAccelBuildInputTemplatesArgs a{};a.clusterTemplate=*handle;*arguments=a;}
 }
 __global__ void gasArguments(const TessellationStats* stats,CUdeviceptr handles,OptixClusterAccelBuildInputClustersArgs* args) {
     if(!threadIdx.x)*args={stats->clusters,0,handles};
@@ -217,9 +222,11 @@ struct Runtime::Impl {
     unsigned motionCount=0;
     int motionActive=-1;
     uint64_t motionRevision=~uint64_t(0);
-    Buffer positions,scratch{true},templateData,templateHandle,templateArgs;
+    Buffer positions,scratch{true},templateData,templateHandle,templateArgs,templateClasSize;
     Buffer workA,workB,workCut,hashKeys,hashValues,split;
-    uint32_t templateSbtLimit=0;
+    uint32_t templateSbtLimit=0,templateClasStride=0;
+    Pinned<uint32_t> templateSizeResult;
+    bool templateReady=false;
     Pinned<OptixClusterAccelBuildInputGridsArgs> templateUpload;
     std::vector<std::unique_ptr<Spectrum>> spectra;
     std::vector<uint64_t> generations;
@@ -246,12 +253,14 @@ struct Runtime::Impl {
         check(optixClusterAccelBuild(ctx,stream,&desc,&input,args,count,0));
     }
     void initializeTemplate(OptixDeviceContext ctx,uint32_t sbt) {
-        if(templateData.p && sbt<=templateSbtLimit)return;
+        if(templateReady && sbt<=templateSbtLimit)return;
+        templateReady=false;
+        try {
         unsigned int limit=0;check(optixDeviceContextGetProperty(ctx,OPTIX_DEVICE_PROPERTY_LIMIT_MAX_STRUCTURED_GRID_RESOLUTION,&limit,sizeof(limit)));
         if(limit<GridSegments)throw std::runtime_error("The GPU does not support the required 8x8 structured cluster grid");
         templateUpload.reserve(1);auto& a=templateUpload.data[0];a={};a.dimensions[0]=GridSegments;a.dimensions[1]=GridSegments;
         a.basePrimitiveInfo.primitiveFlags=OPTIX_CLUSTER_ACCEL_PRIMITIVE_FLAG_DISABLE_TRIANGLE_FACE_CULLING;
-        templateArgs.reserve(sizeof(a),stream);templateHandle.reserve(sizeof(uint64_t),stream);
+        templateArgs.reserve(std::max(sizeof(a),sizeof(OptixClusterAccelBuildInputTemplatesArgs)),stream);templateHandle.reserve(sizeof(uint64_t),stream);
         check(cudaMemcpyAsync(ptr<void>(templateArgs.p),&a,sizeof(a),cudaMemcpyHostToDevice,stream));
         OptixClusterAccelBuildInput input{};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_TEMPLATES_FROM_GRIDS;
         input.grids.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;input.grids.maxArgCount=1;
@@ -259,7 +268,32 @@ struct Runtime::Impl {
         // Template limits include the material offset applied at instantiation.
         input.grids.maxSbtIndexValue=sbt;
         build(ctx,input,templateArgs.p,templateData,templateHandle);
-        templateSbtLimit=sbt;
+        // The generic implicit-build reservation assumes arbitrary topology.
+        // All water clusters instantiate this fixed grid, so query its compact
+        // CLAS size once, following optix-subd's explicit-destination path.
+        templateSizeArguments<<<1,1,0,stream>>>(ptr<const CUdeviceptr>(templateHandle.p),ptr<OptixClusterAccelBuildInputTemplatesArgs>(templateArgs.p));
+        check(cudaGetLastError());
+        input={};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_CLUSTERS_FROM_TEMPLATES;
+        input.triangles.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;input.triangles.maxArgCount=1;input.triangles.vertexFormat=OPTIX_VERTEX_FORMAT_FLOAT3;
+        input.triangles.maxSbtIndexValue=sbt;input.triangles.maxUniqueSbtIndexCountPerArg=1;
+        input.triangles.maxTriangleCountPerArg=GridSegments*GridSegments*2;input.triangles.maxVertexCountPerArg=GridVertices;
+        OptixAccelBufferSizes sizes{};check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES,&input,&sizes));
+        scratch.reserve(sizes.tempSizeInBytes,stream);templateClasSize.reserve(sizeof(uint32_t),stream);templateSizeResult.reserve(1);
+        OptixClusterAccelBuildModeDesc desc{};desc.mode=OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES;
+        desc.getSize.outputSizesBuffer=templateClasSize.p;desc.getSize.tempBuffer=scratch.p;desc.getSize.tempBufferSizeInBytes=scratch.bytes;
+        check(optixClusterAccelBuild(ctx,stream,&desc,&input,templateArgs.p,0,0));
+        check(cudaMemcpyAsync(templateSizeResult.data,ptr<void>(templateClasSize.p),sizeof(uint32_t),cudaMemcpyDeviceToHost,stream));
+        // Initialization (or an increased SBT limit) only; normal selection,
+        // animation and publication retain their asynchronous build chain.
+        check(cudaStreamSynchronize(stream));
+        templateClasStride=templateSizeResult.data[0];
+        if(!templateClasStride || templateClasStride%128)throw std::runtime_error("Invalid water cluster template size");
+        templateSbtLimit=sbt;templateReady=true;
+        } catch(...) {
+            // A failed size query must not retain a planned cut or reuse its
+            // pinned inputs before the submitted template work has drained.
+            cudaStreamSynchronize(stream);havePlan=false;throw;
+        }
     }
     void publish() {
         auto& b=banks[pending];
@@ -411,24 +445,32 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         }
     }
     b.topologyRevision=p.topologyRevision;
+    b.clas.reserve(capacity*p.templateClasStride,p.stream);
     b.tessellationEnd.record(p.stream);
     check(cudaMemcpyAsync(ptr<void>(b.surfaces.p),b.uploadSurfaces.data,settings.size()*sizeof(zeno_water_device::Surface),cudaMemcpyHostToDevice,p.stream));
     fill<<<fillClusters,128,0,p.stream>>>(ptr<const zeno_water_device::Patch>(b.patches.p),ptr<const zeno_water_device::Surface>(b.surfaces.p),ptr<const TessellationStats>(b.tessellationTotal.p),
-        ptr<float3>(p.positions.p),ptr<const CUdeviceptr>(p.templateHandle.p),ptr<OptixClusterAccelBuildInputTemplatesArgs>(b.arguments.p));
+        ptr<float3>(p.positions.p),ptr<const CUdeviceptr>(p.templateHandle.p),ptr<OptixClusterAccelBuildInputTemplatesArgs>(b.arguments.p),
+        b.clas.p,p.templateClasStride,ptr<CUdeviceptr>(b.clasHandles.p));
     check(cudaGetLastError());
     OptixClusterAccelBuildInput input{};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_CLUSTERS_FROM_TEMPLATES;
     input.triangles.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;input.triangles.maxArgCount=uint32_t(capacity);input.triangles.vertexFormat=OPTIX_VERTEX_FORMAT_FLOAT3;
     input.triangles.maxSbtIndexValue=maxSbt;input.triangles.maxUniqueSbtIndexCountPerArg=1;
     input.triangles.maxTriangleCountPerArg=GridSegments*GridSegments*2;input.triangles.maxVertexCountPerArg=GridVertices;
     if(capacity>b.reservedClusters || sbtChanged) {
-        check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_IMPLICIT_DESTINATIONS,&input,&b.clasSizes));
+        check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_EXPLICIT_DESTINATIONS,&input,&b.clasSizes));
         OptixClusterAccelBuildInput allocationInput{};allocationInput.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;
         allocationInput.clusters.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;allocationInput.clusters.maxArgCount=1;
         allocationInput.clusters.maxTotalClusterCount=uint32_t(capacity);allocationInput.clusters.maxClusterCountPerArg=uint32_t(capacity);
         check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_IMPLICIT_DESTINATIONS,&allocationInput,&b.gasSizes));
         b.reservedClusters=capacity;
     }
-    p.build(ctx,input,b.arguments.p,b.clas,b.clasHandles,&b.clasSizes,b.tessellationTotal.p);
+    p.scratch.reserve(b.clasSizes.tempSizeInBytes,p.stream);
+    OptixClusterAccelBuildModeDesc desc{};desc.mode=OPTIX_CLUSTER_ACCEL_BUILD_MODE_EXPLICIT_DESTINATIONS;
+    desc.explicitDest.tempBuffer=p.scratch.p;desc.explicitDest.tempBufferSizeInBytes=p.scratch.bytes;
+    // OptiX permits the destination and output-handle arrays to alias. The
+    // vertex-fill kernel emits all destinations, including after bank growth.
+    desc.explicitDest.destAddressesBuffer=b.clasHandles.p;desc.explicitDest.outputHandlesBuffer=b.clasHandles.p;
+    check(optixClusterAccelBuild(ctx,p.stream,&desc,&input,b.arguments.p,b.tessellationTotal.p,0));
     p.positions.release(p.stream);b.clasEnd.record(p.stream);
     gasArguments<<<1,1,0,p.stream>>>(ptr<const TessellationStats>(b.tessellationTotal.p),b.clasHandles.p,ptr<OptixClusterAccelBuildInputClustersArgs>(b.gasArgs.p));
     input={};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;input.clusters.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
@@ -489,7 +531,7 @@ zeno_water_device::Launch Runtime::launch() const {
 }
 Statistics Runtime::statistics() const {
     const auto& p=*impl;Statistics s=p.active>=0?p.banks[p.active].stats:Statistics{};s.pending=p.pending>=0;
-    s.bytes=p.positions.bytes+p.scratch.bytes+p.templateData.bytes+p.templateHandle.bytes+p.templateArgs.bytes+
+    s.bytes=p.positions.bytes+p.scratch.bytes+p.templateData.bytes+p.templateHandle.bytes+p.templateArgs.bytes+p.templateClasSize.bytes+
         p.workA.bytes+p.workB.bytes+p.workCut.bytes+p.hashKeys.bytes+p.hashValues.bytes+p.split.bytes;
     for(const auto& b:p.banks) {
         s.bytes+=b.patches.bytes+b.surfaces.bytes+b.arguments.bytes+b.clas.bytes+b.clasHandles.bytes+b.gas.bytes+b.gasHandle.bytes+b.gasArgs.bytes+b.tessellationInputs.bytes+b.tessellationStats.bytes+b.tessellationTotal.bytes+b.instanceTransforms.bytes;
