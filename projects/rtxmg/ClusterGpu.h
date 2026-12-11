@@ -103,6 +103,7 @@ void patch(const DescriptorPatch *, uint32_t, zeno_cluster_device::Cluster *, in
 void destinations(PageBuild *, uint32_t, const uint32_t *, uint64_t *, Result *, cudaStream_t);
 void scatterHandles(const PageBuild *, uint32_t, const uint64_t *, uint64_t *, cudaStream_t);
 void guardCount(const Result *, uint32_t *, uint32_t, cudaStream_t);
+void gasSizeCount(const Result *,const Result *,uint32_t *,cudaStream_t);
 void gasArgs(const Range *, uint32_t, const uint32_t *, const uint32_t *, const uint32_t *, CUdeviceptr,
              OptixClusterAccelBuildInputClustersArgs *, cudaStream_t);
 void instances(const Placement *, uint32_t, const uint64_t *, const uint32_t *, OptixInstance *,

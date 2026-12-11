@@ -1,5 +1,6 @@
 #include "OtkGeometryPool.h"
 #include "ClusterRuntime.h"
+#include "ClusterGasBatch.h"
 #include "ClusterAdaptiveLod.h"
 #include "ClusterGpu.h"
 #include "ClusterDispatch.h"
@@ -345,7 +346,8 @@ struct PoolChunk {
     Pool storage;
     cudaStream_t stream;
     ResidencyHeap* heap;
-    PoolChunk(uint64_t bytes,cudaStream_t s,ResidencyHeap* h):stream(s),heap(h) {
+    uint32_t lifetime{};
+    PoolChunk(uint64_t bytes,cudaStream_t s,ResidencyHeap* h,uint32_t tag):stream(s),heap(h),lifetime(tag) {
         storage.buffer.p=heap->allocate(bytes,s);
         storage.buffer.bytes=bytes;
         storage.insert(0,bytes);
@@ -359,23 +361,24 @@ struct PoolChunk {
 };
 struct ChunkPool {
     uint64_t capacity{},reserved{},used{};
+    uint64_t granularity=64ull<<20;
     cudaStream_t stream{};
     ResidencyHeap* memoryPool{};
     std::vector<std::unique_ptr<PoolChunk>> chunks;
     void init(uint64_t bytes,cudaStream_t s,ResidencyHeap* pool) { capacity=bytes&~uint64_t(255);stream=s;memoryPool=pool; }
-    bool fits(uint64_t bytes) const {
+    bool fits(uint64_t bytes,uint32_t lifetime=0) const {
         bytes=align(bytes);
-        for(const auto& chunk:chunks)if(chunk->storage.fits(bytes))return true;
+        for(const auto& chunk:chunks)if(chunk->lifetime==lifetime && chunk->storage.fits(bytes))return true;
         return bytes<=capacity-reserved;
     }
-    std::pair<PoolChunk*,uint64_t> allocate(uint64_t bytes) {
+    std::pair<PoolChunk*,uint64_t> allocate(uint64_t bytes,uint32_t lifetime=0) {
         bytes=align(bytes);
         PoolChunk* chosen=nullptr;
-        for(const auto& chunk:chunks)if(chunk->storage.fits(bytes)){chosen=chunk.get();break;}
+        for(const auto& chunk:chunks)if(chunk->lifetime==lifetime && chunk->storage.fits(bytes)){chosen=chunk.get();break;}
         if(!chosen) {
             if(bytes>capacity-reserved)throw std::runtime_error("Resident storage pool is full");
-            const uint64_t size=std::min(align(bytes,64ull<<20),capacity-reserved);
-            chunks.push_back(std::make_unique<PoolChunk>(size,stream,memoryPool));
+            const uint64_t size=std::min(align(bytes,granularity),capacity-reserved);
+            chunks.push_back(std::make_unique<PoolChunk>(size,stream,memoryPool,lifetime));
             chosen=chunks.back().get();reserved+=size;
             if(renderStats)++renderStats->allocationCalls;
         }
@@ -409,6 +412,7 @@ struct Scene {
     Buffer work, counts, offsets, scan, slots, handles, ranges, wanted, result, requests;
     Buffer args, gasHandles, instances, ias, scratch{true}, hashes, sortedHashes, ids, sortedIDs, canonical, same,
         reuse, tokens, newTokens;
+    Buffer gasSizes,gasDestinations,gasSizeArgCount;
     Event phaseDone, lastUse, uploadBegin{true}, uploadEnd{true}, clasBegin{true}, clasEnd{true},
         lodBegin{true}, lodEnd{true}, gasBegin{true}, gasEnd{true}, iasBegin{true}, iasEnd{true};
     Event gasUploadBegin{true}, gasUploadEnd{true};
@@ -439,7 +443,11 @@ struct Scene {
     gpu::PageBuild *pageReceipt{};
     uint32_t *canonicalReceipt{};
     uint32_t *reuseReceipt{};
+    gpu::Range *gasRangeReceipt{};
+    uint32_t *gasSizeReceipt{};
     ~Scene() {
+        if(gasRangeReceipt)cudaFreeHost(gasRangeReceipt);
+        if(gasSizeReceipt)cudaFreeHost(gasSizeReceipt);
         if (receipt)
             cudaFreeHost(receipt);
         if (clasReceipt)
@@ -511,6 +519,8 @@ struct Runtime::Impl {
     Buffer gasHandleTable;
     std::vector<GasToken> gasTokens;
     std::vector<uint32_t> freeGasTokens;
+    std::vector<uint64_t> placementLastBuilt;
+    std::vector<bool> geometryHasLod;
     Buffer groups, refined, geometries, placements, placementOrder, residentList, groupSlots, slotHandles,
         descriptors, stamps, slotRefinement, primaryRequests;
     Buffer clasSizes, clasDest, clasScratch{true}, clasStatus, clasCount;
@@ -550,6 +560,17 @@ struct Runtime::Impl {
         hostCacheFillAllowed.store(!settings.materials);
         pageBatches.reserve(2);
         requestedError = s.pixelError;
+        {
+            placementLastBuilt.assign(asset.placements.size(),UINT64_MAX);
+            for(const auto& geometry:asset.geometries) {
+                bool hasLod=false;
+                for(const auto& group:geometry.groups) {
+                    hasLod=std::any_of(group.refined.begin(),group.refined.end(),[](int32_t refined){return refined>=0;});
+                    if(hasLod)break;
+                }
+                geometryHasLod.push_back(hasLod);
+            }
+        }
         adaptive.reset(requestedError);
         if(settings.materials)for(const auto& geometry:asset.geometries)
             if(!geometry.hasAttributes)throw std::runtime_error("Textured CLAS needs attributes on every mesh; rebake custom meshes with --attributes 1");
@@ -668,8 +689,10 @@ struct Runtime::Impl {
         residencyHeap.init(std::min<uint64_t>(gasBankBytes,2ull<<30),buildStream);
         geometryPool.init(settings.geometryBytes, buildStream,&residencyHeap);
         clasPool.init(settings.clasBytes, buildStream,&residencyHeap);
-        for (auto &pool : gasPools)
+        for (auto &pool : gasPools) {
             pool.init(gasBankBytes, buildStream,&residencyHeap);
+            pool.granularity=16ull<<20;
+        }
         gasTokens.resize(asset.placements.size() * 3 + 128);
         reserve(gasHandleTable, gasTokens.size() * sizeof(uint64_t));
         for (uint32_t i = uint32_t(gasTokens.size()); i > 0; --i)
@@ -1320,6 +1343,30 @@ struct Runtime::Impl {
                               cudaMemcpyDeviceToHost, buildStream));
         check(cudaMemcpyAsync(scene.reuseReceipt, ptr<void>(scene.reuse.p), placementHost.size() * 4,
                               cudaMemcpyDeviceToHost, buildStream));
+        if(!scene.gasRangeReceipt)check(cudaMallocHost(reinterpret_cast<void**>(&scene.gasRangeReceipt),placementHost.size()*sizeof(gpu::Range)));
+        check(cudaMemcpyAsync(scene.gasRangeReceipt,ptr<void>(scene.ranges.p),placementHost.size()*sizeof(gpu::Range),cudaMemcpyDeviceToHost,buildStream));
+        if(!scene.gasSizeReceipt)check(cudaMallocHost(reinterpret_cast<void**>(&scene.gasSizeReceipt),placementHost.size()*sizeof(uint32_t)));
+        reserve(scene.args,placementHost.size()*sizeof(OptixClusterAccelBuildInputClustersArgs));
+        reserve(scene.gasSizes,placementHost.size()*sizeof(uint32_t));
+        reserve(scene.gasSizeArgCount,sizeof(uint32_t));
+        OptixClusterAccelBuildInput input{};
+        input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;
+        input.clusters.maxArgCount=uint32_t(placementHost.size());
+        input.clusters.maxTotalClusterCount=input.clusters.maxClusterCountPerArg=capacity;
+        OptixAccelBufferSizes sizes{};
+        check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES,&input,&sizes));
+        reserve(scene.scratch,sizes.tempSizeInBytes);
+        gpu::gasArgs(ptr<const gpu::Range>(scene.ranges.p),uint32_t(placementHost.size()),ptr<const uint32_t>(scene.canonical.p),
+            ptr<const uint32_t>(scene.offsets.p),ptr<const uint32_t>(scene.reuse.p),scene.handles.p,
+            ptr<OptixClusterAccelBuildInputClustersArgs>(scene.args.p),buildStream);
+        gpu::gasSizeCount(ptr<const gpu::Result>(scene.result.p),ptr<const gpu::Result>(clasStatus.p),ptr<uint32_t>(scene.gasSizeArgCount.p),buildStream);
+        OptixClusterAccelBuildModeDesc mode{};mode.mode=OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES;
+        mode.getSize.outputSizesBuffer=scene.gasSizes.p;
+        mode.getSize.tempBuffer=scene.scratch.p;mode.getSize.tempBufferSizeInBytes=scene.scratch.bytes;
+        check(optixClusterAccelBuild(ctx,buildStream,&mode,&input,scene.args.p,scene.gasSizeArgCount.p,0));
+        // Joins the existing selection receipt/fence, rather than adding a
+        // second CPU wait. Arguments retain their original GPU scan order.
+        check(cudaMemcpyAsync(scene.gasSizeReceipt,ptr<void>(scene.gasSizes.p),placementHost.size()*sizeof(uint32_t),cudaMemcpyDeviceToHost,buildStream));
         scene.phaseDone.record(buildStream);
         scene.phase = Scene::Traversal;
         scene.error = error;
@@ -1406,136 +1453,126 @@ struct Runtime::Impl {
         scene.usedTokens.clear();
     }
     bool buildScene(OptixDeviceContext ctx, Scene &scene) {
-        const auto start = Clock::now();
-        scene.gasPoolIndex = scene.rebuildAllGases ? 1 - activeGasPool : activeGasPool;
-        auto &gasPool = gasPools[scene.gasPoolIndex];
-        if (scene.rebuildAllGases && gasPool.used) {
-            compactGasPool = true;
-            traversedResidency = ~0ull;
-            ++counters.deferredUpdates;
-            return false;
+        const auto start=Clock::now();
+        scene.gasPoolIndex=scene.rebuildAllGases?1-activeGasPool:activeGasPool;
+        auto& pool=gasPools[scene.gasPoolIndex];
+        if(scene.rebuildAllGases && pool.used) {
+            compactGasPool=true;traversedResidency=~0ull;++counters.deferredUpdates;return false;
         }
-        const uint32_t count = uint32_t(placementHost.size()), newCount = scene.receipt->newGases;
-        reserve(scene.args, uint64_t(newCount) * sizeof(OptixClusterAccelBuildInputClustersArgs));
-        reserve(scene.gasHandles, uint64_t(newCount) * sizeof(uint64_t));
-        reserve(scene.instances, uint64_t(count) * sizeof(OptixInstance));
+        const auto count=uint32_t(placementHost.size()),newCount=scene.receipt->newGases;
+        reserve(scene.args,uint64_t(newCount)*sizeof(OptixClusterAccelBuildInputClustersArgs));
+        reserve(scene.gasHandles,uint64_t(newCount)*sizeof(uint64_t));
+        reserve(scene.instances,uint64_t(count)*sizeof(OptixInstance));
+        const auto retry=[&] {++counters.deferredUpdates;compactGasPool=true;traversedResidency=~0ull;return false;};
+        if(freeGasTokens.size()<newCount)return retry();
+        std::vector<GasBuildItem> items;items.reserve(newCount);
+        for(uint32_t p=0;p<count;++p)if(scene.canonicalReceipt[p]==p && scene.reuseReceipt[p]==gpu::Invalid) {
+            uint32_t clusters=0,lifetime=0;
+            clusters=scene.gasRangeReceipt[p].count;
+            const auto last=placementLastBuilt[p];
+            const bool stable=!geometryHasLod[placementHost[p].geometry] ||
+                (last!=UINT64_MAX && counters.sceneVersion-last>=64);
+            lifetime=stable?0u:1u;
+            items.push_back({p,clusters,lifetime,uint32_t(items.size())});
+        }
+        if(items.size()!=newCount)throw std::runtime_error("GPU/host new GAS count mismatch");
         OptixClusterAccelBuildInput input{};
-        input.type = OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;
-        input.clusters.flags = OPTIX_CLUSTER_ACCEL_BUILD_FLAG_NONE;
-        input.clusters.maxArgCount = newCount;
-        input.clusters.maxTotalClusterCount = scene.receipt->newReferences;
-        input.clusters.maxClusterCountPerArg = scene.receipt->newMaxPerGas;
+        input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;
+        input.clusters.maxArgCount=count;
+        input.clusters.maxTotalClusterCount=capacity;
+        input.clusters.maxClusterCountPerArg=capacity;
+        const auto mode=OPTIX_CLUSTER_ACCEL_BUILD_MODE_EXPLICIT_DESTINATIONS;
         OptixAccelBufferSizes sizes{};
-        std::shared_ptr<GasBatch> batch;
-        if (newCount) {
-            check(optixClusterAccelComputeMemoryUsage(
-                ctx, OPTIX_CLUSTER_ACCEL_BUILD_MODE_IMPLICIT_DESTINATIONS, &input, &sizes));
-            if (sizes.outputSizeInBytes > gasPool.capacity)
-                throw std::runtime_error("Complete GAS batch exceeds its storage bank capacity");
-            if (!gasPool.fits(sizes.outputSizeInBytes) || freeGasTokens.size() < newCount) {
-                ++counters.deferredUpdates;
-                compactGasPool = true;
-                traversedResidency = ~0ull;
-                return false;
+        std::vector<std::shared_ptr<GasBatch>> allocations(newCount);
+        std::vector<uint64_t> destinations;
+        if(newCount) {
+            check(optixClusterAccelComputeMemoryUsage(ctx,mode,&input,&sizes));
+            reserve(scene.scratch,sizes.tempSizeInBytes);
+            const auto spans=gasBuildSpans(items);
+            uint64_t references=0,bytes=0;
+            for(const auto& item:items) {
+                references+=item.clusters;
+                if(!scene.gasSizeReceipt[item.argument])throw std::runtime_error("Empty explicit GAS size");
+                bytes+=align(scene.gasSizeReceipt[item.argument]);
             }
-            batch = std::make_shared<GasBatch>();
-            batch->bytes = align(sizes.outputSizeInBytes);
-            const auto allocation=gasPool.allocate(batch->bytes);
-            batch->chunk=allocation.first;
-            batch->offset=allocation.second;
-            batch->pool = &gasPool;
-            reserve(scene.scratch, sizes.tempSizeInBytes);
+            if(references!=scene.receipt->newReferences)throw std::runtime_error("GAS partition changed cluster count");
+            if(bytes>pool.capacity)throw std::runtime_error("Complete GAS cut exceeds its storage bank capacity");
+            destinations.resize(newCount);
+            // CPU ownership is per GAS; driver construction stays one
+            // batched call. Freed slices can be reused while neighbors are
+            // still traced. Cohort order segregates lifetimes in chunks.
+            for(const auto& span:spans)for(uint32_t i=span.first;i<span.first+span.count;++i) {
+                const auto argument=items[i].argument;
+                const auto n=align(scene.gasSizeReceipt[argument]);
+                if(!pool.fits(n,span.lifetime))return retry();
+                auto allocation=std::make_shared<GasBatch>();
+                const auto storage=pool.allocate(n,span.lifetime);
+                allocation->pool=&pool;allocation->chunk=storage.first;allocation->offset=storage.second;
+                allocation->bytes=n;
+                destinations[argument]=allocation->address();allocations[argument]=std::move(allocation);
+            }
+            reserve(scene.gasDestinations,uint64_t(newCount)*sizeof(uint64_t));
         }
         std::vector<uint32_t> temporaryTokens,temporaryNewTokens;
         auto& tokens=hostPageReuse?scene.hostTokens:temporaryTokens;
         auto& newTokens=hostPageReuse?scene.hostNewTokens:temporaryNewTokens;
-        tokens.assign(count,gpu::Invalid);newTokens.clear();
-        newTokens.reserve(newCount);
-        for (uint32_t p = 0; p < count; ++p)
-            if (scene.canonicalReceipt[p] == p) {
-                uint32_t token = scene.reuseReceipt[p];
-                if (token == gpu::Invalid) {
-                    token = freeGasTokens.back();
-                    freeGasTokens.pop_back();
-                    if (gasTokens[token].references || gasTokens[token].owner)
-                        throw std::runtime_error("Live GAS token reached free list");
-                    gasTokens[token].owner = batch;
-                    newTokens.push_back(token);
-                } else if (token >= gasTokens.size() || !gasTokens[token].references)
-                    throw std::runtime_error("GPU attempted to reuse a retired GAS");
-                tokens[p] = token;
-            }
-        if (newTokens.size() != newCount)
-            throw std::runtime_error("GPU/host new GAS count mismatch");
-        for (uint32_t p = 0; p < count; ++p) {
-            const uint32_t canonical = scene.canonicalReceipt[p];
-            if (canonical >= count || tokens[canonical] == gpu::Invalid)
-                throw std::runtime_error("Invalid canonical GAS placement");
-            tokens[p] = tokens[canonical];
+        tokens.assign(count,gpu::Invalid);newTokens.assign(newCount,gpu::Invalid);
+        for(uint32_t p=0;p<count;++p)if(scene.canonicalReceipt[p]==p && scene.reuseReceipt[p]!=gpu::Invalid) {
+            const auto token=scene.reuseReceipt[p];
+            if(token>=gasTokens.size() || !gasTokens[token].references)throw std::runtime_error("GPU attempted to reuse a retired GAS");
+            tokens[p]=token;
         }
-        scene.usedTokens = tokens;
-        std::sort(scene.usedTokens.begin(), scene.usedTokens.end());
-        scene.usedTokens.erase(std::unique(scene.usedTokens.begin(), scene.usedTokens.end()),
-                               scene.usedTokens.end());
-        for (uint32_t token : scene.usedTokens)
-            ++gasTokens[token].references;
-        // The previous scene's GAS tokens remain referenced until lastUse.
-        // New immutable batches share the fixed AS pool, so unchanged objects
-        // survive without a copy, relocation, or per-object allocation.
-        upload.used = 0;
-        const auto tokenData = upload.add(tokens), newData = upload.add(newTokens);
-        scene.gasUploadBegin.record(uploadStream);
-        upload.submit(uploadStream);
-        scene.gasUploadEnd.record(uploadStream);
+        for(const auto& item:items) {
+            const auto token=freeGasTokens.back();freeGasTokens.pop_back();
+            if(gasTokens[token].references || gasTokens[token].owner)throw std::runtime_error("Live GAS token reached free list");
+            gasTokens[token].owner=allocations[item.argument];
+            tokens[item.placement]=token;newTokens[item.argument]=token;
+        }
+
+        for(uint32_t p=0;p<count;++p) {
+            const auto canonical=scene.canonicalReceipt[p];
+            if(canonical>=count || tokens[canonical]==gpu::Invalid)throw std::runtime_error("Invalid canonical GAS placement");
+            tokens[p]=tokens[canonical];
+        }
+        scene.usedTokens=tokens;
+        std::sort(scene.usedTokens.begin(),scene.usedTokens.end());
+        scene.usedTokens.erase(std::unique(scene.usedTokens.begin(),scene.usedTokens.end()),scene.usedTokens.end());
+        for(auto token:scene.usedTokens)++gasTokens[token].references;
+        // Old and new scene references retain exactly the same lastUse fence
+        // protocol; changing the allocation granularity never bypasses it.
+        upload.used=0;
+        const auto tokenData=upload.add(tokens),newData=upload.add(newTokens);
+        const auto destinationData=newCount?upload.add(destinations):0;
+        scene.gasUploadBegin.record(uploadStream);upload.submit(uploadStream);scene.gasUploadEnd.record(uploadStream);
         SubmissionScope submission(counters);
-        check(cudaStreamWaitEvent(buildStream, scene.gasUploadEnd.value, 0));
-        check(cudaMemcpyAsync(ptr<void>(scene.tokens.p), ptr<void>(tokenData), tokens.size() * 4,
-                              cudaMemcpyDeviceToDevice, buildStream));
-        if (newCount)
-            check(cudaMemcpyAsync(ptr<void>(scene.newTokens.p), ptr<void>(newData), newTokens.size() * 4,
-                                  cudaMemcpyDeviceToDevice, buildStream));
+        check(cudaStreamWaitEvent(buildStream,scene.gasUploadEnd.value,0));
+        check(cudaMemcpyAsync(ptr<void>(scene.tokens.p),ptr<void>(tokenData),tokens.size()*sizeof(uint32_t),cudaMemcpyDeviceToDevice,buildStream));
+        if(newCount)check(cudaMemcpyAsync(ptr<void>(scene.newTokens.p),ptr<void>(newData),newTokens.size()*sizeof(uint32_t),cudaMemcpyDeviceToDevice,buildStream));
         scene.gasBegin.record(buildStream);
-        if (newCount) {
-            gpu::gasArgs(ptr<const gpu::Range>(scene.ranges.p), count, ptr<const uint32_t>(scene.canonical.p),
-                         ptr<const uint32_t>(scene.offsets.p), ptr<const uint32_t>(scene.reuse.p),
-                         scene.handles.p, ptr<OptixClusterAccelBuildInputClustersArgs>(scene.args.p),
-                         buildStream);
-            OptixClusterAccelBuildModeDesc desc{};
-            desc.mode = OPTIX_CLUSTER_ACCEL_BUILD_MODE_IMPLICIT_DESTINATIONS;
-            desc.implicitDest.outputBuffer = batch->address();
-            desc.implicitDest.outputBufferSizeInBytes = batch->bytes;
-            desc.implicitDest.tempBuffer = scene.scratch.p;
-            desc.implicitDest.tempBufferSizeInBytes = scene.scratch.bytes;
-            desc.implicitDest.outputHandlesBuffer = scene.gasHandles.p;
-            check(optixClusterAccelBuild(ctx, buildStream, &desc, &input, scene.args.p, 0, 0));
-            gpu::publishGasHandles(newCount, ptr<const uint64_t>(scene.gasHandles.p),
-                                   ptr<const uint32_t>(scene.newTokens.p), ptr<uint64_t>(gasHandleTable.p),
-                                   buildStream);
+        if(newCount) {
+            OptixClusterAccelBuildModeDesc desc{};desc.mode=mode;
+            CUdeviceptr argsCount=0;
+            check(cudaMemcpyAsync(ptr<void>(scene.gasDestinations.p),ptr<void>(destinationData),destinations.size()*sizeof(uint64_t),cudaMemcpyDeviceToDevice,buildStream));
+            desc.explicitDest.destAddressesBuffer=scene.gasDestinations.p;
+            desc.explicitDest.tempBuffer=scene.scratch.p;desc.explicitDest.tempBufferSizeInBytes=scene.scratch.bytes;
+            desc.explicitDest.outputHandlesBuffer=scene.gasHandles.p;
+
+            argsCount=scene.gasSizeArgCount.p;
+            check(optixClusterAccelBuild(ctx,buildStream,&desc,&input,scene.args.p,argsCount,0));
+
+            gpu::publishGasHandles(newCount,ptr<const uint64_t>(scene.gasHandles.p),ptr<const uint32_t>(scene.newTokens.p),ptr<uint64_t>(gasHandleTable.p),buildStream);
         }
         scene.gasEnd.record(buildStream);
-        gpu::instances(ptr<const gpu::Placement>(placements.p), count, ptr<const uint64_t>(gasHandleTable.p),
-                       ptr<const uint32_t>(scene.tokens.p), ptr<OptixInstance>(scene.instances.p),
-                       buildStream);
-        OptixBuildInput in{};
-        in.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
-        in.instanceArray.instances = scene.instances.p;
-        in.instanceArray.numInstances = count;
-        OptixAccelBuildOptions options{};
-        options.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_BUILD;
-        options.operation = OPTIX_BUILD_OPERATION_BUILD;
-        check(optixAccelComputeMemoryUsage(ctx, &options, &in, 1, &sizes));
-        reserve(scene.ias, sizes.outputSizeInBytes);
-        reserve(scene.scratch, sizes.tempSizeInBytes);
+        gpu::instances(ptr<const gpu::Placement>(placements.p),count,ptr<const uint64_t>(gasHandleTable.p),ptr<const uint32_t>(scene.tokens.p),ptr<OptixInstance>(scene.instances.p),buildStream);
+        OptixBuildInput in{};in.type=OPTIX_BUILD_INPUT_TYPE_INSTANCES;in.instanceArray.instances=scene.instances.p;in.instanceArray.numInstances=count;
+        OptixAccelBuildOptions options{};options.buildFlags=OPTIX_BUILD_FLAG_PREFER_FAST_BUILD;options.operation=OPTIX_BUILD_OPERATION_BUILD;
+        check(optixAccelComputeMemoryUsage(ctx,&options,&in,1,&sizes));
+        reserve(scene.ias,sizes.outputSizeInBytes);reserve(scene.scratch,sizes.tempSizeInBytes);
         scene.iasBegin.record(buildStream);
-        check(optixAccelBuild(ctx, buildStream, &options, &in, 1, scene.scratch.p, scene.scratch.bytes,
-                              scene.ias.p, scene.ias.bytes, &scene.traversable, nullptr, 0));
-        scene.iasEnd.record(buildStream);
-        scene.phaseDone.record(buildStream);
-        scene.phase = Scene::Build;
-        counters.gasBuilds += newCount;
-        ++counters.iasBuilds;
-        counters.accelerationMs += elapsed(start);
-        return true;
+        check(optixAccelBuild(ctx,buildStream,&options,&in,1,scene.scratch.p,scene.scratch.bytes,scene.ias.p,scene.ias.bytes,&scene.traversable,nullptr,0));
+        scene.iasEnd.record(buildStream);scene.phaseDone.record(buildStream);scene.phase=Scene::Build;
+        for(const auto& item:items)placementLastBuilt[item.placement]=counters.sceneVersion;
+        counters.gasBuilds+=newCount;++counters.iasBuilds;counters.accelerationMs+=elapsed(start);return true;
     }
     void acceptView(const Scene &scene) {
         const auto &result = *scene.receipt;

@@ -324,6 +324,12 @@ void guardCount(const Result *result, uint32_t *count, uint32_t n, cudaStream_t 
     guardedCount<<<1, 1, 0, s>>>(result, count, n);
     check(cudaGetLastError());
 }
+__global__ void guardedGasSizeCount(const Result* cut,const Result* clas,uint32_t* count) {
+    *count=(cut->overflow&1) || cut->emptyPlacements || clas->overflow?0:cut->newGases;
+}
+void gasSizeCount(const Result* cut,const Result* clas,uint32_t* count,cudaStream_t stream) {
+    guardedGasSizeCount<<<1,1,0,stream>>>(cut,clas,count);check(cudaGetLastError());
+}
 __device__ uint64_t mix(uint64_t x) {
     x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ull;
@@ -469,7 +475,7 @@ __global__ void fillGasArgs(const Range *ranges, uint32_t n, const uint32_t *can
                             const uint32_t *offsets, const uint32_t *reuse, CUdeviceptr handles,
                             OptixClusterAccelBuildInputClustersArgs *args) {
     uint32_t p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p < n && canonical[p] == p && reuse[p] == Invalid) {
+    if (p < n && canonical[p] == p && reuse[p] == Invalid && offsets[p+1]!=offsets[p]) {
         OptixClusterAccelBuildInputClustersArgs a{};
         a.clusterHandlesCount = ranges[p].count;
         a.clusterHandlesBuffer = handles + uint64_t(ranges[p].offset) * sizeof(uint64_t);
