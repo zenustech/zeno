@@ -212,13 +212,15 @@ extern "C" __global__ void __closesthit__radiance()
 
     if (!cihouMaxDistanceContinue(lsr, light)) { return; }
     const auto rgba = cihouLightEmission(lsr, light, prd->depth);
-    if (rgba.w<1.0f && prd->rndf()>rgba.w) {
+    if (rgba.w<=0.0f || (rgba.w<1.0f && prd->rndf()>=rgba.w)) {
         prd->alphaHit = true;
         prd->maxDistance = FLT_MAX;
         prd->_tmin_ = optixGetRayTmax();
         return;
     }
-    const float3& emission = *(float3*)&rgba;
+    // Opacity was already applied by stochastic acceptance. NEE needs the
+    // premultiplied value; an accepted BSDF/camera hit needs unpremultiplied L.
+    const float3 emission = *(const float3*)&rgba / rgba.w;
 
     if (light.config & zeno::LightConfigDoubleside) {
         lsr.NoL = abs(lsr.NoL);
