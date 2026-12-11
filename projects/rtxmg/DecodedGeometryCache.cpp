@@ -15,7 +15,9 @@ void validate(const Page& page,const Group& group,bool attributes) {
     if(page.clusters.size()!=group.refined.size() || page.vertices.size()!=group.vertices ||
        page.indices.size()!=uint64_t(group.triangles)*3 ||
        page.attributes.size()!=(attributes?group.vertices:0) ||
-       page.materials.size()!=(attributes?group.triangles:0))
+       page.materials.size()!=(attributes?group.triangles:0) ||
+       page.normalEncoding>zeno_cluster_device::RtxmgOct11 ||
+       page.packedNormals.size()!=(page.normalEncoding==zeno_cluster_device::FloatNormal?0:group.vertices))
         throw std::runtime_error("Decoded geometry page does not match its metadata");
 }
 template<class T>void pack(char*& out,const std::vector<T>& v) {
@@ -32,7 +34,8 @@ template<class T>void unpack(const char*& in,std::vector<T>& v,size_t count) {
 DecodedGeometryCache::DecodedGeometryCache(uint64_t bytes,size_t keys):capacity(bytes),blocks(bytes,usage,false,true),seenKeys((keys+63)/64),keyCount(keys){}
 uint64_t DecodedGeometryCache::pageBytes(const Group& g,bool attributes) {
     return uint64_t(g.refined.size())*sizeof(Cluster)+uint64_t(g.vertices)*sizeof(Vertex)+
-        uint64_t(g.triangles)*3+(attributes?uint64_t(g.vertices)*sizeof(zeno_cluster_device::ShadingVertex)+uint64_t(g.triangles)*2:0);
+        uint64_t(g.triangles)*3+(attributes?uint64_t(g.vertices)*sizeof(zeno_cluster_device::ShadingVertex)+uint64_t(g.triangles)*2:0)+
+        sizeof(uint32_t)+uint64_t(g.vertices)*sizeof(uint32_t);
 }
 bool DecodedGeometryCache::read(uint32_t key,const Group& group,bool attributes,Page& output,
                               const std::function<void(Page&)>& decode,bool allowFill) {
@@ -57,8 +60,9 @@ bool DecodedGeometryCache::read(uint32_t key,const Group& group,bool attributes,
     auto fill=[&](char* destination) {
         decode(output);validate(output,group,attributes);decoded=true;
         const auto start=Clock::now();auto* at=destination;
+        const uint32_t encoding=output.normalEncoding;std::memcpy(at,&encoding,sizeof(encoding));at+=sizeof(encoding);
         pack(at,output.clusters);pack(at,output.vertices);pack(at,output.indices);
-        pack(at,output.attributes);pack(at,output.materials);
+        pack(at,output.attributes);pack(at,output.materials);pack(at,output.packedNormals);
         storedBytes.fetch_add(bytes,std::memory_order_relaxed);storeNs.fetch_add(nanos(start),std::memory_order_relaxed);
     };
     auto cached=allowFill?std::optional<HostBlockCache::Lease>(blocks.get(name,size_t(storage),fill)):
@@ -66,10 +70,14 @@ bool DecodedGeometryCache::read(uint32_t key,const Group& group,bool attributes,
     if(!cached){++bypasses;decode(output);return false;}
     if(decoded)return false;
     const auto start=Clock::now();auto* at=cached->data();
+    uint32_t encoding;std::memcpy(&encoding,at,sizeof(encoding));at+=sizeof(encoding);
+    if(encoding>zeno_cluster_device::RtxmgOct11)throw std::runtime_error("Invalid cached normal encoding");
+    output.normalEncoding=zeno_cluster_device::VertexNormalEncoding(encoding);
     unpack(at,output.clusters,group.refined.size());unpack(at,output.vertices,group.vertices);
     unpack(at,output.indices,size_t(group.triangles)*3);
     unpack(at,output.attributes,attributes?group.vertices:0);
     unpack(at,output.materials,attributes?group.triangles:0);
+    unpack(at,output.packedNormals,encoding==zeno_cluster_device::FloatNormal?0:group.vertices);
     restoredBytes.fetch_add(bytes,std::memory_order_relaxed);restoreNs.fetch_add(nanos(start),std::memory_order_relaxed);
     return true;
 }

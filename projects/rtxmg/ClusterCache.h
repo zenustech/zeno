@@ -32,6 +32,10 @@ struct Page {
     std::vector<uint8_t> indices;
     std::vector<zeno_cluster_device::ShadingVertex> attributes;
     std::vector<uint16_t> materials;
+    // Original cache words for lossless resident storage. Legacy pages and
+    // native groups needing generated normals retain their float fallback.
+    zeno_cluster_device::VertexNormalEncoding normalEncoding=zeno_cluster_device::FloatNormal;
+    std::vector<uint32_t> packedNormals;
 };
 // Reader-owned scratch. Reusing it and Page capacities avoids large process-
 // heap allocation/free bursts on the asynchronous streaming path.

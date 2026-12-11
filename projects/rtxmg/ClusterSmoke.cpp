@@ -21,8 +21,8 @@ struct Params{OptixTraversableHandle handle;const zeno_cluster_device::Cluster* 
 static const char* shader=R"CUDA(
 #include <optix.h>
 #include <optix_device.h>
-struct VertexNormal{float normal[3];};
-struct Cluster{const VertexNormal* normals;const unsigned char* indices;unsigned int lod,geometry,group,triangles;const void* attributes;const unsigned short* materials;};
+#include "ClusterDevice.h"
+using zeno_cluster_device::Cluster;
 struct Params{OptixTraversableHandle handle;const Cluster* clusters;float3 eye,u,v,w;float4* image;unsigned int width,height;};
 extern "C" {__constant__ Params params;}
 static __device__ float3 add(float3 a,float3 b){return make_float3(a.x+b.x,a.y+b.y,a.z+b.z);}
@@ -39,8 +39,8 @@ extern "C" __global__ void __miss__main(){optixSetPayload_0(__float_as_uint(.08f
 extern "C" __global__ void __miss__shadow(){optixSetPayload_0(1);}
 extern "C" __global__ void __closesthit__main(){
  const Cluster c=params.clusters[optixGetClusterId()];unsigned int tri=optixGetPrimitiveIndex();float2 uv=optixGetTriangleBarycentrics();
- const VertexNormal a=c.normals[c.indices[tri*3]],b=c.normals[c.indices[tri*3+1]],d=c.normals[c.indices[tri*3+2]];
- float3 n=norm(make_float3(a.normal[0]*(1-uv.x-uv.y)+b.normal[0]*uv.x+d.normal[0]*uv.y,a.normal[1]*(1-uv.x-uv.y)+b.normal[1]*uv.x+d.normal[1]*uv.y,a.normal[2]*(1-uv.x-uv.y)+b.normal[2]*uv.x+d.normal[2]*uv.y));
+ const auto a=zeno_cluster_device::readNormal(c,c.indices[tri*3]),b=zeno_cluster_device::readNormal(c,c.indices[tri*3+1]),d=zeno_cluster_device::readNormal(c,c.indices[tri*3+2]);
+ float3 n=norm(make_float3(a.x*(1-uv.x-uv.y)+b.x*uv.x+d.x*uv.y,a.y*(1-uv.x-uv.y)+b.y*uv.x+d.y*uv.y,a.z*(1-uv.x-uv.y)+b.z*uv.x+d.z*uv.y));
  n=norm(optixTransformNormalFromObjectToWorldSpace(n));
  float3 ray=optixGetWorldRayDirection();if(dot3(n,ray)>0)n=mul(n,-1);
  float3 p=add(optixGetWorldRayOrigin(),mul(ray,optixGetRayTmax()));float3 light=norm(make_float3(.4f,.8f,.5f));unsigned int visible=0;
@@ -67,8 +67,9 @@ int main(int argc,char** argv)try{
  const glm::vec3 center=(lo+hi)*.5f;const float radius=std::max(glm::length(hi-lo)*.5f,.1f);
  nvrtcProgram program{};check(nvrtcCreateProgram(&program,shader,"cluster-smoke.cu",0,nullptr,nullptr));
  const std::string optixInclude=std::string("-I")+CLUSTER_OPTIX_INCLUDE,cudaInclude=std::string("-I")+CLUSTER_CUDA_INCLUDE;
- const char* flags[]={"--std=c++17","--gpu-architecture=compute_70",optixInclude.c_str(),cudaInclude.c_str(),"--generate-line-info"};
- const auto compile=nvrtcCompileProgram(program,5,flags);size_t logSize=0;nvrtcGetProgramLogSize(program,&logSize);std::string compileLog(logSize,'\0');nvrtcGetProgramLog(program,compileLog.data());if(compile)std::cerr<<compileLog;check(compile);
+ const std::string clusterInclude=std::string("-I")+std::filesystem::path(__FILE__).parent_path().string();
+ const char* flags[]={"--std=c++17","--gpu-architecture=compute_70",optixInclude.c_str(),cudaInclude.c_str(),clusterInclude.c_str(),"--generate-line-info"};
+ const auto compile=nvrtcCompileProgram(program,6,flags);size_t logSize=0;nvrtcGetProgramLogSize(program,&logSize);std::string compileLog(logSize,'\0');nvrtcGetProgramLog(program,compileLog.data());if(compile)std::cerr<<compileLog;check(compile);
  size_t ptxSize=0;check(nvrtcGetPTXSize(program,&ptxSize));std::string ptx(ptxSize,'\0');check(nvrtcGetPTX(program,ptx.data()));check(nvrtcDestroyProgram(&program));
  OptixPipelineCompileOptions pipelineOptions{};pipelineOptions.allowClusteredGeometry=1;pipelineOptions.traversableGraphFlags=OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY;
  pipelineOptions.numPayloadValues=3;pipelineOptions.numAttributeValues=2;pipelineOptions.usesPrimitiveTypeFlags=OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;pipelineOptions.pipelineLaunchParamsVariableName="params";

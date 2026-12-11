@@ -221,6 +221,9 @@ void readRtxmgPage(const Geometry &geometry,uint32_t id,std::istream &stream,Pag
     if (!count || count > 256 || count != meta.refined.size())
         throw std::runtime_error("RTXMG group cluster count changed");
     page.clusters.clear();page.vertices.clear();page.indices.clear();page.attributes.clear();page.materials.clear();
+    page.normalEncoding=zeno_cluster_device::RtxmgOct11;page.packedNormals.clear();
+    page.packedNormals.reserve(meta.vertices);
+    bool allNormals=true;
     page.clusters.reserve(count);page.attributes.reserve(meta.vertices);page.materials.reserve(meta.triangles);
     page.vertices.reserve(meta.vertices);
     page.indices.reserve(meta.triangles * 3);
@@ -247,8 +250,10 @@ void readRtxmgPage(const Geometry &geometry,uint32_t id,std::istream &stream,Pag
                 if (!std::isfinite(vertex.position[j]))
                     throw std::runtime_error("Invalid RTXMG position");
             }
-            if (attr & 1)
-                normal(vertex.normal, b.at<uint32_t>(vp + vertices * 12 + v * 4));
+            const auto packedNormal=(attr&1)?b.at<uint32_t>(vp+vertices*12+v*4):0u;
+            if (attr & 1)normal(vertex.normal,packedNormal);
+            else allNormals=false;
+            page.packedNormals.push_back(packedNormal);
             page.vertices.push_back(vertex);
         }
         uint64_t uvOffset=vp+vertices*12+((attr&1)?vertices*4:0);
@@ -311,5 +316,6 @@ void readRtxmgPage(const Geometry &geometry,uint32_t id,std::istream &stream,Pag
     }
     if (page.vertices.size() != meta.vertices || page.indices.size() != meta.triangles * 3)
         throw std::runtime_error("RTXMG group geometry totals changed");
+    if(!allNormals){page.normalEncoding=zeno_cluster_device::FloatNormal;page.packedNormals.clear();}
 }
 } // namespace zeno::cluster

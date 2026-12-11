@@ -47,16 +47,25 @@ struct Surface {
     bool ahead=false;
 #endif
     float3 p[3];
-    const ShadingVertex* a[3];
-    const VertexNormal* vertices[3];
+    const void* a[3];
+    const void* vertices[3];
+    unsigned int info;
     const PlacementMaterials* placement;
     bool* textureMissing=nullptr;
 };
+__forceinline__ __device__ float cornerUV(const Surface& s,int corner,int axis) {
+    return s.info&HasUV?static_cast<const float*>(s.a[corner])[axis]:0.f;
+}
+__forceinline__ __device__ unsigned int cornerTangent(const Surface& s,int corner) {
+    if(!(s.info&HasTangent))return s.info&AuthoredUV?0x40000000u:0u;
+    const auto* data=static_cast<const unsigned char*>(s.a[corner]);
+    return *reinterpret_cast<const unsigned int*>(data+(s.info&HasUV?8:0));
+}
 __forceinline__ __device__ const Material* resolve(const Cluster& c,const PlacementMaterials*& placement) {
     const auto& launch=params.cluster_materials;
     const unsigned int p=dlssOriginalInstanceId(params.dlss.instances,params.dlss.enabled?params.dlss.instanceCount:0,optixGetGASTraversableHandle(),optixGetInstanceId()),triangle=optixGetPrimitiveIndex();
-    if(p>=launch.placementCount||triangle>=c.triangles||!c.materials){atomicOr(launch.missing,2u);return nullptr;}
-    placement=launch.placements+p;const unsigned int slot=c.materials[triangle];
+    if(p>=launch.placementCount||triangle>=triangleCount(c)||!c.materials){atomicOr(launch.missing,2u);return nullptr;}
+    placement=launch.placements+p;const unsigned int slot=materialSlot(c,triangle);
     if(slot>=placement->count){atomicOr(launch.missing,2u);return nullptr;}
     const auto id=launch.materialIds[placement->offset+slot];
     if(id>=launch.materialCount){atomicOr(launch.missing,2u);return nullptr;}
@@ -73,22 +82,22 @@ __forceinline__ __device__ bool surface(Surface& s,float footprint,const float3*
     if(!launch.materials)return false;
     const auto c=params.cluster_data[optixGetClusterId()];
     const unsigned int triangle=optixGetPrimitiveIndex();
-    if(!c.attributes) {
-        atomicOr(launch.missing,2u);return false;
-    }
     s.material=resolve(c,s.placement);if(!s.material)return false;
     const auto index=c.indices+triangle*3;
     float3 fetchedPositions[3];
     if(!hitVertices){optixGetTriangleVertexData(fetchedPositions);hitVertices=fetchedPositions;}
+    s.info=c.info;
+    const auto stride=attributeStride(c);
     for(int i=0;i<3;++i) {
-        s.a[i]=c.attributes+index[i];s.vertices[i]=c.normals+index[i];
+        s.a[i]=c.attributes?static_cast<const unsigned char*>(c.attributes)+index[i]*stride:nullptr;
+        s.vertices[i]=normalVertex(c,index[i]);
         s.p[i]=transform(*s.placement,hitVertices[i],true);
     }
     const auto bary=optixGetTriangleBarycentrics();
     s.uv=make_float2(0.f);s.dx=s.dy=make_float2(0.f);
     for(int i=0;i<3;++i) {
         const float weight=i==0?1-bary.x-bary.y:i==1?bary.x:bary.y;
-        s.uv.x+=weight*s.a[i]->uv[0];s.uv.y+=weight*s.a[i]->uv[1];
+        s.uv.x+=weight*cornerUV(s,i,0);s.uv.y+=weight*cornerUV(s,i,1);
     }
     const auto e1=s.p[1]-s.p[0],e2=s.p[2]-s.p[0];auto n=cross(e1,e2);const float area=length(n);
     if(area>1.e-15f) {
@@ -133,7 +142,7 @@ __forceinline__ __device__ bool surface(Surface& s,float footprint,const float3*
         }
 #endif
         for(int k=0;k<2;++k) {
-            const auto gradient=(s.a[1]->uv[k]-s.a[0]->uv[k])*a+(s.a[2]->uv[k]-s.a[0]->uv[k])*b;
+            const auto gradient=(cornerUV(s,1,k)-cornerUV(s,0,k))*a+(cornerUV(s,2,k)-cornerUV(s,0,k))*b;
             if(k==0){s.dx.x=dot(gradient,dx);s.dy.x=dot(gradient,dy);}
             else{s.dx.y=dot(gradient,dx);s.dy.y=dot(gradient,dy);}
 #if defined(ZENO_CLAS_TEXTURE_LOOKAHEAD)
@@ -292,8 +301,8 @@ __forceinline__ __device__ float shadowCoverage(float footprint) {
     if(!(material->flags&(AlphaMask|AlphaBlend)))return 1.f;
     Surface s{};return surface(s,footprint)?alpha(s,sample(s,BaseColor)):1.f;
 }
-__forceinline__ __device__ float3 tangent(const VertexNormal& v,unsigned int packed) {
-    const auto n=make_float3(v.normal[0],v.normal[1],v.normal[2]);float3 t,b;
+__forceinline__ __device__ float3 tangent(const void* vertex,VertexNormalEncoding encoding,unsigned int packed) {
+    const auto v=readNormal(vertex,encoding);const auto n=make_float3(v.x,v.y,v.z);float3 t,b;
     if(n.z<-.99998796f){t=make_float3(0,-1,0);b=make_float3(-1,0,0);}
     else {const float a=1.f/(1.f+n.z),q=-n.x*n.y*a;t=make_float3(1-n.x*n.x*a,q,-n.x);b=make_float3(q,1-n.y*n.y*a,-n.y);}
     const float angle=(float((packed>>1)&511)/511.f*2.f-1.f)*M_PIf;
@@ -325,20 +334,22 @@ __forceinline__ __device__ MatOutput evaluate(MatInput& attrs,float footprint,bo
     if(m.flags&Unlit){out.emission+=out.basecolor;out.emissionOnly=1.f;}
     if(m.textures[Normal].id>=0) {
         const auto& binding=m.textures[Normal];
-        const auto uv0=uvTransform(binding,make_float2(s.a[0]->uv[0],s.a[0]->uv[1]));
-        const auto uv1=uvTransform(binding,make_float2(s.a[1]->uv[0],s.a[1]->uv[1]));
-        const auto uv2=uvTransform(binding,make_float2(s.a[2]->uv[0],s.a[2]->uv[1]));
+        const auto uv0=uvTransform(binding,make_float2(cornerUV(s,0,0),cornerUV(s,0,1)));
+        const auto uv1=uvTransform(binding,make_float2(cornerUV(s,1,0),cornerUV(s,1,1)));
+        const auto uv2=uvTransform(binding,make_float2(cornerUV(s,2,0),cornerUV(s,2,1)));
         // Build both authored and UV-derived frames on the same unflipped
         // shading normal, then orient the complete mapped frame exactly once.
         auto n=normalOrientation*static_cast<float3>(attrs.N),t=make_float3(0.f),b=make_float3(0.f);
-        const bool authored=(s.a[0]->tangent&s.a[1]->tangent&s.a[2]->tangent&0x80000000u)&&
+        const auto tangent0=cornerTangent(s,0),tangent1=cornerTangent(s,1),tangent2=cornerTangent(s,2);
+        const bool authored=(tangent0&tangent1&tangent2&0x80000000u)&&
             binding.transform[0]==1&&binding.transform[1]==0&&binding.transform[3]==0&&binding.transform[4]==1;
         if(authored) {
             const auto bary=optixGetTriangleBarycentrics();
-            t=interp(bary,tangent(*s.vertices[0],s.a[0]->tangent),tangent(*s.vertices[1],s.a[1]->tangent),tangent(*s.vertices[2],s.a[2]->tangent));
+            const auto format=VertexNormalEncoding((s.info&NormalMask)>>NormalShift);
+            t=interp(bary,tangent(s.vertices[0],format,tangent0),tangent(s.vertices[1],format,tangent1),tangent(s.vertices[2],format,tangent2));
             t=transform(*s.placement,t,false);t=t-dot(t,n)*n;
             const auto c0=transform(*s.placement,make_float3(1,0,0),false),c1=transform(*s.placement,make_float3(0,1,0),false),c2=transform(*s.placement,make_float3(0,0,1),false);
-            const float sign=(s.a[0]->tangent&1)?1.f:-1.f;
+            const float sign=(tangent0&1)?1.f:-1.f;
             b=cross(n,t)*sign*copysignf(1.f,dot(cross(c0,c1),c2));
         } else {
             const auto d1=uv1-uv0,d2=uv2-uv0;const float determinant=d1.x*d2.y-d1.y*d2.x;

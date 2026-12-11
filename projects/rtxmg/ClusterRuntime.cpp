@@ -1,5 +1,6 @@
 #include "OtkGeometryPool.h"
 #include "ClusterRuntime.h"
+#include "ResidentShading.h"
 #include "ClusterGasBatch.h"
 #include "ClusterAdaptiveLod.h"
 #include "ClusterGpu.h"
@@ -268,7 +269,7 @@ struct UploadWorkspace {
     std::vector<gpu::PageBuild> pages;
     std::vector<gpu::DescriptorPatch> descriptors;
     std::vector<std::array<float,3>> positions;
-    std::vector<zeno_cluster_device::VertexNormal> normals;
+    std::vector<uint8_t> shading;
 };
 struct UploadJob {
     CUdeviceptr args{}, pages{}, descriptors{};
@@ -863,7 +864,8 @@ struct Runtime::Impl {
                 continue;
             const auto &page = prepared.page;
             const auto [geometry, local] = key(id);
-            const auto bytes = geometryBytes(id);
+            const ResidentShadingLayout shadingLayout(page,settings.materials);
+            const auto bytes = shadingLayout.bytes;
             if (!permanent && !parentsResident(id))
                 continue;
             if (!geometryPool.fits(bytes) || !descriptorPool.fits(page.clusters.size() * 128)) {
@@ -883,28 +885,18 @@ struct Runtime::Impl {
             resident.permanent = permanent;
             const auto base = resident.geometryChunk->storage.buffer.p + resident.geometryOffset;
             std::vector<std::array<float,3>> temporaryPositions;
-            std::vector<zeno_cluster_device::VertexNormal> temporaryNormals;
+            std::vector<uint8_t> temporaryShading;
             auto& positions=hostPageReuse?workspace.positions:temporaryPositions;
-            auto& normals=hostPageReuse?workspace.normals:temporaryNormals;
-            positions.resize(page.vertices.size());normals.resize(page.vertices.size());
+            auto& shading=hostPageReuse?workspace.shading:temporaryShading;
+            positions.resize(page.vertices.size());
             for(size_t i=0;i<page.vertices.size();++i) {
                 std::memcpy(positions[i].data(),page.vertices[i].position,sizeof(positions[i]));
-                std::memcpy(normals[i].normal,page.vertices[i].normal,sizeof(normals[i]));
             }
             // The upload arena is not reused until the candidate's build fence
             // completes. CLAS input positions never enter the resident pool.
             const auto positionData=upload.add(positions);
-            const auto normalBytes=normals.size()*sizeof(normals[0]);
-            job.copies.push_back({upload.add(normals),base,normalBytes});
-            job.copies.push_back({upload.add(page.indices), base + normalBytes, page.indices.size()});
-            const auto attributeBase=base+align(normalBytes+page.indices.size(),4);
-            const auto materialBase=attributeBase+page.vertices.size()*sizeof(zeno_cluster_device::ShadingVertex);
-            if(settings.materials) {
-                if(page.attributes.size()!=page.vertices.size()||page.materials.size()*3!=page.indices.size())
-                    throw std::runtime_error("Incomplete cluster shading attributes");
-                job.copies.push_back({upload.add(page.attributes),attributeBase,page.attributes.size()*sizeof(page.attributes[0])});
-                job.copies.push_back({upload.add(page.materials),materialBase,page.materials.size()*sizeof(page.materials[0])});
-            }
+            shadingLayout.pack(page,settings.materials,shading);
+            job.copies.push_back({upload.add(shading),base,shading.size()});
             pages.push_back({uint32_t(args.size()), resident.count, 0, 0, resident.slot});
             for (uint32_t c = 0; c < resident.count; ++c) {
                 const auto &cluster = page.clusters[c];
@@ -924,14 +916,15 @@ struct Runtime::Impl {
                 }
                 a.vertexBuffer = positionData + cluster.vertexOffset * sizeof(positions[0]);
                 a.vertexBufferStrideInBytes = sizeof(positions[0]);
-                a.indexBuffer = base + normalBytes + cluster.indexOffset;
+                a.indexBuffer = base + shadingLayout.indexOffset + cluster.indexOffset;
                 args.push_back(a);
+                const auto& packed=shadingLayout.clusters[c];
                 descriptorPatches.push_back({slot,
-                                             {ptr<const zeno_cluster_device::VertexNormal>(base+cluster.vertexOffset*sizeof(normals[0])),
+                                             {ptr<const void>(base+cluster.vertexOffset*zeno_cluster_device::normalStride(page.normalEncoding)),
                                               ptr<const unsigned char>(a.indexBuffer), group(id).depth,
-                                              geometry, local, cluster.triangleCount,
-                                              settings.materials?ptr<const zeno_cluster_device::ShadingVertex>(attributeBase+cluster.vertexOffset*sizeof(zeno_cluster_device::ShadingVertex)):nullptr,
-                                              settings.materials?ptr<const unsigned short>(materialBase+cluster.indexOffset/3*2):nullptr},
+                                              geometry, local, packed.info,
+                                              packed.stride?ptr<const void>(base+packed.attributes):nullptr,
+                                              settings.materials?ptr<const unsigned short>(base+packed.materials):nullptr},
                                              group(id).refined[c]<0?-1:int32_t(geometryOffsets[geometry]+group(id).refined[c])});
                 slotOwners[slot] = {id, c};
                 job.triangles += cluster.triangleCount;

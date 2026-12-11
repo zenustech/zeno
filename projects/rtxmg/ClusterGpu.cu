@@ -354,7 +354,7 @@ __global__ void hashCuts(Traversal t, uint64_t *hashes, uint32_t *ids) {
         const uint32_t slot = t.slots[r.offset + i];
         hash += mix(slot);
         const auto cluster = t.descriptors[slot];
-        triangles += cluster.triangles;
+        triangles += zeno_cluster_device::triangleCount(cluster);
         minLod = min(minLod, cluster.lod);
         maxLod = max(maxLod, cluster.lod);
     }

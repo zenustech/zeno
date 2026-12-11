@@ -109,7 +109,7 @@ template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
     }
     bool opaque = rt_data->opacity == +1.0f;
     bool useomm = rt_data->opacity == -1.0f;
-    
+
     auto skip = opaque;
     if (useomm) {
         skip |= prd->depth <= 1 && rt_data->binaryShadowTestDirectRay;
@@ -142,10 +142,10 @@ template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
     attrs.seed = prd->seed;
     attrs.V=-ray_dir;attrs.ray=ray_dir;attrs.depth=prd->depth;
 
-    float3& objPos = attrs.objPos; 
-    float3& objNorm = attrs.objNorm; 
-    float3& wldPos = attrs.wldPos; 
-    float3& wldNorm = attrs.wldNorm; 
+    float3& objPos = attrs.objPos;
+    float3& objNorm = attrs.objNorm;
+    float3& wldPos = attrs.wldPos;
+    float3& wldNorm = attrs.wldNorm;
 
     float3 shadingNorm;
 
@@ -162,7 +162,7 @@ template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
     wldPos = P;
     objPos = transformPoint(wldPos,attrs.worldToObject);
 
-    float3& _center_object_ = *(float3*)&q; 
+    float3& _center_object_ = *(float3*)&q;
 
     objNorm  = ( objPos - _center_object_ ) / q.w;
     wldNorm  = normalize(transformNormal(objNorm,attrs.worldToObject));
@@ -235,7 +235,7 @@ template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
         else ignoreShadowIntersection<ClosestHit>(prd);
         return;
     }
-    
+
     //end of material computation
     //mats.metallic = clamp(mats.metallic,0.01, 0.99);
     //mats.roughness = clamp(mats.roughness, 0.01f,0.99f);
@@ -391,12 +391,12 @@ extern "C" __global__ void __closesthit__radiance()
             float3 vertices[3];optixGetTriangleVertexData(vertices);
             const float3 ng=optixTransformNormalFromObjectToWorldSpace(cross(vertices[1]-vertices[0],vertices[2]-vertices[0]));
             const auto* indices=cluster.indices+optixGetPrimitiveIndex()*3;
-            const auto& a=cluster.normals[indices[0]];
-            const auto& b=cluster.normals[indices[1]];
-            const auto& c=cluster.normals[indices[2]];
+            const auto a=zeno_cluster_device::readNormal(cluster,indices[0]);
+            const auto b=zeno_cluster_device::readNormal(cluster,indices[1]);
+            const auto c=zeno_cluster_device::readNormal(cluster,indices[2]);
             const float3 ns=optixTransformNormalFromObjectToWorldSpace(interp(optixGetTriangleBarycentrics(),
-                make_float3(a.normal[0],a.normal[1],a.normal[2]),make_float3(b.normal[0],b.normal[1],b.normal[2]),
-                make_float3(c.normal[0],c.normal[1],c.normal[2])));
+                make_float3(a.x,a.y,a.z),make_float3(b.x,b.y,b.z),
+                make_float3(c.x,c.y,c.z)));
             const bool validG=!isBadVector(ng),validS=!isBadVector(ns);
             color=make_float3(1.f,1.f,0.f); // Invalid or zero normal.
             if(params.cluster_debug_view==zeno_cluster_device::GeometricNormal && validG)
@@ -438,15 +438,15 @@ extern "C" __global__ void __closesthit__radiance()
 
     float3 bezierOff {};
     auto dc_index = rt_data->dc_index;
-    
-    float3& objPos = attrs.objPos; 
-    float3& objNorm = attrs.objNorm; 
-    float3& wldPos = attrs.wldPos; 
-    float3& wldNorm = attrs.wldNorm; 
+
+    float3& objPos = attrs.objPos;
+    float3& objNorm = attrs.objNorm;
+    float3& wldPos = attrs.wldPos;
+    float3& wldNorm = attrs.wldNorm;
 
     float objOffset; float wldOffset;
     float3 shadingNorm;
-    
+
     optixGetObjectToWorldTransformMatrix((float*)attrs.objectToWorld);
     optixGetWorldToObjectTransformMatrix((float*)attrs.worldToObject);
 
@@ -495,21 +495,21 @@ extern "C" __global__ void __closesthit__radiance()
     curveAttr.uv.x = u;
 
     if (optixGetPrimitiveType() != OPTIX_PRIMITIVE_TYPE_FLAT_QUADRATIC_BSPLINE) {
-        
+
         auto btang = cross(curveAttr.tangent, curveAttr.normal);
         auto dir = optixTransformVectorFromWorldToObjectSpace(ray_dir);
         dir = normalize(-dir);
-        
+
         auto dotN = dot(dir, curveAttr.normal);
         auto dotB = dot(dir, btang);
-        
+
         auto sinGamma = sqrtf(1.0f - pbrt::Sqr(dotN));
         auto h = copysignf(sinGamma, -dotB);
         curveAttr.uv.y = h; //[-1 ~ +1]
     }
     attrs.barys2 = curveAttr.uv;
     //attrs.barys2 = {u, (float)strandIndex/ aux.strand_info.count};
-    
+
 #elif (_P_TYPE_==1)
 
     float4 q;
@@ -527,7 +527,7 @@ extern "C" __global__ void __closesthit__radiance()
     SelfIntersectionAvoidance::transformSafeSpawnOffset( wldPos, wldNorm, wldOffset, objPos, objNorm, objOffset );
     attrs.N = wldNorm;
 #else
-    
+
     float3 _vertices_[3];
     float2 proceduralUVs[3];
     attrs.vertices = _vertices_;
@@ -540,9 +540,9 @@ extern "C" __global__ void __closesthit__radiance()
     const float2 barys = optixGetTriangleBarycentrics();
     SelfIntersectionAvoidance::getSafeTriangleSpawnOffset( objPos, objNorm, objOffset, v0, v1, v2, barys );
     SelfIntersectionAvoidance::transformSafeSpawnOffset( wldPos, wldNorm, wldOffset, objPos, objNorm, objOffset );
-    
-    if (isBadVector(wldNorm)) 
-    {  
+
+    if (isBadVector(wldNorm))
+    {
         prd->done = true;
         return;
     }
@@ -552,12 +552,12 @@ extern "C" __global__ void __closesthit__radiance()
         const auto cluster=params.cluster_data[optixGetClusterId()];
         const auto* indices=cluster.indices+primIdx*3;
         attrs.vertex_idx=make_uint3(indices[0],indices[1],indices[2]);
-        const auto& a=cluster.normals[indices[0]];
-        const auto& b=cluster.normals[indices[1]];
-        const auto& c=cluster.normals[indices[2]];
-        const float3 n0=make_float3(a.normal[0],a.normal[1],a.normal[2]);
-        const float3 n1=make_float3(b.normal[0],b.normal[1],b.normal[2]);
-        const float3 n2=make_float3(c.normal[0],c.normal[1],c.normal[2]);
+        const auto a=zeno_cluster_device::readNormal(cluster,indices[0]);
+        const auto b=zeno_cluster_device::readNormal(cluster,indices[1]);
+        const auto c=zeno_cluster_device::readNormal(cluster,indices[2]);
+        const float3 n0=make_float3(a.x,a.y,a.z);
+        const float3 n1=make_float3(b.x,b.y,b.z);
+        const float3 n2=make_float3(c.x,c.y,c.z);
         const auto n=interp(barys,n0,n1,n2);
         // Simplifying a thin shell can join corners from opposite sides of
         // the surface. Interpolating their normals produces false creases
@@ -628,7 +628,7 @@ extern "C" __global__ void __closesthit__radiance()
                         unsigned(surface.material-params.cluster_materials.materials),int(optixIsBackFaceHit()),surface.uv.x,surface.uv.y,
                         dx.x,dx.y,dy.x,dy.y,footprint,texture.id,texture.width,texture.height,
                         getMipLevel(dx,dy,float(texture.width),float(texture.height),1.f/8.f),
-                        int((surface.a[0]->tangent&surface.a[1]->tangent&surface.a[2]->tangent&0x40000000u)!=0));
+                        int((clusterMaterial::cornerTangent(surface,0)&clusterMaterial::cornerTangent(surface,1)&clusterMaterial::cornerTangent(surface,2)&0x40000000u)!=0));
                 }
             }
         }
@@ -642,7 +642,7 @@ extern "C" __global__ void __closesthit__radiance()
     }
 
     if(mats.shadowReceiver>0.0f && 1<=prd->depth)
-    {   
+    {
         prd->origin = ray_orig;
         prd->direction = ray_dir;
         prd->alphaHit = true;
@@ -669,8 +669,8 @@ extern "C" __global__ void __closesthit__radiance()
 
 
         prd->origin = prd->origin;
-        if (prd->test_distance) return; 
-        
+        if (prd->test_distance) return;
+
         return;
     }
     prd->_tmax_ = optixGetRayTmax();
@@ -1060,7 +1060,7 @@ extern "C" __global__ void __closesthit__radiance()
         prd->depth += 1;
         return;
     }
-        
+
     prd->samplePdf = fPdf;
     reflectance = fPdf>0?(reflectance/fPdf):vec3(0.0f);
     reflectance = clamp(reflectance, vec3(0),vec3(1));
@@ -1073,7 +1073,7 @@ extern "C" __global__ void __closesthit__radiance()
 
     bool coming_out_from_sss = false;
     bool going_in_to_sss = false;
-    
+
     bool inToOut = false;
     bool outToIn = false;
 
@@ -1105,7 +1105,7 @@ extern "C" __global__ void __closesthit__radiance()
         next_ray_is_going_inside = false;
 
     }else{
-    
+
         //if(flag == DisneyBSDF::transmissionEvent || flag == DisneyBSDF::diracEvent) {
         if(istransmission || flag == DisneyBSDF::diracEvent) {
             if(next_ray_is_going_inside){
@@ -1170,8 +1170,8 @@ extern "C" __global__ void __closesthit__radiance()
                 prd->readMat(sigma_t, ss_alpha);
 
                 if(prd->curMatIdx==0)
-                { 
-                    trans = vec3(1.0f); 
+                {
+                    trans = vec3(1.0f);
                 }
                 else if (ss_alpha.x<0.0f) { // Glass
                     trans = DisneyBSDF::Transmission(sigma_t, optixGetRayTmax());
@@ -1358,10 +1358,10 @@ extern "C" __global__ void __closesthit__radiance()
         }
 
         if(mats.shadowReceiver>0.0f && 0==prd->depth)
-        {   
+        {
             prd->origin = ray_orig;
             prd->direction = ray_dir;
-            
+
             prd->attenuation = attenuation * shadowPRD.attanuation;
 
             prd->alphaHit = true;
@@ -1401,6 +1401,6 @@ extern "C" __global__ void __closesthit__radiance()
         cacheIncomingVacuum && mats.emissionOnly <= 0.5f &&
         mats.flatness <= 0.5f && mats.isHair <= 0.5f && mats.subsurface <= 0.0f;
     prd->depth++;
-    
+
     prd->volume_depth = 0;
 }

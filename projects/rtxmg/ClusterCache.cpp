@@ -157,6 +157,8 @@ void readPage(const Geometry& geometry,uint32_t group,std::istream& stream,Page&
         throw std::runtime_error("Invalid cluster page header");
     p.clusters.resize(h.clusterCount); p.vertices.resize(h.vertexCount); p.indices.resize(h.indexBytes);
     p.attributes.resize(attributes?h.vertexCount:0);p.materials.resize(attributes?h.indexBytes/3:0);
+    p.normalEncoding=h.version>=3?zeno_cluster_device::OctSnorm16:zeno_cluster_device::FloatNormal;
+    p.packedNormals.resize(h.version>=3?h.vertexCount:0);
     auto& body=workspace.body;body.resize(bytes-sizeof(h));
     if(compressed) {
         auto& compressed=workspace.compressed;compressed.resize(meta.bytes-sizeof(h));
@@ -179,7 +181,7 @@ void readPage(const Geometry& geometry,uint32_t group,std::istream& stream,Page&
         auto& packed=workspace.packed;packed.resize(size_t(h.vertexCount)*sizeof(PackedVertex));
         if(!stream||meshopt_decodeVertexBuffer(packed.data(),h.vertexCount,sizeof(PackedVertex),body.data()+clusterBytes,h.encodedVertexBytes))
             throw std::runtime_error("Cluster page decode failed");
-        for(size_t i=0;i<h.vertexCount;++i){PackedVertex v;std::memcpy(&v,packed.data()+i*sizeof(v),sizeof(v));std::memcpy(p.vertices[i].position,v.position,12);unpackNormal(p.vertices[i].normal,v.normal);}
+        for(size_t i=0;i<h.vertexCount;++i){PackedVertex v;std::memcpy(&v,packed.data()+i*sizeof(v),sizeof(v));std::memcpy(p.vertices[i].position,v.position,12);unpackNormal(p.vertices[i].normal,v.normal);std::memcpy(&p.packedNormals[i],v.normal,4);}
     }else if (!stream || meshopt_decodeVertexBuffer(p.vertices.data(), p.vertices.size(), sizeof(Vertex), body.data()+clusterBytes,h.encodedVertexBytes))
         throw std::runtime_error("Cluster page decode failed");
     for (size_t i = 0; i < p.clusters.size(); ++i) {
