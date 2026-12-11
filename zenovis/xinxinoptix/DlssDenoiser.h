@@ -40,14 +40,16 @@ class DlssDenoiser
     DlssDenoiser(const DlssDenoiser &) = delete;
     DlssDenoiser &operator=(const DlssDenoiser &) = delete;
     static bool compiled();
+    bool reflectionMotionEnabled() const;
     // NGX RR preset IDs: Default=0, D=4, E=5, F=6. A change recreates history.
     // Zero output dimensions select native resolution.
     bool prepare(unsigned width, unsigned height, std::string &reason, unsigned preset = 5,
                  unsigned outputWidth = 0, unsigned outputHeight = 0);
-    void beginFrame(const CameraInfo &camera, bool reset, DlssLaunchParameters &launch, CameraInfo &previous);
+    void beginFrame(const CameraInfo &camera, bool reset, DlssLaunchParameters &launch, CameraInfo &previous,
+                    bool proceduralMotion=false);
     bool evaluate(const CameraInfo &camera, const ushort4 *normal, float3 *output, std::string &reason);
-    // Diagnostic readback of the exact packed normal/roughness texture.
-    void readNormalGuide(std::vector<float4> &pixels) const;
+    // Diagnostic readback of the three material textures submitted to RR.
+    void readMaterialGuides(std::vector<float4> &diffuse, std::vector<float4> &specular, std::vector<float4> &normal) const;
     void invalidate();
     void suspend();
 

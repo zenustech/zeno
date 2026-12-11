@@ -1,0 +1,105 @@
+#pragma once
+#include "MegaSceneSource.h"
+#include "MegaSurfaceDevice.h"
+#include "WaterSurface.h"
+#include "PublishedInstances.h"
+#include <optix_types.h>
+#include <functional>
+
+struct SurfaceMotionInput;
+
+namespace zeno::mega {
+using ShadingTextureLoader = std::function<zeno_mega_surface::TextureTile(
+    const std::filesystem::path&, bool srgb, bool clamp)>;
+inline std::string surfaceShaderKey(const std::string &material) {
+  return "__mega_surface__/" + material;
+}
+struct SurfaceSettings {
+  std::string source;
+  float frame = 0, edgePixels = 2;
+  unsigned budgetMiB = 1024, sbt = 0;
+  bool subdivision = true, sourceMaterials = true;
+  Playback playback = Playback::Loop;
+  std::vector<InstancePlacement> instances;
+  std::vector<Matrix> placements;
+  bool operator==(const SurfaceSettings &b) const;
+};
+struct SurfaceStats {
+  uint64_t version = 0, bytes = 0;
+  // Changes with the published pose/placements, independently of its LOD cut.
+  uint64_t contentRevision = 0;
+  unsigned objects = 0, clusters = 0, triangles = 0, maxSegments = 0;
+  float evaluateMs = 0, selectMs = 0, tessellateMs = 0, clasMs = 0, gasMs = 0,
+        iasMs = 0;
+  double submitMs = 0;
+  // Cumulative work per runtime, including work queued for the next bank.
+  uint64_t evaluatedPoses = 0, comparedFaces = 0, changedFaces = 0,
+           rebuiltClusters = 0;
+  // Requested pose changes behind the displayed bank, and viewport updates
+  // from the last publication's request to its publication, respectively.
+  unsigned poseAgeUpdates = 0, publicationAgeUpdates = 0;
+  bool pending = false, qualityLimited = false;
+};
+class SurfaceRuntime {
+  struct Impl;
+  std::unique_ptr<Impl> impl;
+
+public:
+  SurfaceRuntime(const std::string &source, bool subdivision,
+                 unsigned firstSlot = 0,
+                 const std::vector<InstancePlacement> &instances = {},
+                 ShadingTextureLoader textures = {});
+  ~SurfaceRuntime();
+  // Deferred interactive updates enqueue selection. Pair them with prepare()
+  // after rendered(); initialization, offline and binding changes block.
+  bool update(OptixDeviceContext, unsigned maxSbt, const SurfaceSettings &,
+              water::View, bool interactive, bool deferBuild = false);
+  // Prepare the next complete bank after rays have fenced the current bank.
+  // Publication remains in update(), before the next frame is submitted.
+  void prepare(OptixDeviceContext, unsigned maxSbt, const SurfaceSettings &,
+                water::View);
+  void rendered(cudaStream_t, bool auxiliary = false);
+  void resolveMotion(const SurfaceMotionInput&);
+  void commitMotion();
+  void clearMotion();
+  OptixTraversableHandle handle() const;
+  unsigned depth() const;
+  PublishedInstances publishedInstances() const;
+  unsigned objectCount() const;
+  void setFirstSlot(unsigned);
+  const std::vector<zeno_mega_surface::Object> &objects() const;
+  SurfaceStats statistics() const;
+};
+struct SceneSurface {
+  std::string key;
+  SurfaceSettings settings;
+  bool visible = true;
+};
+struct SurfacePublication {
+  std::string key;
+  OptixTraversableHandle handle = 0;
+  uint64_t version = 0;
+  unsigned depth = 0;
+  uint64_t contentVersion = 0;
+  PublishedInstances instances{};
+};
+class SurfaceScene {
+  struct Impl;
+  std::unique_ptr<Impl> impl;
+
+public:
+  explicit SurfaceScene(ShadingTextureLoader textures = {});
+  ~SurfaceScene();
+  bool update(OptixDeviceContext, unsigned maxSbt,
+              const std::vector<SceneSurface> &, water::View, bool interactive,
+              bool deferBuild = false);
+  void prepare(OptixDeviceContext);
+  void rendered(cudaStream_t, bool auxiliary = false);
+  void resolveMotion(const SurfaceMotionInput&);
+  void commitMotion();
+  void clearMotion();
+  zeno_mega_surface::Launch launch() const;
+  const std::vector<SurfacePublication> &publications() const;
+  SurfaceStats statistics() const;
+};
+} // namespace zeno::mega

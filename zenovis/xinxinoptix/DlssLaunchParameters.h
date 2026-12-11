@@ -2,19 +2,28 @@
 #include <cuda/cstdint.h>
 #include <vector_types.h>
 #include "DlssMotion.h"
+#include "SurfaceMotion.h"
+struct DlssGuideSurfaces
+{
+    unsigned long long diffuse, specular, normalRoughness;
+};
 
-// RR-specific staging buffers. Normal/roughness is shared with OptiX through
-// Params::normal_buffer; NGX receives its packed RGBA texture on stream 0.
+// Default RR writes these three NGX arrays during the primary trace.
+// Reflected motion uses separate staging to carry data to the second hit.
 struct DlssLaunchParameters
 {
     float4 *color;
-    ushort4 *diffuse;
+    union {
+        const DlssGuideSurfaces *guideSurfaces;
+        ushort4 *diffuse; // Reflection flow temporarily uses the two separate alpha channels.
+    };
     ushort4 *specular;
     float *depth;
     float *specularHitDistance;
     float2 *motion;
     const DlssMotionRecord *instances;
     uint32_t instanceCount;
+    SurfaceMotionHit* surfaceHits;
     uint32_t historyValid;
     float2 jitter; // offset from pixel center, in render pixels
     uint32_t sampleIndex;

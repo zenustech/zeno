@@ -5,12 +5,32 @@ if (MSVC)
 endif()
 
 set(OPTIX_PATH ${CMAKE_CURRENT_SOURCE_DIR})
+add_subdirectory(${CMAKE_SOURCE_DIR}/projects/rtxmg rtxmg)
+
+enable_language(CUDA)
+add_library(zeno_dlss_motion STATIC DlssMotionGpu.cu)
+set_target_properties(zeno_dlss_motion PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+  CUDA_ARCHITECTURES "75-real;89-real;75-virtual")
+target_link_libraries(zeno_dlss_motion PUBLIC CUDA::cudart_static)
+target_compile_options(zeno_dlss_motion PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)
+target_link_libraries(zenovis PRIVATE zeno_dlss_motion)
+target_link_libraries(zenovis PRIVATE zeno_cluster_runtime)
+target_link_libraries(zenovis PRIVATE zeno_water_surface)
+target_link_libraries(zenovis PRIVATE zeno_mega_surface)
+target_link_libraries(zenovis PRIVATE zeno_texture_cache)
+target_link_libraries(zenovis PRIVATE zeno_host_texture_cache)
+target_link_libraries(zenovis PRIVATE zeno_texture_feedback)
 target_sources(zenovis PRIVATE
   ${CMAKE_SOURCE_DIR}/zeno/include/zeno/types/AlternativeAttribute.h
   ChiefDesignerEXR.cpp
   ChiefDesignerEXR.h
   optixPathTracer.cpp
   optixPathTracer.h
+  ClusterMaterials.cpp
+  ClusterMaterials.h
+  PathSamplingResources.cpp
+  PathSamplingResources.h
+  PathSamplingData.h
   PathSamplingLaunch.h
   PathSampling.h
   SobolBurley.h
@@ -22,6 +42,8 @@ target_sources(zenovis PRIVATE
   DlssReflection.h
   DlssSceneMotion.cpp
   DlssSceneMotion.h
+  DlssInstanceGraph.cpp
+  DlssInstanceGraph.h
   RenderCamera.h
   DenoiserDisplay.cpp
   DenoiserDisplay.h
@@ -59,16 +81,16 @@ target_sources(zenovis PRIVATE
   LightBounds.cpp
   LightBounds.h
   LightsWrapper.h
-  
+
   ies/ies.cpp
   ies/ies.h
   TypeCaster.cpp
   TypeCaster.h
-  
+
   ShaderBuffer.h
   GeometryAux.h
   SharcLaunchParameters.h
-  
+
   SDK/sutil/Aabb.h              SDK/sutil/Quaternion.h
   SDK/sutil/Camera.cpp          SDK/sutil/Record.h
   SDK/sutil/Camera.h            SDK/cuda/climits.h
@@ -82,6 +104,9 @@ target_sources(zenovis PRIVATE
   SDK/sutil/Preprocessor.h      SDK/sutil/WorkDistribution.h
 
   )
+
+include(cmake/FastSamplingData.cmake)
+zeno_embed_fast_sampling_data(zenovis)
 
 set(ZENO_SHARC_ROOT "${CMAKE_SOURCE_DIR}/projects/SHARC" CACHE PATH
     "Path to the NVIDIA SHARC SDK checkout")
@@ -134,7 +159,7 @@ if (NOT TARGET CUDA::cudart_static OR
     NOT TARGET CUDA::nvrtc OR
     NOT TARGET CUDA::cuda_driver)
     # FindCUDAToolkit currently probes every optional CUDA library even though
-    # we only link the targets below. Limit those probes to the toolkit's own 
+    # we only link the targets below. Limit those probes to the toolkit's own
     # explicit paths while the module runs. The function scope restores normal discovery automatically.
     function(_zeno_find_cuda_toolkit)
         # CUDA's static runtime needs the platform real-time library on Linux;
@@ -203,6 +228,7 @@ set(OPTIX_VERSION
     "${_optix_version_major}.${_optix_version_minor}.${_optix_version_patch}")
 set(OptiX_VERSION "${OPTIX_VERSION}")
 set(OptiX_INCLUDE_DIR "${OptiX_ROOT_DIR}/include")
+target_include_directories(zeno_dlss_motion PRIVATE "${OptiX_INCLUDE_DIR}")
 set(OptiX_FOUND TRUE)
 if (NOT TARGET OptiX::OptiX)
     add_library(OptiX::OptiX INTERFACE IMPORTED GLOBAL)
@@ -218,15 +244,27 @@ set(OTK_FETCH_CONTENT OFF CACHE BOOL "Fetch OptiX Toolkit dependencies" FORCE)
 set(OTK_BUILD_DOCS OFF CACHE BOOL "Build OptiX Toolkit documentation" FORCE)
 set(OTK_BUILD_TESTS OFF CACHE BOOL "Build OptiX Toolkit tests" FORCE)
 set(OTK_BUILD_EXAMPLES OFF CACHE BOOL "Build OptiX Toolkit examples" FORCE)
-set(OTK_LIBRARIES OmmBaking CACHE STRING "OptiX Toolkit libraries required by Zeno" FORCE)
+set(OTK_LIBRARIES "OmmBaking;DemandLoading" CACHE STRING "OptiX Toolkit libraries required by Zeno" FORCE)
+set(OTK_USE_OPENEXR OFF CACHE BOOL "Use OTK OpenEXR readers" FORCE)
+set(OTK_USE_OIIO OFF CACHE BOOL "Use OTK OpenImageIO readers" FORCE)
 
 if (DEFINED CMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit)
     set(_zeno_saved_disable_find_cudatoolkit
         "${CMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit}")
     set(_zeno_had_disable_find_cudatoolkit TRUE)
 endif()
-set(CMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit TRUE)
+set(CMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit FALSE)
 add_subdirectory(${CMAKE_SOURCE_DIR}/projects/optix-toolkit otk EXCLUDE_FROM_ALL)
+target_link_libraries(zeno_texture_feedback PUBLIC OptiXToolkit::DemandLoading)
+include(cmake/OtkBlockMipCompat.cmake)
+zeno_otk_block_mip_compat()
+zeno_otk_request_dispatch_compat()
+zeno_otk_sync_events_compat()
+include(cmake/OtkTextureBudget.cmake)
+zeno_otk_texture_budget_compat()
+# TextureInfo.cpp in this SDK includes EXRReader.h even with its EXR reader
+# disabled. Use the existing OpenEXR target for that header dependency.
+target_link_libraries(ImageSource PRIVATE OpenEXR::OpenEXR)
 if (_zeno_had_disable_find_cudatoolkit)
     set(CMAKE_DISABLE_FIND_PACKAGE_CUDAToolkit
         "${_zeno_saved_disable_find_cudatoolkit}")
@@ -236,12 +274,15 @@ endif()
 unset(_zeno_saved_disable_find_cudatoolkit)
 unset(_zeno_had_disable_find_cudatoolkit)
 
-target_link_libraries(zenovis PRIVATE OptiXToolkit::CuOmmBaking)
+target_link_libraries(zenovis PRIVATE OptiXToolkit::CuOmmBaking OptiXToolkit::DemandLoading)
+target_include_directories(zenovis PRIVATE "${CMAKE_SOURCE_DIR}/projects/zstd/lib")
 
-get_target_property(_incs CuOmmBaking INTERFACE_INCLUDE_DIRECTORIES)
-list(TRANSFORM _incs REPLACE "^${OptiX_ROOT_DIR}/include$"
-    "$<BUILD_INTERFACE:${OptiX_ROOT_DIR}/include>;$<INSTALL_INTERFACE:include>")
-set_target_properties(CuOmmBaking PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${_incs}")
+foreach(_otk_target CuOmmBaking DemandLoading)
+    get_target_property(_incs ${_otk_target} INTERFACE_INCLUDE_DIRECTORIES)
+    list(TRANSFORM _incs REPLACE "^${OptiX_ROOT_DIR}/include$"
+        "$<BUILD_INTERFACE:${OptiX_ROOT_DIR}/include>;$<INSTALL_INTERFACE:include>")
+    set_target_properties(${_otk_target} PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${_incs}")
+endforeach()
 
 target_include_directories(zenovis PRIVATE ${OPTIX_PATH}/include)
 
@@ -270,10 +311,10 @@ target_include_directories(zeno_dlss_motion_test PRIVATE ${CUDAToolkit_INCLUDE_D
 if(WIN32)
     set(CUDA_BIN_DIR "${CUDAToolkit_BIN_DIR}")
     # Search in both CUDA 13 Layout (bin/x64/) and CUDA 12 Layout (bin/)
-    file(GLOB NVRTC_DLLS 
-        "${CUDA_BIN_DIR}/x64/nvrtc64_*.dll" 
+    file(GLOB NVRTC_DLLS
+        "${CUDA_BIN_DIR}/x64/nvrtc64_*.dll"
         "${CUDA_BIN_DIR}/x64/nvrtc-builtins64_*.dll"
-        "${CUDA_BIN_DIR}/nvrtc64_*.dll" 
+        "${CUDA_BIN_DIR}/nvrtc64_*.dll"
         "${CUDA_BIN_DIR}/nvrtc-builtins64_*.dll"
     )
      # Safety check to verify files were actually found
@@ -284,6 +325,12 @@ if(WIN32)
     file(COPY ${NVRTC_DLLS} DESTINATION "${CMAKE_BINARY_DIR}/bin")
     # Install the DLLs into the shipping package folder structure
     install(FILES ${NVRTC_DLLS} DESTINATION bin)
+    file(GLOB CUFFT_DLLS "${CUDA_BIN_DIR}/x64/cufft64_*.dll" "${CUDA_BIN_DIR}/cufft64_*.dll")
+    if(NOT CUFFT_DLLS)
+        message(FATAL_ERROR "cuFFT DLLs not found! Check your CUDA installation path.")
+    endif()
+    file(COPY ${CUFFT_DLLS} DESTINATION "${CMAKE_BINARY_DIR}/bin")
+    install(FILES ${CUFFT_DLLS} DESTINATION bin)
 else()
     # Linux setup (.so files)
     get_target_property(NVRTC_SO CUDA::nvrtc LOCATION)
@@ -296,6 +343,25 @@ endif()
 set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@PathSamplingLaunch.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@PathSampling.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterDevice.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@MegaSurfaceDevice.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@MegaSurfaceSampling.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterSampling.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@WaterGeometry.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@WaterHitShader.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/@MegaSurfaceGeometry.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@SurfaceMotion.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@MegaSurfaceHitShader.cu
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@ClusterDevice.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@ClusterMaterialDevice.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@TextureDelivery.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@TextureResidency.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@TextureFootprint.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@TextureSampling.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterMaterialShader.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterMatShader.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureFallback.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureHistory.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@SobolBurley.h
     ${OPTIX_PATH}/include/@optix.h
     ${OPTIX_PATH}/include/@optix_types.h
@@ -307,12 +373,12 @@ set(FILE_LIST
     ${OPTIX_PATH}/include/@internal/optix_device_impl_transformations.h
 
     ${CUDA_PATH}/include/@cuda_fp16.h
-    ${CUDA_PATH}/include/@cuda_fp16.hpp  
-    # ${CUDA_PATH}/include/@nvfunctional 
+    ${CUDA_PATH}/include/@cuda_fp16.hpp
+    # ${CUDA_PATH}/include/@nvfunctional
     ${CUDA_PATH}/include/@math_constants.h
     ${CUDA_PATH}/include/@vector_types.h
-    ${CUDA_PATH}/include/@vector_functions.h 
-    
+    ${CUDA_PATH}/include/@vector_functions.h
+
     ${CMAKE_CURRENT_SOURCE_DIR}/@OptiXToolkit/ShaderUtil/Preprocessor.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@OptiXToolkit/ShaderUtil/SelfIntersectionAvoidance.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@OptiXToolkit/ShaderUtil/CudaSelfIntersectionAvoidance.h
@@ -353,6 +419,7 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@CallableVolume.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/@VolumeDensityBake.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/@DeflMatShader.cu
+    ${CMAKE_CURRENT_SOURCE_DIR}/@ShadingNormal.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@Mnee.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@MneeMath.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@MneeOptix.h
@@ -374,7 +441,7 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@Portal.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@OSD.h
 
-    ${CMAKE_CURRENT_SOURCE_DIR}/@Sampling.h    
+    ${CMAKE_CURRENT_SOURCE_DIR}/@Sampling.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@Shape.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@EllipseShape.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@SphericalEllipse.h
@@ -383,7 +450,7 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@Light.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@volume.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/@volume.h
-    
+
     ${NVDB_PATH}/@nanovdb/NanoVDB.h
     ${NVDB_PATH}/@nanovdb/util/Ray.h
     ${NVDB_PATH}/@nanovdb/util/HDDA.h
@@ -392,6 +459,19 @@ set(FILE_LIST
     )
 
 list(APPEND FILE_LIST ${SHARC_NVRTC_FILES})
+# Embed the demand sampler's device include closure. Do not add duplicate
+# ShaderUtil include names: NVRTC rejects duplicate in-memory header names.
+zeno_otk_nvrtc_headers(_otk_nvrtc_include)
+foreach(_otk_header DeviceContext.h LRU.h Paging.h Texture2D.h Texture2DFootprint.h
+                    TextureCascade.h TextureSampler.h TileIndexing.h)
+    if(_otk_header STREQUAL "Paging.h" OR _otk_header STREQUAL "TextureSampler.h" OR _otk_header STREQUAL "Texture2D.h" OR _otk_header STREQUAL "TileIndexing.h")
+        list(APPEND FILE_LIST "${_otk_nvrtc_include}@OptiXToolkit/DemandLoading/${_otk_header}")
+    else()
+        list(APPEND FILE_LIST "${CMAKE_SOURCE_DIR}/projects/optix-toolkit/DemandLoading/DemandLoading/include/@OptiXToolkit/DemandLoading/${_otk_header}")
+    endif()
+endforeach()
+list(APPEND FILE_LIST "${_otk_nvrtc_include}@OptiXToolkit/ImageSource/ImageHelpers.h")
+list(APPEND FILE_LIST "${CMAKE_SOURCE_DIR}/projects/optix-toolkit/ShaderUtil/include/@OptiXToolkit/ShaderUtil/TextureUtil.h")
 
 set(SHARC_NVRTC_TEST_FILES ${SHARC_NVRTC_FILES})
 list(APPEND SHARC_NVRTC_TEST_FILES

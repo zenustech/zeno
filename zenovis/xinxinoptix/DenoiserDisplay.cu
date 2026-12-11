@@ -39,7 +39,6 @@ extern "C" __global__ void dlssUploadNormals(const ushort4 *normal, cudaSurfaceO
     const unsigned y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= w || y >= h)
         return;
-    // Both denoisers share bottom-up xyz normals; RR consumes top-down xyz
-    // normals with perceptual roughness packed in w. No second staging image.
+    // The reflected-motion path finalizes this bottom-up normal after the second hit.
     surf2Dwrite(normal[(h - 1 - y) * w + x], image, x * sizeof(ushort4), y);
 }

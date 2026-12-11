@@ -25,6 +25,9 @@
 #include <sutil/PPMLoader.h>
 #include <optix_stack_size.h>
 #include "NvrtcWorker.h"
+#include "AllocatorBudget.h"
+#include "VideoMemoryProbe.h"
+#include "ClusterRuntime.h"
 #include "optixVolume.h"
 #include "optix_types.h"
 #include "raiicuda.h"
@@ -89,7 +92,6 @@ inline raii<OptixDeviceContext>             context                  ;
 inline OptixPipelineCompileOptions          pipeline_compile_options ;
 inline raii<OptixPipeline>                  pipeline                 ;
 
-inline std::tuple<bool, bool>  raygen_config;
 inline raii<OptixModule>                    raygen_module            ;
 inline raii<OptixProgramGroup>              raygen_prog_group        ;
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
@@ -105,7 +107,7 @@ inline raii<CUdeviceptr> d_sharc_update_raygen_record;
 #endif
 inline raii<CUdeviceptr> d_miss_records;
 inline raii<CUdeviceptr> d_hitgroup_records;
-inline raii<CUdeviceptr> d_callable_records;    
+inline raii<CUdeviceptr> d_callable_records;
 
 inline raii<OptixModule> sphere_ism;
 
@@ -148,7 +150,7 @@ inline void resetAll() {
     d_sharc_update_raygen_record.reset();
 #endif
     d_hitgroup_records.reset();
-    d_callable_records.reset();  
+    d_callable_records.reset();
 
     clearCallableProgramCache();
 
@@ -168,7 +170,7 @@ inline static auto DefaultCompileOptions() {
 #if defined( NDEBUG )
     module_compile_options.optLevel   = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
     module_compile_options.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_NONE;
-#else 
+#else
     module_compile_options.optLevel   = OPTIX_COMPILE_OPTIMIZATION_LEVEL_0;
     module_compile_options.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_FULL;
 #endif
@@ -202,7 +204,9 @@ inline void createContext()
     OptixDeviceContextOptions options = {};
     options.logCallbackFunction       = &context_log_cb;
     options.logCallbackLevel          = optixLogCallbackLevel();
-    options.validationMode            = OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_OFF;
+    const char* validate = std::getenv("ZENO_OPTIX_VALIDATE");
+    options.validationMode            = validate && std::strcmp(validate,"1")==0
+        ? OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_ALL : OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_OFF;
     OPTIX_CHECK_LOG( optixDeviceContextCreate( cu_ctx, &options, &context ) );
 }
 
@@ -218,21 +222,65 @@ inline void configureAsyncMemoryPool()
     size_t total_bytes = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
 
-    // Retain up to half of the VRAM currently available to this process. This
-    // is a release threshold, not an eager allocation: the pool only keeps
-    // memory that cudaMallocAsync has actually used.
-    uint64_t release_threshold = static_cast<uint64_t>(free_bytes) / 2ull;
+    uint64_t used = 0;
+    CUDA_CHECK(cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &used));
+    uint64_t release_threshold = used + zeno::gpu_memory::DefaultCacheLimit;
     CUDA_CHECK(cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &release_threshold));
-    zeno::log_info("CUDA async pool release threshold: {:.2f} GiB (50% of {:.2f} GiB currently free)",
+    zeno::log_info("CUDA async pool release threshold: {:.2f} GiB (live allocations plus bounded cache; {:.2f} GiB free)",
         static_cast<double>(release_threshold) / (1024.0 * 1024.0 * 1024.0),
         static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0));
 }
 
-inline bool configPipeline(OptixPrimitiveTypeFlags usesPrimitiveTypeFlags) {
+inline void maintainAllocatorBudgets(zeno::cluster::Runtime* residency)
+{
+    using namespace zeno::gpu_memory;
+    static auto nextCheck = std::chrono::steady_clock::time_point{};
+    const auto now = std::chrono::steady_clock::now();
+    if (now < nextCheck) return;
+    nextCheck = now + std::chrono::milliseconds(50);
+    int device = 0;
+    cudaMemPool_t pool{};
+    CUDA_CHECK(cudaGetDevice(&device));
+    CUDA_CHECK(cudaDeviceGetDefaultMemPool(&pool, device));
+    size_t free{}, total{};
+    CUDA_CHECK(cudaMemGetInfo(&free, &total));
+    PoolUsage ordinary, streamed;
+    CUDA_CHECK(cudaMemPoolGetAttribute(pool,cudaMemPoolAttrReservedMemCurrent,&ordinary.reserved));
+    CUDA_CHECK(cudaMemPoolGetAttribute(pool,cudaMemPoolAttrUsedMemCurrent,&ordinary.used));
+    if (residency) {
+        const auto values=residency->residencyMemory();
+        streamed={values[0],values[1]};
+    }
+    static thread_local std::unique_ptr<zeno::cluster::VideoMemoryProbe> budgetProbe;
+    static thread_local int probeDevice = -1;
+    if (!budgetProbe || probeDevice != device) {
+        budgetProbe = std::make_unique<zeno::cluster::VideoMemoryProbe>();
+        probeDevice = device;
+    }
+    const auto physical = budgetProbe->sample();
+    const auto pressure = memoryPressure(total,free,ordinary.cached()+streamed.cached(),
+        physical.valid ? physical.budget : 0, physical.used);
+    rendererMemoryPressure.store(pressure,std::memory_order_relaxed);
+    free = deviceHeadroom(free,physical.valid ? physical.budget : 0,physical.used);
+    auto budgets=cacheBudgets(total,free,ordinary,streamed,residency?residency->allocatorCacheLimit():0);
+    if (pressure > .85f) budgets = {};
+    uint64_t threshold=ordinary.used+budgets.ordinary;
+    CUDA_CHECK(cudaMemPoolSetAttribute(pool,cudaMemPoolAttrReleaseThreshold,&threshold));
+    if (residency) residency->setAllocatorCacheBudget(budgets.residency);
+    // On WDDM, a release hint alone can leave several GiB reserved across the
+    // independent build/ray streams. Reclaim completed frees without waiting
+    // for outstanding work; CUDA leaves live or pending allocations intact.
+    if (ordinary.reserved > threshold + 128 * MiB)
+        CUDA_CHECK(cudaMemPoolTrimTo(pool,size_t(threshold)));
+}
+
+inline bool CachedClusteredGeometry = false;
+inline bool configPipeline(OptixPrimitiveTypeFlags usesPrimitiveTypeFlags, bool clusteredGeometry=false) {
 
     auto enough = (usesPrimitiveTypeFlags&CachedPrimitiveTypeFlags) == usesPrimitiveTypeFlags;
-    if (CachedPrimitiveTypeFlags != UINT_MAX && enough) { return false; }
+    if (CachedPrimitiveTypeFlags != UINT_MAX && enough && CachedClusteredGeometry==clusteredGeometry) { return false; }
     CachedPrimitiveTypeFlags = usesPrimitiveTypeFlags;
+    CachedClusteredGeometry=clusteredGeometry;
 
     pipeline_compile_options = {};
     pipeline_compile_options.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY; //OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING | OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
@@ -245,6 +293,7 @@ inline bool configPipeline(OptixPrimitiveTypeFlags usesPrimitiveTypeFlags) {
     //pipeline_compile_options.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM | usesPrimitiveTypeFlags;
     pipeline_compile_options.usesPrimitiveTypeFlags = usesPrimitiveTypeFlags;
     pipeline_compile_options.allowOpacityMicromaps = true;
+    pipeline_compile_options.allowClusteredGeometry = clusteredGeometry;
 
     OptixModuleCompileOptions module_compile_options = DefaultCompileOptions();
 
@@ -259,7 +308,7 @@ inline bool configPipeline(OptixPrimitiveTypeFlags usesPrimitiveTypeFlags) {
         { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR,       OPTIX_PRIMITIVE_TYPE_ROUND_LINEAR,       &round_linear_ism },
         { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CATMULLROM,   OPTIX_PRIMITIVE_TYPE_ROUND_CATMULLROM,   &round_catrom_ism },
         { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BEZIER, OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BEZIER, &round_bezier_ism },
-    
+
         { OPTIX_PRIMITIVE_TYPE_FLAGS_FLAT_QUADRATIC_BSPLINE,  OPTIX_PRIMITIVE_TYPE_FLAT_QUADRATIC_BSPLINE,  &flat_quadratic_ism  },
         { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_QUADRATIC_BSPLINE, OPTIX_PRIMITIVE_TYPE_ROUND_QUADRATIC_BSPLINE, &round_quadratic_ism },
         { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE,     OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BSPLINE,     &round_cubic_ism     }
@@ -275,7 +324,7 @@ inline bool configPipeline(OptixPrimitiveTypeFlags usesPrimitiveTypeFlags) {
         if (pflag & pipeline_compile_options.usesPrimitiveTypeFlags) {
             builtin_is_options.builtinISModuleType = ptype;
             OPTIX_CHECK( optixBuiltinISModuleGet( context, &module_compile_options, &pipeline_compile_options, &builtin_is_options, module_ptr ) );
-            
+
             garbageTasks.push_back([module_ptr=module_ptr](){
                 optixModuleDestroy(*module_ptr);
                 *module_ptr = 0u;
@@ -445,6 +494,7 @@ inline int nvrtcSplitCompileThreadCount(CompileModuleKind kind)
 {
     switch (kind) {
         case CompileModuleKind::Callable: return 1;
+        case CompileModuleKind::CoreShader: return 4;
         default: return 1;
     }
 }
@@ -470,7 +520,7 @@ inline bool nvrtcUseWorkerProcessForModule(CompileModuleKind kind)
 }
 
 inline void executeOptixTask(OptixTask theTask, tbb::task_group& _c_group) {
-     
+
     static const auto processor_count = std::thread::hardware_concurrency();
 
     uint m_maxNumAdditionalTasks = processor_count;
@@ -478,9 +528,9 @@ inline void executeOptixTask(OptixTask theTask, tbb::task_group& _c_group) {
 
     std::vector<OptixTask> additionalTasks( m_maxNumAdditionalTasks );
 
-    optixTaskExecute( theTask, 
-                      additionalTasks.data(), 
-                      m_maxNumAdditionalTasks, 
+    optixTaskExecute( theTask,
+                      additionalTasks.data(),
+                      m_maxNumAdditionalTasks,
                       &numAdditionalTasksCreated );
 
     for( size_t i = 0; i < numAdditionalTasksCreated; ++i )
@@ -491,7 +541,7 @@ inline void executeOptixTask(OptixTask theTask, tbb::task_group& _c_group) {
         _c_group.run([task, &_c_group]() {
             executeOptixTask(task, _c_group);
         });
-    }  
+    }
 }
 
 static std::vector<char> readData(std::string const& filename) {
@@ -629,25 +679,26 @@ inline bool createModule(
         "--extra-device-vectorization",
         "--relocatable-device-code=true",
         "--use_fast_math",
-    #if !defined( NDEBUG )      
+    #if !defined( NDEBUG )
         "-lineinfo" //"-G"//"--dopt=on",
     #endif
     };
+    if (const char* lineinfo = std::getenv("ZENO_OPTIX_SHADER_LINEINFO"); lineinfo && lineinfo[0] == '1')
+        compilerOptions.push_back("--generate-line-info");
     if (compiled_ptx == nullptr) {
         compilerOptions.push_back("--optix-ir");
     }
-    std::string architecture_option;
-    if (compiled_ptx != nullptr) {
-        architecture_option = currentComputeArchitectureOption();
-        if (!architecture_option.empty()) {
-            compilerOptions.push_back(architecture_option.c_str());
-        }
+    // OptiX IR also needs the device target: NVRTC otherwise defaults to sm_52,
+    // silently compiling out device features such as demand-loaded sparse textures.
+    std::string architecture_option = currentComputeArchitectureOption();
+    if (!architecture_option.empty()) {
+        compilerOptions.push_back(architecture_option.c_str());
     }
     std::string split_compile_option;
     std::string worker_compile_option;
 
-    {  
-        int major, minor; 
+    {
+        int major, minor;
         auto result = nvrtcVersion(&major, &minor);
         if (result == NVRTC_SUCCESS) {
             if (major >= 12) {
@@ -663,6 +714,10 @@ inline bool createModule(
     }
 
     std::string flat_macros = "";
+    if(const auto* prediction=std::getenv("ZENO_CLAS_TEXTURE_LOOKAHEAD");prediction&&*prediction=='1') {
+        const char* option="--define-macro=ZENO_CLAS_TEXTURE_LOOKAHEAD=1";
+        compilerOptions.push_back(option);flat_macros+=std::string(option)+"\n";
+    }
 
     for (auto &ele : macros) {
         compilerOptions.push_back(ele.c_str());
@@ -732,7 +787,7 @@ inline bool createModule(
         }
         //);
     } else {
-        
+
         OptixTask firstTask;
         auto resu = optixModuleCreateWithTasks(
             context,
@@ -758,7 +813,7 @@ inline bool createModule(
 
         executeOptixTask(firstTask, *_c_group);
         //COMPILE_WITH_TASKS_CHECK( //);
-        _c_group->wait();  
+        _c_group->wait();
     }
 
     const auto optix_module_end = std::chrono::steady_clock::now();
@@ -794,7 +849,7 @@ inline void createRenderGroups(OptixDeviceContext &context, OptixModule &_module
                     ) );
     }
 
-    {   
+    {
         OptixProgramGroupDesc desc  = {};
         desc.kind                   = OPTIX_PROGRAM_GROUP_KIND_MISS;
         desc.miss.module            = _module;
@@ -846,9 +901,9 @@ inline void createSharcUpdateRaygenGroup(
 }
 #endif
 
-inline void createRTProgramGroups(OptixDeviceContext &context, OptixModule &_module, 
+inline void createRTProgramGroups(OptixDeviceContext &context, OptixModule &_module,
                 std::string kind, std::string entry, std::string nameIS, OptixModule* moduleIS,
-                raii<OptixProgramGroup>& oGroup)
+                raii<OptixProgramGroup>& oGroup, const char* occlusionClosestHit=nullptr)
 {
     OptixProgramGroupOptions  program_group_options = {};
     char   log[2048];
@@ -861,17 +916,21 @@ inline void createRTProgramGroups(OptixDeviceContext &context, OptixModule &_mod
 
     const char* entryName = entry.empty()? nullptr:entry.c_str();
 
-if (entryName != nullptr) { 
+if (entryName != nullptr) {
 
     if(kind == "OPTIX_PROGRAM_GROUP_KIND_CLOSEHITGROUP")
     {
         desc.hitgroup.moduleCH            = _module;
         desc.hitgroup.entryFunctionNameCH = entryName;
-    } 
+    }
     else if(kind == "OPTIX_PROGRAM_GROUP_KIND_ANYHITGROUP")
     {
         desc.hitgroup.moduleAH            = _module;
         desc.hitgroup.entryFunctionNameAH = entryName;
+        if(occlusionClosestHit) {
+            desc.hitgroup.moduleCH=_module;
+            desc.hitgroup.entryFunctionNameCH=occlusionClosestHit;
+        }
     }
 }
 
@@ -898,7 +957,7 @@ if (entryName != nullptr) {
 struct cuTexture{
     std::string md5;
     bool blockCompression = false;
-    
+
     cudaArray_t gpuImageArray = nullptr;
     cudaTextureObject_t texture = 0llu;
 
@@ -907,7 +966,7 @@ struct cuTexture{
     float average = 0.0f;
 
     std::vector<float> cdf;
-    std::vector<float> pdf; 
+    std::vector<float> pdf;
     std::vector<int> start;
 
     std::vector<float> rawData;
@@ -938,8 +997,8 @@ inline std::shared_ptr<cuTexture> makeCudaTexture(unsigned char* img, int nx, in
     }
 
     std::vector<uchar4> alt;
-    if (nc == 3 && !blockCompression) { // cuda doesn't support raw rgb, should be raw rgba or compressed rgb 
-        auto count = nx * ny;    
+    if (nc == 3 && !blockCompression) { // cuda doesn't support raw rgb, should be raw rgba or compressed rgb
+        auto count = nx * ny;
         alt.resize(count);
 
         for (size_t i=0; i<count; ++i) {
@@ -950,7 +1009,7 @@ inline std::shared_ptr<cuTexture> makeCudaTexture(unsigned char* img, int nx, in
     }
 
     cudaError_t rc;
- 
+
     if (blockCompression == false) {
         std::vector<int> xyzw(4, 0);
         for (int i=0; i<nc; ++i) {xyzw[i] = 8;}
@@ -985,7 +1044,7 @@ inline std::shared_ptr<cuTexture> makeCudaTexture(unsigned char* img, int nx, in
             std::cout<<"texture data unsupported \n";
             return 0;
         }
-        
+
         rc = cudaMallocArray(&texture->gpuImageArray, &channelDescriptor, nx, ny, 0);
 
         if (rc != cudaSuccess) {
@@ -1116,7 +1175,7 @@ template <typename TF=float>
 inline void changeCudaTexture(std::shared_ptr<cuTexture> &texture, float* img, int nx, int ny, int nc)
 {
     cudaFreeArray(texture->gpuImageArray);
-    
+
     auto channel = (nc==3) ? 4:nc;
     std::vector<TF> data(nx * ny * channel, 0);
     if (nc == channel) {
@@ -1133,13 +1192,13 @@ inline void changeCudaTexture(std::shared_ptr<cuTexture> &texture, float* img, i
                 data[dst_idx+c] = (TF)img[src_idx+c];
         }
     }
-    
+
     std::vector<int> xyzw(4, 0);
     for (int i=0; i<channel; ++i) {xyzw[i] = sizeof(TF) * 8;}
 
     cudaChannelFormatDesc channelDescriptor = cudaCreateChannelDesc(xyzw[0], xyzw[1], xyzw[2], xyzw[3], cudaChannelFormatKindFloat);
     cudaError_t rc = cudaMallocArray(&texture->gpuImageArray, &channelDescriptor, nx, ny, 0);
-    
+
     if (rc != cudaSuccess) {
         std::cout<<"texture space alloc failed\n";
         return;
@@ -1340,7 +1399,7 @@ inline void calc_sky_cdf_map(cuTexture* tex, int nx, int ny, int nc, std::functi
     sky_pdf.assign(nx*ny, 0);
     sky_start.resize(nx*ny);
     sky_start.assign(nx*ny, 0);
-    
+
     for(int jj=0; jj<ny;jj++)
     {
         for(int ii=0;ii<nx;ii++)
@@ -1398,7 +1457,7 @@ namespace detail {
 
 template<typename T=float>
 static std::shared_ptr<cuTexture> changeOrCreateCuImage(const TexKey& tex_key, T* img, int nx, int ny, int nc, bool compress=false) {
-        
+
     auto find = tex_lut.find(tex_key);
 
      if(find != tex_lut.end()) {
@@ -1428,14 +1487,14 @@ inline void addTexture(std::string path, bool blockCompression=false, TaskType* 
 
         if (g_tex_last_write_time.count(tex_key)) {
             if (g_tex_last_write_time[tex_key] == ftime) return;
-        } 
+        }
         g_tex_last_write_time.insert( {tex_key, ftime} );
 
     } else {
         zeno::log_info("file {} doesn't exist", path);
         return;
     }
-    
+
     auto input = readData(native_path);
     std::string md5Hash = calculateMD5(input);
 
@@ -1513,7 +1572,7 @@ inline void addTexture(std::string path, bool blockCompression=false, TaskType* 
         size_t data_length = iesd.size() * sizeof(float);
         iesBuffer.resize(data_length);
         CUDA_CHECK( cudaMemcpy( reinterpret_cast<void*>( (CUdeviceptr)iesBuffer ), iesd.data(), data_length, cudaMemcpyHostToDevice ) );
-        
+
         g_ies[path] = {std::move(iesBuffer), coneAngle };
         return;
     }
@@ -1557,7 +1616,7 @@ inline void addTexture(std::string path, bool blockCompression=false, TaskType* 
             }
             ldr_image = ucdata->data();
         }
-        
+
         lookupTexture = [ucdata=ucdata, img=img](uint32_t idx) {
             auto ptr = ucdata->data();
             return ptr[idx]/255.0;
@@ -1658,9 +1717,9 @@ inline std::shared_ptr<cuTexture> getTexturePtr(const std::string& path) {
 }
 
 inline void setSkyTexture(std::string& path) {
-    
+
     auto task = [](cuTexture* tex, uint32_t nx, uint32_t ny, uint32_t nc, std::function<float(uint32_t)> &lookupTexture) {
-        
+
         const auto float_count = nx * ny * nc;
 
         auto& rawData = tex->rawData;
@@ -1677,7 +1736,7 @@ inline void setSkyTexture(std::string& path) {
 }
 
 struct OptixShaderCore {
-    raii<OptixModule>                        module {}; 
+    raii<OptixModule>                        module {};
     OptixModule*                    moduleIS = nullptr;
 
     raii<OptixProgramGroup>   m_radiance_hit_group  {};
@@ -1688,6 +1747,8 @@ struct OptixShaderCore {
     std::string _hittingEntry;
     std::string _shadingEntry;
     std::string _occlusionEntry;
+    bool opaqueOcclusionClosestHit=false;
+    bool materialOcclusionClosestHit=false;
 
     OptixShaderCore() {}
     ~OptixShaderCore() {
@@ -1701,7 +1762,7 @@ struct OptixShaderCore {
     OptixShaderCore(const char *shaderSource, std::string shadingEntry, std::string occlusionEntry)
     {
         _source = shaderSource;
-        
+
         _shadingEntry = shadingEntry;
         _occlusionEntry = occlusionEntry;
     }
@@ -1719,7 +1780,7 @@ struct OptixShaderCore {
     {
         std::string tmp_name = "MatShader.cu";
         tmp_name = "$" + std::to_string(idx) + tmp_name;
-         
+
         if(createModule(module.reset(), context, _source, tmp_name.c_str(), macro_list, _c_group))
         {
             // std::cout<<"module created"<<std::endl;
@@ -1727,13 +1788,15 @@ struct OptixShaderCore {
             m_radiance_hit_group.reset();
             m_occlusion_hit_group.reset();
 
-            createRTProgramGroups(context, module, 
-                "OPTIX_PROGRAM_GROUP_KIND_CLOSEHITGROUP", 
+            createRTProgramGroups(context, module,
+                "OPTIX_PROGRAM_GROUP_KIND_CLOSEHITGROUP",
                 _shadingEntry, _hittingEntry, moduleIS, m_radiance_hit_group);
 
-            createRTProgramGroups(context, module, 
-                "OPTIX_PROGRAM_GROUP_KIND_ANYHITGROUP", 
-                _occlusionEntry, _hittingEntry, moduleIS, m_occlusion_hit_group);
+            createRTProgramGroups(context, module,
+                "OPTIX_PROGRAM_GROUP_KIND_ANYHITGROUP",
+                _occlusionEntry, _hittingEntry, moduleIS, m_occlusion_hit_group,
+                materialOcclusionClosestHit?"__closesthit__shadow_material":
+                    opaqueOcclusionClosestHit?"__closesthit__shadow_opaque":nullptr);
 
             markPipelineProgramGroupsDirty();
             //_c_group.wait();
@@ -1812,7 +1875,7 @@ struct OptixShaderWrapper
 {
     bool dirty = true;
     std::shared_ptr<OptixShaderCore> core{};
-    
+
     std::string                       callable_src {};
     std::shared_ptr<CallableProgram>  callable_prg {};
 
@@ -1839,11 +1902,11 @@ struct OptixShaderWrapper
     ~OptixShaderWrapper() = default;
 
     OptixShaderWrapper(OptixShaderWrapper&& ref) = default;
-    
-    OptixShaderWrapper(std::shared_ptr<OptixShaderCore> _core_, const std::string& callableSource) 
+
+    OptixShaderWrapper(std::shared_ptr<OptixShaderCore> _core_, const std::string& callableSource)
     {
         core = _core_; callable_src = callableSource;
-    } 
+    }
 
     bool loadProgram(uint idx, bool fallback=false, tbb::task_group* _c_group = nullptr)
     {
@@ -1864,9 +1927,7 @@ struct OptixShaderWrapper
 
         const bool compile_shared_volume_artifacts = isVol();
         std::string cache_key = callableProgramCacheKey(callable_src, _macros_);
-        if (compile_shared_volume_artifacts) {
-            cache_key += ':' + currentComputeArchitectureOption();
-        }
+        cache_key += ':' + currentComputeArchitectureOption();
         {
             std::unique_lock<std::mutex> lock(callable_program_cache_mutex);
             while (true) {
@@ -1927,7 +1988,7 @@ struct OptixShaderWrapper
                 char LOG[2048];
                 size_t LOG_SIZE = sizeof( LOG );
 
-                OPTIX_CHECK( 
+                OPTIX_CHECK(
                     optixProgramGroupCreate( context, callable_prog_group_descs, 1, &callable_prog_group_options, LOG, &LOG_SIZE, &program->prog_group.reset())
                 );
                 callable_prg = program;

@@ -1,34 +1,26 @@
 #pragma once
 #include "DlssLaunchParameters.h"
 #include "RenderCamera.h"
+#include "DlssInstanceGraph.h"
 #include <array>
 #include <memory>
-#include <string>
-#include <vector>
 
 struct MeshObject;
 namespace xinxinoptix {
-class DlssSceneMotion
-{
-public:
-    struct Instance {
-        std::string key;
-        uint64_t gas;
-        std::array<float, 12> transform;
-        std::shared_ptr<MeshObject> mesh;
-    };
+class DlssSceneMotion {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+  public:
     DlssSceneMotion();
     ~DlssSceneMotion();
     DlssSceneMotion(DlssSceneMotion &&) noexcept;
     DlssSceneMotion &operator=(DlssSceneMotion &&) noexcept;
-    // Returns false for new/deleted instances or changed topology. The caller
-    // resets RR in that case. Snapshots advance only after successful display.
-    bool prepare(std::vector<Instance> instances, const CameraInfo &camera,
-                 bool sceneChanged, DlssLaunchParameters &launch);
+    bool prepareIndexed(OptixDeviceContext, const DlssNativeInstances &, bool staticRoot,
+                        const DlssInstanceGraph::Resolve &, const DlssInstanceGraph::Geometry &,
+                        const CameraInfo &, bool sceneChanged, DlssLaunchParameters &);
+    OptixTraversableHandle handle() const;
     void commit();
     void clear();
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl;
 };
-}
+} // namespace xinxinoptix

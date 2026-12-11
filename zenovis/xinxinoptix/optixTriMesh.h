@@ -4,6 +4,7 @@
 
 #include <map>
 #include <limits>
+#include <atomic>
 #include <vector>
 #include "optiXStuff.h"
 
@@ -39,6 +40,9 @@ struct MeshDat {
 
 struct MeshObject {
     uint64_t motionRevision{};
+    uint64_t motionMaterialRevision{};
+    std::atomic<uint64_t> motionTracker{0};
+    std::atomic<uint32_t> motionGeometry{~uint32_t(0)};
     MeshDat dat;
     uint8_t dirty;
     std::string matid;

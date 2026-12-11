@@ -1,7 +1,10 @@
 #pragma once
+#include <optional>
 #include "XAS.h"
 
 #include <memory>
+#include <array>
+#include <atomic>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -98,11 +101,17 @@ private:
     }
 };
 
+struct MeshObject;
+inline std::atomic<uint64_t> nextSceneNodeMotionIdentity{1};
 template <template <class> class ALLOC>
 struct SceneNodeT {
+    // A lifetime identity, distinct from the allocator address and AS handle.
+    uint64_t motionIdentity=nextSceneNodeMotionIdentity.fetch_add(1,std::memory_order_relaxed);
     xinxinoptix::raii<CUdeviceptr> buffer;
     IASBuildWorkspace buildWorkspace;
     std::vector<OptixInstance, ALLOC<OptixInstance>> hostInstances;
+    // Logical edge identities survive filtering invisible/singular placements.
+    std::vector<uint64_t> hostPlacementIds;
     CudaUploadFence hostInstancesUpload;
     std::vector<OptixTraversableHandle> childHandles;
     std::vector<OptixTraversableHandle> childHandlesScratch;
@@ -112,7 +121,12 @@ struct SceneNodeT {
     OptixTraversableHandle handle{};
     uint32_t count{};
     uint32_t frame{UINT32_MAX};
+    bool valid=false; // Viewport frame -1 is valid input, never a dirty sentinel.
+    bool gpuDirty=false; // A fused root can retain its local layout without building a second IAS.
     uint8_t depth{};
+    uint64_t revision{}, builds{}, updates{};
+    std::optional<OptixInstance> singleChild;
+    uint64_t singleChildPlacementId=0;
 };
 
 // OptiX IAS UPDATE permits instance-field changes, but not a changed sequence
@@ -126,6 +140,7 @@ struct InstanceCollectorT {
     {
         node.hostInstancesUpload.wait();
         node.hostInstances.clear();
+        node.hostPlacementIds.clear();
         node.childHandlesScratch.clear();
     }
 
@@ -134,18 +149,20 @@ struct InstanceCollectorT {
         if (additional == 0) return;
         const size_t required = node.hostInstances.size() + additional;
         reserveForAppend(node.hostInstances, required);
+        reserveForAppend(node.hostPlacementIds, required);
         // Both handle vectors alternate roles at commit(), so keep capacity in
         // both instead of paying the same growth again on the next frame.
         reserveForAppend(node.childHandles, required);
         reserveForAppend(node.childHandlesScratch, required);
     }
 
-    void append(const OptixInstance& instance)
+    void append(const OptixInstance& instance,uint64_t placementId=0)
     {
         const size_t index = node.hostInstances.size();
         childrenUnchanged &= index < node.childHandles.size()
             && node.childHandles[index] == instance.traversableHandle;
         node.hostInstances.push_back(instance);
+        node.hostPlacementIds.push_back(placementId?placementId:uint64_t(index)+1);
         node.childHandlesScratch.push_back(instance.traversableHandle);
     }
 
@@ -175,6 +192,8 @@ struct SceneTypes {
     using Collector = InstanceCollectorT<ALLOC>;
 };
 
-using DefaultSceneTypes = SceneTypes<std::allocator>;
+// Group IAS uploads must remain asynchronous even when the scene stream is
+// waiting for previous rays. Retain pinned instance arrays and their copy fence.
+using DefaultSceneTypes = SceneTypes<CudaPinnedAllocator>;
 using SceneNode = DefaultSceneTypes::Node;
 using InstanceCollector = DefaultSceneTypes::Collector;

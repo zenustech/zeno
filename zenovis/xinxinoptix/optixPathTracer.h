@@ -6,6 +6,10 @@
 #include "LightBounds.h"
 #include "LightSelection.h"
 #include "SharcLaunchParameters.h"
+#include "ClusterDevice.h"
+#include "ClusterMaterialDevice.h"
+#include "WaterDevice.h"
+#include "MegaSurfaceDevice.h"
 #include "DlssLaunchParameters.h"
 #include "PathSamplingLaunch.h"
 #include "DenoiserGuides.h"
@@ -151,7 +155,10 @@ struct PickInfo {
 
 struct Params
 {
-    uint16_t subframe_index;
+    // CPU and raygen share this bound. Larger frame sample counts use successive launches.
+    static constexpr int maxSamplesPerLaunch = 1;
+    uint32_t subframe_index;
+    uint32_t history_samples; // Effective history weight, independent of the RNG sequence.
     uint16_t     frame_time;
     float3*      accum_buffer;
     float3*      accum_buffer_D;
@@ -182,7 +189,6 @@ struct Params
     CameraInfo cam;
     CameraInfo dlss_previous_camera;
     DlssLaunchParameters dlss;
-    zeno_path_sampling::Launch pathSampling;
 
     uint32_t num_lights;
     GenericLight *lights;
@@ -202,6 +208,13 @@ struct Params
     LightSelection::Distribution lightSelection;
 
     OptixTraversableHandle handle;
+    const zeno_cluster_device::Cluster* cluster_data;
+    zeno_cluster_device::ViewFeedback cluster_feedback;
+    unsigned int cluster_debug_view;
+    zeno_cluster_device::MaterialLaunch cluster_materials;
+    zeno_water_device::SceneLaunch water;
+    zeno_mega_surface::Launch megaSurfaces;
+    zeno_path_sampling::Launch pathSampling;
 
     int usingHdrSky;
     cudaTextureObject_t sky_texture;
@@ -281,4 +294,5 @@ struct HitGroupData
     cudaTextureObject_t textures[32];
     unsigned long long vdb_grids[8];
     float vdb_max_v[8];
+    bool shadowClosestHit=false;
 };

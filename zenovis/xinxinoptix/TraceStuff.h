@@ -102,6 +102,8 @@ struct ShadowPRD : CommonPRD {
     uint8_t nonThinTransHit;
 
     float3 ShadowNormal;
+    float textureConeWidth=0.f,textureConeSpread=0.f;
+    float resumeShadowT=-1.f;
 };
 
 enum class RadianceCacheEvent : uint8_t {
@@ -150,6 +152,8 @@ struct RadiancePRD : CommonPRD {
     float        scatterStep;
 
     float        pixel_area;
+    float        textureConeWidth=0.f,textureConeSpread=0.f;
+    bool         primaryTextureMissing=false;
 
     float        samplePdf;
     vec3         mask_value;
@@ -173,6 +177,9 @@ struct RadiancePRD : CommonPRD {
     uint8_t hit_type  : 4;
 
     uint8_t _mask_ = EverythingMask;
+    // Unwritten on a primary miss. A valid roughness is FP16 in [0, 1].
+    static constexpr unsigned short noGuideRoughness = 0xffffu;
+    unsigned short rrMaterialRoughness = noGuideRoughness;
     float   _tmin_ = 0.0f;
     float   _tmax_ = FLT_MAX;
 
@@ -247,6 +254,11 @@ static __forceinline__ __device__ void traceRadiance(
     unsigned int u0, u1;
     packPointer( prd, u0, u1 );
 
+    if(!handle) {
+        optixMakeMissHitObject(RAY_TYPE_RADIANCE,ray_origin,ray_direction,tmin,tmax,0.f,OPTIX_RAY_FLAG_DISABLE_ANYHIT);
+        optixInvoke(u0,u1);return;
+    }
+
     optixTrace( handle,
             ray_origin, ray_direction,
             tmin, tmax,
@@ -270,6 +282,11 @@ static __forceinline__ __device__ void traceRadianceSER(
 {
     unsigned int u0, u1;
     packPointer(prd, u0, u1);
+
+    if(!handle) {
+        optixMakeMissHitObject(RAY_TYPE_RADIANCE,ray_origin,ray_direction,tmin,tmax,0.f,OPTIX_RAY_FLAG_DISABLE_ANYHIT);
+        optixInvoke(u0,u1);return;
+    }
 
     optixTraverse(
         handle,
@@ -332,12 +349,42 @@ static __forceinline__ __device__ void traceOcclusion(
     unsigned int u0, u1;
     packPointer( prd, u0, u1 );
 
+    // Proven opaque CLAS primitives can terminate in traversal hardware.
+    // Alpha / graph materials still execute their existing any-hit programs.
+    // Enforce any-hit again when authored one-sided opaque rendering is used.
+    const auto& materials=params.cluster_materials;
+    const unsigned int flags=materials.materials && materials.opaqueShadowFastPath && materials.twoSidedOpaque ?
+        OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT : OPTIX_RAY_FLAG_ENFORCE_ANYHIT;
+
+    if(!handle) {
+        optixMakeMissHitObject(RAY_TYPE_OCCLUSION,ray_origin,ray_direction,tmin,tmax,0.f,flags);
+        optixInvoke(u0,u1);return;
+    }
+
+    if(params.megaSurfaces.count) {
+        auto* shadow=static_cast<ShadowPRD*>(prd);
+        while(tmin<tmax) {
+            optixTraverse(handle,ray_origin,ray_direction,tmin,tmax,0.f,mask,
+                OPTIX_RAY_FLAG_DISABLE_ANYHIT,RAY_TYPE_OCCLUSION,RAY_TYPE_COUNT,RAY_TYPE_OCCLUSION,u0,u1);
+            if(optixHitObjectIsMiss()){optixInvoke(u0,u1);return;}
+            const auto* data=reinterpret_cast<const HitGroupData*>(optixHitObjectGetSbtDataPointer());
+            // Other geometry retains its established any-hit implementation.
+            if(!data->shadowClosestHit)break;
+            shadow->resumeShadowT=-1.f;
+            optixInvoke(u0,u1);
+            if(shadow->resumeShadowT<0.f)return;
+            const float next=nextafterf(shadow->resumeShadowT,tmax);
+            if(!(next>tmin)||!(next<tmax))return;
+            tmin=next;
+        }
+    }
+
     optixTrace( handle,
             ray_origin, ray_direction,
             tmin, tmax,
             0.0f,  // rayTime
             (mask),
-            OPTIX_RAY_FLAG_ENFORCE_ANYHIT,
+            flags,
             RAY_TYPE_OCCLUSION,      // SBT offset
             RAY_TYPE_COUNT,          // SBT stride
             RAY_TYPE_OCCLUSION,      // missSBTIndex

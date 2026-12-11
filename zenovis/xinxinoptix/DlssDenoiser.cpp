@@ -187,6 +187,9 @@ struct DlssDenoiser::Impl
     CameraInfo previous = {};
     float2 jitter = {};
     Image color, diffuse, specular, normal, depth, motion, specularHitDistance, output;
+    DlssGuideSurfaces *guideSurfaces = nullptr;
+    SurfaceMotionHit* surfaceHits=nullptr;
+    size_t surfaceHitBytes=0;
     CUcontext context = nullptr;
     std::unique_ptr<DenoiserDisplay> conversion = std::make_unique<DenoiserDisplay>();
     void checkContext() const
@@ -199,6 +202,8 @@ struct DlssDenoiser::Impl
     {
         // No allocation is released while NGX is using its surfaces.
         CUDA_CHECK(cudaStreamSynchronize(0));
+        if (guideSurfaces) { CUDA_CHECK(cudaFree(guideSurfaces)); guideSurfaces = nullptr; }
+        if(surfaceHits){CUDA_CHECK(cudaFree(surfaceHits));surfaceHits=nullptr;surfaceHitBytes=0;}
         if (feature)
             ngxCheck(NVSDK_NGX_CUDA_ReleaseFeature(feature), "Release DLSS RR");
         feature = nullptr;
@@ -217,6 +222,8 @@ struct DlssDenoiser::Impl
             ContextScope scope(context);
             trace("synchronize");
             cudaStreamSynchronize(0);
+            if (guideSurfaces) cudaFree(guideSurfaces);
+            if(surfaceHits)cudaFree(surfaceHits);
             trace("release feature");
             if (feature) NVSDK_NGX_CUDA_ReleaseFeature(feature);
             trace("destroy parameters");
@@ -312,9 +319,14 @@ bool DlssDenoiser::prepare(unsigned w, unsigned h, std::string &reason, unsigned
         s.preset = unsigned(preset);
         s.reflectionMotion = reflectionMotion;
         s.color.allocate<float4>(w, h);
-        s.diffuse.allocate<ushort4>(w, h);
-        s.specular.allocate<ushort4>(w, h);
+        s.diffuse.allocate<ushort4>(w, h, reflectionMotion);
+        s.specular.allocate<ushort4>(w, h, reflectionMotion);
         s.normal.allocate<ushort4>(w, h, false);
+        if (!reflectionMotion) {
+            const DlssGuideSurfaces handles{s.diffuse.surface, s.specular.surface, s.normal.surface};
+            CUDA_CHECK(cudaMalloc(&s.guideSurfaces, sizeof(handles)));
+            CUDA_CHECK(cudaMemcpy(s.guideSurfaces, &handles, sizeof(handles), cudaMemcpyHostToDevice));
+        }
         s.depth.allocate<float>(w, h);
         s.motion.allocate<float2>(w, h);
         if (reflectionMotion)
@@ -381,8 +393,17 @@ void DlssDenoiser::invalidate()
     impl->reset = true;
 #endif
 }
+bool DlssDenoiser::reflectionMotionEnabled() const
+{
+#ifdef ZENO_WITH_DLSS
+    return impl->reflectionMotion;
+#else
+    return false;
+#endif
+}
+
 void DlssDenoiser::beginFrame(const CameraInfo &c, bool reset, DlssLaunchParameters &launch,
-                              CameraInfo &previous)
+                              CameraInfo &previous,bool proceduralMotion)
 {
 #ifdef ZENO_WITH_DLSS
     auto &s = *impl;
@@ -393,21 +414,31 @@ void DlssDenoiser::beginFrame(const CameraInfo &c, bool reset, DlssLaunchParamet
     if (s.hasPrevious)
     {
         const auto &p = s.previous;
-        const float3 delta = {c.eye.x - p.eye.x, c.eye.y - p.eye.y, c.eye.z - p.eye.z};
+        // Translation is covered by reprojection. Lens focus distance does
+        // not measure scene scale and cannot distinguish travel from a cut.
         reset |= c.width != p.width || c.height != p.height || c.focal_length != p.focal_length ||
                  c.horizontal_shift != p.horizontal_shift || c.vertical_shift != p.vertical_shift ||
-                 dot3(c.front, p.front) < .5f || dot3(c.up, p.up) < .5f ||
-                 dot3(delta, delta) > std::pow(std::fmax(1.f, c.focal_distance * .5f), 2.f);
+                 dot3(c.front, p.front) < .5f || dot3(c.up, p.up) < .5f;
     }
     s.reset |= reset;
     previous = s.hasPrevious && !s.reset ? s.previous : c;
     s.jitter = {halton((s.frame % 32) + 1, 2) - .5f, halton((s.frame % 32) + 1, 3) - .5f};
     launch.color = static_cast<float4 *>(s.color.staging);
-    launch.diffuse = static_cast<ushort4 *>(s.diffuse.staging);
+    if (s.reflectionMotion)
+        launch.diffuse = static_cast<ushort4 *>(s.diffuse.staging);
+    else
+        launch.guideSurfaces = s.guideSurfaces;
     launch.specular = static_cast<ushort4 *>(s.specular.staging);
     launch.depth = static_cast<float *>(s.depth.staging);
     launch.specularHitDistance = static_cast<float *>(s.specularHitDistance.staging);
     launch.motion = static_cast<float2 *>(s.motion.staging);
+    const auto surfaceBytes=proceduralMotion?size_t(s.width)*s.height*sizeof(SurfaceMotionHit):0;
+    if(surfaceBytes!=s.surfaceHitBytes) {
+        if(s.surfaceHits)CUDA_CHECK(cudaFreeAsync(s.surfaceHits,0));
+        s.surfaceHits=nullptr;s.surfaceHitBytes=surfaceBytes;
+        if(surfaceBytes)CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&s.surfaceHits),surfaceBytes,0));
+    }
+    launch.surfaceHits=s.surfaceHits;
     launch.jitter = s.jitter;
     launch.sampleIndex = 0;
     launch.frameIndex = s.frame;
@@ -417,19 +448,24 @@ void DlssDenoiser::beginFrame(const CameraInfo &c, bool reset, DlssLaunchParamet
     launch.historyValid = !s.reset;
 #endif
 }
-void DlssDenoiser::readNormalGuide(std::vector<float4> &pixels) const
+void DlssDenoiser::readMaterialGuides(std::vector<float4> &diffuse, std::vector<float4> &specular,
+                                     std::vector<float4> &normal) const
 {
 #ifdef ZENO_WITH_DLSS
     const auto &s = *impl;
-    pixels.resize(size_t(s.width) * s.height);
-    if (!pixels.empty()) {
-        std::vector<ushort4> packed(pixels.size());
-        CUDA_CHECK(cudaMemcpy2DFromArray(packed.data(), s.width * sizeof(ushort4), s.normal.array,
-            0, 0, s.width * sizeof(ushort4), s.height, cudaMemcpyDeviceToHost));
+    std::vector<ushort4> packed(size_t(s.width) * s.height);
+    auto read = [&](std::vector<float4> &pixels, const Image &image) {
+        pixels.resize(packed.size());
+        if (pixels.empty()) return;
+        CUDA_CHECK(cudaMemcpy2DFromArray(packed.data(), image.rowBytes, image.array,
+            0, 0, image.rowBytes, s.height, cudaMemcpyDeviceToHost));
         for (size_t i=0; i<packed.size(); ++i) pixels[i] = denoiserUnpack4(packed[i]);
-    }
+    };
+    read(diffuse, s.diffuse);
+    read(specular, s.specular);
+    read(normal, s.normal);
 #else
-    pixels.clear();
+    diffuse.clear(); specular.clear(); normal.clear();
 #endif
 }
 bool DlssDenoiser::evaluate(const CameraInfo &c, const ushort4 *normal, float3 *output, std::string &reason)
@@ -439,10 +475,13 @@ bool DlssDenoiser::evaluate(const CameraInfo &c, const ushort4 *normal, float3 *
     {
         auto &s = *impl;
         s.checkContext();
-        for (auto *image : {&s.color, &s.diffuse, &s.specular, &s.depth, &s.motion,
-                            &s.specularHitDistance})
+        for (auto *image : {&s.color, &s.depth, &s.motion, &s.specularHitDistance})
             image->upload(s.height);
-        s.conversion->uploadNormals(normal, s.normal.surface, s.width, s.height);
+        if (s.reflectionMotion) {
+            s.diffuse.upload(s.height);
+            s.specular.upload(s.height);
+            s.conversion->uploadNormals(normal, s.normal.surface, s.width, s.height);
+        }
         NVSDK_NGX_CUDA_DLSSD_Eval_Params eval = {};
         eval.pInColor = &s.color.texture;
         eval.pInOutput = &s.output.surface;

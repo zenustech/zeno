@@ -3,6 +3,8 @@
 #include <set>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <atomic>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -43,21 +45,28 @@
 #include "optix_types.h"
 #include "zeno/utils/vec.h"
 #include "zeno/extra/SceneAssembler.h"
+#include <zeno/types/PreparedFrame.h>
 
 #include "optixSphere.h"
 #include "optixTriMesh.h"
 #include "curve/optixCurve.h"
 
 #include "LightsWrapper.h"
+#include "ClusterRuntime.h"
+#include "ClusterMaterials.h"
+#include "WaterScene.h"
+#include "MegaSurface.h"
+#include "ScenePlacements.h"
+#include "SceneDependencies.h"
 #include "DlssSceneMotion.h"
 
 #include <parallel_hashmap/phmap.h>
 
 using m3r4c = std::array<float, 12>;
 
-const m3r4c IdentityMatrix = { 
-    1,0,0,0, 
-    0,1,0,0, 
+const m3r4c IdentityMatrix = {
+    1,0,0,0,
+    0,1,0,0,
     0,0,1,0 };
 
 const std::string brikey = "BasicRenderInstances";
@@ -76,9 +85,64 @@ private:
 
     nlohmann::json sceneJson;
     std::optional<std::string> sceneJsonSource;
+    std::optional<std::string> pendingSceneSource;
+    struct PendingMatrices {std::vector<m3r4c> matrices;std::vector<int> ids;};
+    std::map<std::string,PendingMatrices> pendingMatrices;
+    static std::mutex& registrationMutex() {static std::mutex mutex;return mutex;}
     bool candidateBindingsDirty {true};
     bool sceneGraphDirty {true};
-    std::unordered_map<std::string, std::vector<std::string>> dynamicMatrixDependencies;
+    zeno::scene::Dependencies sceneDependencies;
+    struct GeometryPublication {
+        OptixTraversableHandle handle=0;
+        uint64_t version=0;
+        uint8_t depth=0;
+        uint64_t contentVersion=0;
+        zeno::mega::PublishedInstances instances{};
+        uint64_t identity=0;
+    };
+    std::map<std::string,GeometryPublication> streamedGeometry;
+    std::set<std::pair<bool,std::string>> mutableGroups;
+    struct OwnedGroup {SceneNode* node;std::string name;bool isStatic;};
+    std::unordered_map<OptixTraversableHandle,OwnedGroup> ownedGroupHandles;
+    SceneNode* fusedRootGroup=nullptr;
+    std::string fusedRootName;
+    bool fusedRootStatic=false;
+    bool skipFusedRootBuild=false,sourceTopologyDirty=true;
+    bool rootBoundsDirty=true;
+    std::optional<m3r4c> rootCamera;
+    uint64_t nextMotionSource=1,dlssNativeRootRevision=0;
+    std::array<OptixInstance,1> dlssNativeRoot{};
+    struct DirectMotionRoot {
+        std::string source;
+        uint64_t gas;
+        m3r4c transform;
+    };
+    std::optional<DirectMotionRoot> dlssDirectMotion;
+
+    void refreshMutableGroups() {
+        mutableGroups.clear();
+        for(const auto& [name,_]:streamedGeometry)
+            for(const auto& group:sceneDependencies.ancestors(name))mutableGroups.emplace(group.isStatic,group.name);
+    }
+    void publishGeometry(const std::string& name,OptixTraversableHandle handle,uint64_t version,uint8_t depth,uint64_t contentVersion=0,zeno::mega::PublishedInstances instances={}) {
+        auto inserted=streamedGeometry.try_emplace(name);
+        auto& previous=inserted.first->second;
+        if(!inserted.second && previous.handle==handle && previous.version==version && previous.depth==depth && previous.contentVersion==contentVersion)return;
+        // Re-resolve changed handles without discarding image history. Motion
+        // correspondence controls local invalidation independently of LOD.
+        dlssSceneChanged=true;
+        sourceTopologyDirty|=inserted.second || bool(previous.handle)!=bool(handle) || previous.depth!=depth;
+        if(inserted.second)previous.identity=(uint64_t(1)<<63)|nextMotionSource++;
+        previous.handle=handle;previous.version=version;previous.depth=depth;previous.contentVersion=contentVersion;previous.instances=instances;
+        sceneDependencies.geometryChanged(name);rootBoundsDirty=true;
+        if(inserted.second)refreshMutableGroups();
+    }
+    void removePublishedGeometry(const std::string& name) {
+        if(!streamedGeometry.erase(name))return;
+        dlssSceneChanged=true;
+        sourceTopologyDirty=true;
+        sceneDependencies.geometryChanged(name);rootBoundsDirty=true;refreshMutableGroups();
+    }
 
     phmap::parallel_node_hash_set_m<std::string> matrix_dirty;
     phmap::parallel_flat_hash_map_m<std::string, std::vector<m3r4c>> matrix_map{};
@@ -106,13 +170,305 @@ private:
     uint16_t mesh_sbt_max = 0;
     std::unordered_map<shader_key_t, uint16_t, ByShaderKey> shader_indice_table;
     bool lightIasDirty = false;
-    
+
 public:
+    using GeometryShaderSet = std::set<shader_key_t, ByShaderKey>;
+    std::shared_ptr<zeno::cluster::Runtime> clusterAsset;
+    std::unique_ptr<zeno::cluster::Materials> clusterMaterials;
+    std::string clusterAssetKey, clusterAssetManifest, clusterAssetRevision;
+    zeno::cluster::RuntimeSettings clusterSettings;
+    bool clusterRootDirty = false;
+    bool clusterUnloadPending = false;
+    std::string clusterObjectName;
+    std::vector<m3r4c> clusterPlacements;
+    std::map<std::string,zeno::water::Settings> waterSettings;
+    std::map<std::string,std::string> waterMaterialNames;
+    std::map<std::string,std::string> waterObjectNames;
+    std::map<std::string,std::vector<m3r4c>> waterPlacements;
+    zeno::mega::PlacementInvalidation placementsDirty;
+    bool waterVisible=false;
+    bool streamPlacementsChanged=false;
+    std::set<std::string> waterUnloadPending;
+    std::unique_ptr<zeno::water::SceneRuntime> water;
+    bool waterRootDirty=false;
+    std::map<std::string,zeno::mega::SurfaceSettings> megaSurfaceSettings;
+    std::map<std::string,std::string> megaSurfaceNames,megaSurfaceMaterials;
+    std::map<std::string,std::vector<m3r4c>> megaSurfacePlacements;
+    std::set<std::string> megaSurfaceUnloadPending;
+    std::unique_ptr<zeno::mega::SurfaceScene> megaSurfaces;
+    bool megaSurfaceRootDirty=false;
+    void preloadMegaSurface(const std::string& key,const Json& json,const std::string& material,const std::string& name) {
+        zeno::mega::SurfaceSettings s;s.source=json.at("source");s.frame=json.at("frame");s.edgePixels=json.at("edgePixels");
+        s.budgetMiB=json.at("budgetMiB");s.subdivision=json.at("subdivision");s.sourceMaterials=json.at("sourceMaterials").get<bool>()&&material.empty();
+        s.playback=zeno::mega::playbackMode(json.value("playback",json.value("loop",true)?"Loop":"Hold"));
+        if(json.contains("instances"))for(const auto& instance:json.at("instances"))
+            s.instances.push_back({instance.at("transform").get<zeno::mega::Matrix>(),instance.value("frameOffset",0.f)});
+        const std::lock_guard<std::mutex> guard(registrationMutex());
+        if(!megaSurfaceNames.count(key)||megaSurfaceNames.at(key)!=name)placementsDirty=true;
+        megaSurfaceSettings[key]=std::move(s);megaSurfaceNames[key]=name;megaSurfaceMaterials[key]=material;megaSurfaceUnloadPending.erase(key);
+    }
+    void finalizeMegaSurfaceRegistration() {
+        for(const auto& key:megaSurfaceUnloadPending){megaSurfaceSettings.erase(key);megaSurfaceNames.erase(key);megaSurfaceMaterials.erase(key);placementsDirty=true;}
+        megaSurfaceUnloadPending.clear();
+        if(megaSurfaceSettings.empty()&&megaSurfaces){megaSurfaces.reset();megaSurfaceRootDirty=true;}
+    }
+    void preloadWater(const std::string& key,const Json& json,const std::string& material,const std::string& objectName) {
+        zeno::water::Settings s;
+        s.center=json.at("center").get<std::array<float,3>>();s.size=json.at("size").get<std::array<float,2>>();
+        s.wind=json.at("wind").get<std::array<float,2>>();
+        s.amplitude=json.at("amplitude");s.period=json.at("period");s.windSpeed=json.at("windSpeed");s.depth=json.at("depth");
+        s.time=json.at("time");s.edgePixels=json.at("edgePixels");
+        s.loopDuration=json.value("loopDuration",0.f);
+        s.boundaryWidth=json.at("boundaryWidth");s.resolution=json.at("resolution");s.seed=json.at("seed");
+        s.maxClusters=json.at("maxClusters");s.ellipse=json.at("ellipse");zeno::water::validate(s);
+        // Graphics constructors can register several water nodes in parallel.
+        static std::mutex registrationMutex;
+        const std::lock_guard<std::mutex> registration(registrationMutex);
+        if(waterObjectNames.find(key)==waterObjectNames.end() || waterObjectNames.at(key)!=objectName)placementsDirty=true;
+        waterObjectNames[key]=objectName;
+        waterSettings[key]=s;waterMaterialNames[key]=material;waterUnloadPending.erase(key);
+        maxNodeDepth=max(maxNodeDepth,decltype(maxNodeDepth)(3));
+    }
+    void finalizeWaterRegistration() {
+        // Descriptor keys can change on a new graph frame while the named GPU
+        // resource survives. Retire publications only after resolving all keys.
+        for(const auto& key:waterUnloadPending){waterSettings.erase(key);waterMaterialNames.erase(key);waterObjectNames.erase(key);placementsDirty=true;}
+        waterUnloadPending.clear();
+        std::vector<std::string> removed;
+        for(const auto& [name,_]:streamedGeometry)if(name!=clusterObjectName &&
+            std::none_of(waterObjectNames.begin(),waterObjectNames.end(),[&](const auto& item){return item.second==name;}) &&
+            std::none_of(megaSurfaceNames.begin(),megaSurfaceNames.end(),[&](const auto& item){return item.second==name;}))removed.push_back(name);
+        for(const auto& name:removed)removePublishedGeometry(name);
+        if(waterSettings.empty() && water){water.reset();waterRootDirty=true;waterVisible=false;}
+    }
+    bool isStreamedGeometry(const std::string& name) const {
+        if(clusterAsset && name==clusterObjectName)return true;
+        for(const auto& [_,waterName]:waterObjectNames)if(waterName==name)return true;
+        for(const auto& [_,surfaceName]:megaSurfaceNames)if(surfaceName==name)return true;
+        return false;
+    }
+    bool streamedGeometryInScene(const std::string& name) const {return sceneDependencies.references(name);}
+    void clearScenePublications() {
+        dlssDirectMotion.reset();
+        streamedGeometry.clear();mutableGroups.clear();rootCamera.reset();rootBoundsDirty=true;
+        fusedRootGroup=nullptr;fusedRootName.clear();sourceTopologyDirty=true;
+        // A renderer can be destroyed while the unchanged logical scene remains.
+        sceneDependencies.compile(sceneJson);
+        for(auto* cache:{&nodeCache,&nodeCacheStatic})for(auto& [_,node]:*cache)if(node)node->valid=false;
+    }
+    bool isStreamedBinding(const std::string& key) const {
+        if(!sceneJson.contains(brikey) || !sceneJson.at(brikey).contains(key))return false;
+        return isStreamedGeometry(sceneJson.at(brikey).at(key).value("Geom",std::string{}));
+    }
+    void resolveStreamPlacements() {
+        finalizeSceneRegistration();
+        if(!placementsDirty.exchange(false))return;
+        std::set<std::string> names;
+        if(clusterAsset)names.insert(clusterObjectName);
+        for(const auto& [_,name]:waterObjectNames)names.insert(name);
+        for(const auto& [_,name]:megaSurfaceNames)names.insert(name);
+        const auto resolved=zeno::mega::resolvePlacements(sceneJson,names,[&](const std::string& key)->const std::vector<m3r4c>* {
+            const auto found=matrix_map.find(key);return found==matrix_map.end()?nullptr:&found->second;
+        });
+        const auto next=clusterAsset?resolved.at(clusterObjectName).world:std::vector<m3r4c>{};
+        if(next!=clusterPlacements){clusterPlacements=next;clusterRootDirty=true;streamPlacementsChanged=true;}
+        std::map<std::string,std::vector<m3r4c>> nextWater;
+        for(const auto& [key,name]:waterObjectNames)nextWater[key]=resolved.at(name).world;
+        if(nextWater!=waterPlacements){waterPlacements=std::move(nextWater);streamPlacementsChanged=true;}
+        std::map<std::string,std::vector<m3r4c>> nextSurfaces;
+        for(const auto& [key,name]:megaSurfaceNames)nextSurfaces[key]=resolved.at(name).world;
+        if(nextSurfaces!=megaSurfacePlacements){megaSurfacePlacements=std::move(nextSurfaces);streamPlacementsChanged=true;}
+    }
+    const std::vector<m3r4c>& clusterScenePlacements() {resolveStreamPlacements();return clusterPlacements;}
+    bool consumeStreamPlacementChanges() {const auto changed=streamPlacementsChanged;streamPlacementsChanged=false;return changed;}
+    bool updateWater(const Params& params,bool interactive) {
+        if(waterSettings.empty())return false;
+        resolveStreamPlacements();
+        std::vector<zeno::water::SceneSurface> settings;settings.reserve(waterSettings.size());
+        uint32_t maxSbt=0;
+        for(const auto& [key,surface]:waterSettings) {
+            auto s=surface;
+            s.sbt=shader_indice_table.at(std::make_tuple(zeno::water::shaderKey(waterMaterialNames.at(key)),ShaderMark::Mesh));
+            maxSbt=std::max(maxSbt,s.sbt);
+            const auto& placements=waterPlacements.at(key);
+            s.poolToWorld=placements.empty()?IdentityMatrix:placements.front();
+            if(placements.size()>1)s.instanceTransforms=placements;
+            settings.push_back({waterObjectNames.at(key),std::move(s),!placements.empty()});
+        }
+        if(!water)water=std::make_unique<zeno::water::SceneRuntime>();
+        const float projection=params.physical_camera_panorama_camera?float(params.height)/3.14159265358979323846f:
+            float(params.height)*params.cam.focal_length/std::max(params.cam.height,.001f);
+        const auto& camera=params.cam;
+        zeno::water::View view{{camera.eye.x,camera.eye.y,camera.eye.z},projection};
+        view.right={camera.right.x,camera.right.y,camera.right.z};view.up={camera.up.x,camera.up.y,camera.up.z};view.front={camera.front.x,camera.front.y,camera.front.z};
+        if(!params.physical_camera_panorama_camera && camera.pitch==0.f && camera.yaw==0.f) {
+            view.tanX=camera.width/(2.f*camera.focal_length)*(1.f+2.f*std::abs(camera.horizontal_shift));
+            view.tanY=camera.height/(2.f*camera.focal_length)*(1.f+2.f*std::abs(camera.vertical_shift));
+        }
+        const bool changed=water->update(OptixUtil::context,maxSbt,settings,view,interactive);
+        waterVisible=false;
+        for(const auto& source:water->publications()) {
+            publishGeometry(source.key,source.handle,source.version,1,source.contentVersion);
+            waterVisible|=source.handle!=0;
+        }
+        waterRootDirty|=changed;return changed;
+    }
+    bool updateMegaSurfaces(const Params& params,bool interactive,bool deferBuild=false) {
+        if(megaSurfaceSettings.empty())return false;resolveStreamPlacements();
+        std::vector<zeno::mega::SceneSurface> settings;unsigned maxSbt=0;
+        for(const auto& [key,value]:megaSurfaceSettings){auto s=value;s.sbt=shader_indice_table.at(std::make_tuple(zeno::mega::surfaceShaderKey(megaSurfaceMaterials.at(key)),ShaderMark::Mesh));maxSbt=std::max(maxSbt,s.sbt);s.placements=megaSurfacePlacements.at(key);settings.push_back({megaSurfaceNames.at(key),std::move(s),!megaSurfacePlacements.at(key).empty()});}
+        if(!megaSurfaces) {
+            zeno::mega::ShadingTextureLoader textures;
+            textures=[this](const auto& path,bool srgb,bool clamp) {
+                if(!clusterMaterials)clusterMaterials=std::make_unique<zeno::cluster::Materials>(std::filesystem::path{},4096,8192);
+                const auto binding=clusterMaterials->registerShadingTexture(path,srgb,clamp);
+                zeno_mega_surface::TextureTile tile{};tile.scale={1,1};tile.demandId=binding.id;tile.width=binding.width;tile.height=binding.height;return tile;
+            };
+            megaSurfaces=std::make_unique<zeno::mega::SurfaceScene>(std::move(textures));
+        }
+        const auto& camera=params.cam;const float projection=params.physical_camera_panorama_camera?float(params.height)/3.14159265358979323846f:float(params.height)*camera.focal_length/std::max(camera.height,.001f);
+        zeno::water::View view{{camera.eye.x,camera.eye.y,camera.eye.z},projection};view.right={camera.right.x,camera.right.y,camera.right.z};view.up={camera.up.x,camera.up.y,camera.up.z};view.front={camera.front.x,camera.front.y,camera.front.z};
+        const bool changed=megaSurfaces->update(OptixUtil::context,maxSbt,settings,view,interactive,deferBuild);
+        if(clusterMaterials)clusterMaterials->publishShadingTextures();
+        for(const auto& source:megaSurfaces->publications())publishGeometry(source.key,source.handle,source.version,uint8_t(source.depth),source.contentVersion,source.instances);
+        megaSurfaceRootDirty|=changed;return changed;
+    }
+    void prepareMegaSurfaces() {
+        if(megaSurfaces)megaSurfaces->prepare(OptixUtil::context);
+    }
+    bool canUseOpaqueClusterShadows() const {
+        // Legacy geometry can require node-graph opacity, custom intersections
+        // or OMM handling. Keep its established enforced-any-hit trace path.
+        // Structured water keeps any-hit enabled in its grid template; its
+        // bound callable determines opacity and shadow transmission.
+        return geoTypeMap.empty() && shader_indice_table.count(
+            std::make_tuple(std::string(zeno::cluster::MaterialShaderName),ShaderMark::Mesh));
+    }
+    void preloadClusterAsset(const std::string& key,const std::string& path,const std::string& revision,
+                             zeno::cluster::RuntimeSettings settings,const std::string& objectName) {
+        if(clusterObjectName!=objectName){removePublishedGeometry(clusterObjectName);clusterObjectName=objectName;placementsDirty=true;}
+        if(clusterAsset && clusterAssetManifest==path && clusterAssetRevision==revision &&
+           clusterSettings.geometryBytes==settings.geometryBytes && clusterSettings.clasBytes==settings.clasBytes &&
+           clusterSettings.pixelError==settings.pixelError && clusterSettings.loadsPerFrame==settings.loadsPerFrame &&
+           clusterSettings.materials==settings.materials && clusterSettings.textureMiB==settings.textureMiB &&
+           clusterSettings.hostTextureMiB==settings.hostTextureMiB) {
+            clusterAssetKey=key;clusterUnloadPending=false;return;
+        }
+        auto next=std::make_shared<zeno::cluster::Runtime>(std::filesystem::u8path(path),settings);
+        if(megaSurfaces)for(const auto& source:megaSurfaces->publications())removePublishedGeometry(source.key);
+        megaSurfaces.reset();megaSurfaceRootDirty=true;
+        clusterMaterials.reset();clusterAsset=std::move(next);
+        removePublishedGeometry(clusterObjectName);
+        clusterAssetKey=key;clusterAssetManifest=path;clusterAssetRevision=revision;clusterSettings=settings;
+        clusterUnloadPending=false;
+        clusterRootDirty=true;
+        placementsDirty=true;
+        maxNodeDepth=max(maxNodeDepth,decltype(maxNodeDepth)(3));
+    }
+    void finalizeClusterAssetRegistration() {
+        // GraphicsManager replaces frame descriptors in two insert passes.
+        // Delay deletion until both passes finish so a refreshed reference can
+        // retain its renderer-owned residency instead of reloading every frame.
+        if(!clusterUnloadPending)return;
+        removePublishedGeometry(clusterObjectName);
+        if(megaSurfaces)for(const auto& source:megaSurfaces->publications())removePublishedGeometry(source.key);
+        megaSurfaces.reset();megaSurfaceRootDirty=true;
+        clusterMaterials.reset();clusterAsset.reset();clusterAssetKey.clear();clusterAssetManifest.clear();clusterAssetRevision.clear();
+        clusterObjectName.clear();placementsDirty=true;
+        clusterRootDirty=true;clusterUnloadPending=false;
+    }
+    bool updateClusters(const Params& params,bool interactive,zeno::cluster::LodControl control = {}) {
+        if(!clusterAsset)return false;
+        resolveStreamPlacements();
+        if(clusterPlacements.empty())return false;
+        if(clusterSettings.materials && !clusterMaterials) {
+            clusterMaterials=std::make_unique<zeno::cluster::Materials>(std::filesystem::u8path(clusterAssetManifest),clusterSettings.textureMiB,clusterSettings.hostTextureMiB);
+            clusterAsset->setOpaqueShadowPolicy(clusterMaterials->opaqueShadowPolicy());
+        }
+        clusterAsset->setHostCacheFillAllowed(!clusterMaterials||!clusterMaterials->primaryDetailPending());
+        auto shader=shader_indice_table.find(std::make_tuple(std::string(zeno::cluster::MaterialShaderName),ShaderMark::Mesh));
+        const auto index=shader==shader_indice_table.end()?
+            shader_indice_table.at(std::make_tuple(std::string(""),ShaderMark::Mesh)):shader->second;
+        const float projection=params.physical_camera_panorama_camera?float(params.height)/3.14159265358979323846f:
+            float(params.height)*params.cam.focal_length/std::max(params.cam.height,0.001f);
+        const float right[]{params.cam.right.x,params.cam.right.y,params.cam.right.z};
+        const float up[]{params.cam.up.x,params.cam.up.y,params.cam.up.z};
+        const float forward[]{params.cam.front.x,params.cam.front.y,params.cam.front.z};
+        // Extra detail from a lens narrower than 60 degrees follows the image.
+        // Periphery keeps the existing wide-lens metric, including secondary rays.
+        const float peripheralProjection=float(params.height)*0.866025404f;
+        const auto zoom=params.physical_camera_panorama_camera?zeno::cluster::makePanoramaView(up,float(params.width),float(params.height),
+                params.physical_camera_panorama_vr180?params.physical_camera_pupillary_distance*.5f:0.f):
+            projection<=peripheralProjection ? zeno::cluster::ZoomView{} : zeno::cluster::makeZoomView(right,up,forward,
+            params.cam.width/(2.f*params.cam.focal_length),params.cam.height/(2.f*params.cam.focal_length),
+            peripheralProjection,params.cam.horizontal_shift,params.cam.vertical_shift);
+        if (const char* timing = std::getenv("ZENO_OPTIX_RENDER_TIMING"); timing && timing[0] == '1')
+            zeno::log_info("CLAS view: eye={},{},{}, projection={}",
+                params.cam.eye.x, params.cam.eye.y, params.cam.eye.z, projection);
+        zeno::cluster::LodCamera base{{params.cam.eye.x,params.cam.eye.y,params.cam.eye.z},projection,zoom};
+        std::vector<zeno::cluster::LodCamera> views;views.reserve(clusterPlacements.size());
+        for(const auto& world:clusterPlacements)views.push_back(cameraInAsset(world,base));
+        const auto& primary=views.front();
+        const bool changed=clusterAsset->update(OptixUtil::context,index,
+            {primary.eye[0],primary.eye[1],primary.eye[2]},primary.projection,interactive,primary.zoom,control,
+            views.size()>1?views:std::vector<zeno::cluster::LodCamera>{});
+        publishGeometry(clusterObjectName,clusterAsset->handle(),clusterAsset->stats().sceneVersion,2,0,clusterAsset->publishedInstances());
+        clusterRootDirty|=changed;return changed;
+    }
+    static zeno::cluster::LodCamera cameraInAsset(const m3r4c& world,const zeno::cluster::LodCamera& base) {
+        if(world==IdentityMatrix)return base;
+        const auto inverse=zeno::mega::inverse(world);
+        auto camera=base;const auto eye=zeno::mega::point(inverse,{base.eye[0],base.eye[1],base.eye[2]});
+        std::copy(eye.begin(),eye.end(),camera.eye);
+        const auto norm=[](const m3r4c& m) {
+            float largest=0;
+            for(unsigned i=0;i<3;++i) {
+                float row=0;for(unsigned j=0;j<3;++j) {
+                    float value=0;for(unsigned k=0;k<3;++k)value+=m[k*4+i]*m[k*4+j];
+                    row+=std::abs(value);
+                }
+                largest=std::max(largest,row);
+            }
+            return std::sqrt(largest);
+        };
+        const float inverseScale=norm(inverse),condition=std::max(1.f,norm(world)*inverseScale);
+        camera.projection*=condition;
+        if(base.zoom.panoramaVertical>0.f) {
+            float length2=0;
+            for(unsigned i=0;i<3;++i) {
+                camera.zoom.panoramaUp[i]=0;
+                for(unsigned j=0;j<3;++j)camera.zoom.panoramaUp[i]+=inverse[i*4+j]*base.zoom.panoramaUp[j];
+                length2+=camera.zoom.panoramaUp[i]*camera.zoom.panoramaUp[i];
+            }
+            for(float& v:camera.zoom.panoramaUp)v/=std::sqrt(length2);
+            camera.zoom.panoramaVertical*=condition*condition;camera.zoom.panoramaHorizontal*=condition*condition;
+            camera.zoom.stereoRadius*=inverseScale;
+        } else if(condition>1.0001f) {
+            // A conservative omnidirectional metric avoids under-refinement
+            // when a nonuniform parent transform distorts the viewing cone.
+            camera.zoom={};
+        } else if(base.zoom.peripheralProjection>0.f) {
+            for(unsigned p=0;p<4;++p) {
+                float length2=0;
+                for(unsigned i=0;i<3;++i) {
+                    camera.zoom.planes[p][i]=0;
+                    for(unsigned j=0;j<3;++j)camera.zoom.planes[p][i]+=world[j*4+i]*base.zoom.planes[p][j];
+                    length2+=camera.zoom.planes[p][i]*camera.zoom.planes[p][i];
+                }
+                for(float& v:camera.zoom.planes[p])v/=std::sqrt(length2);
+            }
+        }
+        return camera;
+    }
     uint32_t frameid;
     phmap::parallel_flat_hash_map_m<std::string, std::pair<glm::vec3, glm::vec3>> mesh_bbox;
     phmap::parallel_flat_hash_map_m<std::string, std::vector<glm::mat4>> glm_matrix_map;
     phmap::parallel_node_hash_map_m<std::string, std::shared_ptr<VolumeWrapper>> _vdb_grids_cached;
 
+    bool shaderIndexMatches(const shader_key_t& key,size_t index) const {
+        const auto current=shader_indice_table.find(key);
+        return current!=shader_indice_table.end() && current->second==index;
+    }
     inline void load_shader_indice_table(std::unordered_map<shader_key_t, uint16_t, ByShaderKey> &table) {
         const bool unchanged = table.size() == shader_indice_table.size()
             && std::all_of(table.begin(), table.end(), [&](const auto& item) {
@@ -173,17 +529,39 @@ public:
     }
 
     inline void load_matrix_list(std::string key, std::vector<m3r4c>& matrix_list, std::vector<int> instance_ids) {
-        matrix_map[key] = std::move(matrix_list);
-        matrix_dirty.insert(key);
-        if (!instance_ids.empty()) {
-            instance_ids_map[key] = std::move(instance_ids);
-        } else {
-            // Frame data may stop supplying custom IDs. Do not retain a
-            // shorter vector from an earlier frame and index through it while
-            // rebuilding the IAS.
-            instance_ids_map.erase(key);
+        const std::lock_guard<std::mutex> lock(registrationMutex());
+        pendingMatrices[std::move(key)]={std::move(matrix_list),std::move(instance_ids)};
+    }
+
+    // Owner-thread matrix input; no temporary graphic or primitive clone.
+    inline bool load_matrix_primitive(const std::string& key, const zeno::PrimitiveObject* prim) {
+        const size_t count = prim->verts.size() / 4;
+        const auto old = matrix_map.find(key);
+        const auto ids = instance_ids_map.find(key);
+        const auto* data = reinterpret_cast<const float*>(prim->verts.data());
+        const bool sameIds = prim->loops.values.empty() ? ids == instance_ids_map.end() :
+            ids != instance_ids_map.end() && ids->second == prim->loops.values;
+        if (old != matrix_map.end() && old->second.size() == count && sameIds &&
+            (!count || std::memcmp(old->second.data(), data, count * sizeof(m3r4c)) == 0)) return false;
+        auto& matrices = matrix_map[key];matrices.resize(count);
+        if (count) std::memcpy(matrices.data(), data, count * sizeof(m3r4c));
+        if (prim->loops.values.empty()) instance_ids_map.erase(key);
+        else instance_ids_map[key] = prim->loops.values;
+        if (count) {
+            auto& ui = glm_matrix_map[key];ui.resize(count);
+            const auto* prepared=dynamic_cast<const zeno::PreparedMatrix*>(prim);
+            const bool ready=prepared && prepared->storage && prepared->offset+count<=prepared->storage->transforms.size() &&
+                std::memcmp(data,prepared->storage->transforms.data()+prepared->offset,count*sizeof(m3r4c))==0;
+            if(ready)std::copy_n(prepared->storage->uiTransforms.data()+prepared->offset,count,ui.data());
+            else for (size_t i=0;i<count;++i) {
+                ui[i] = glm::mat4(1.0f);
+                for (size_t row=0;row<3;++row)for(size_t col=0;col<4;++col)
+                    ui[i][col][row] = data[i*12+row*4+col];
+            }
         }
-    }    
+        matrix_dirty.insert(key);placementsDirty=true;
+        return true;
+    }
 
     std::unordered_map<uint64_t, std::string> gas_to_obj_id;
     std::unordered_map<uint64_t, std::string> dc_index_to_mat;
@@ -197,21 +575,44 @@ public:
     std::vector<std::string> cur_link;
 
     inline void preload_scene(const std::string& jsonString) {
-        if (sceneJsonSource && *sceneJsonSource == jsonString) return;
+        const std::lock_guard<std::mutex> lock(registrationMutex());
+        pendingSceneSource=jsonString;
+    }
 
-        try {
-            auto nextScene = nlohmann::json::parse(jsonString);
-            sceneJsonSource = jsonString;
-            if (nextScene == sceneJson) return;
-
-            sceneJson = std::move(nextScene);
-            rebuildDynamicMatrixDependencies();
-            candidateBindingsDirty = true;
-            sceneGraphDirty = true;
+    struct RegistrationChanges {bool scene=false, bindings=false, matrices=false;};
+    RegistrationChanges finalizeSceneRegistration() {
+        RegistrationChanges changes;
+        // Graphic construction finishes before this publication boundary.
+        // Intermediate empty descriptors must not invalidate the retained AS.
+        const std::lock_guard<std::mutex> lock(registrationMutex());
+        if(pendingSceneSource) {
+            auto source=std::move(*pendingSceneSource);pendingSceneSource.reset();
+            if(!sceneJsonSource || *sceneJsonSource!=source)try {
+                auto next=nlohmann::json::parse(source);
+                if(next!=sceneJson) {
+                    changes.scene=true;
+                    const auto previous=sceneJson.find(brikey), incoming=next.find(brikey);
+                    changes.bindings=(previous==sceneJson.end())!=(incoming==next.end()) ||
+                        (previous!=sceneJson.end() && incoming!=next.end() && *previous!=*incoming);
+                    zeno::scene::Dependencies dependencies;dependencies.compile(next);
+                    sceneJson=std::move(next);sceneDependencies=std::move(dependencies);
+                    refreshMutableGroups();placementsDirty=true;
+                    candidateBindingsDirty=true;sceneGraphDirty=true;
+                }
+                sceneJsonSource=std::move(source);
+            }catch(const std::exception& error){zeno::log_error("Invalid render scene: {}",error.what());}
         }
-        catch (...) {
-            zeno::log_error("Can not parse json in preload_scene");
+        for(auto& [key,next]:pendingMatrices) {
+            const auto previous=matrix_map.find(key);const auto ids=instance_ids_map.find(key);
+            if(previous!=matrix_map.end() && previous->second==next.matrices &&
+                (next.ids.empty()?ids==instance_ids_map.end():ids!=instance_ids_map.end() && ids->second==next.ids))continue;
+            matrix_map[key]=std::move(next.matrices);
+            if(next.ids.empty())instance_ids_map.erase(key);else instance_ids_map[key]=std::move(next.ids);
+            matrix_dirty.insert(key);placementsDirty=true;changes.matrices=true;
         }
+        pendingMatrices.clear();
+        if(changes.scene || changes.matrices)dlssSceneChanged=true;
+        return changes;
     }
 
     inline void updateGeoType(const std::string& key, ShaderMark mark) {
@@ -246,7 +647,7 @@ public:
             if (shader_index >= OptixUtil::rtMaterialShaders.size()) { continue; }
 
             const auto& shader_ref = OptixUtil::rtMaterialShaders[shader_index];
-    
+
             if ( shader_ref.vbds.size() > 0 ) {
 
                 volmats.insert(shader_index);
@@ -259,13 +660,13 @@ public:
 
                 auto vdb_ptr = _vdb_grids_cached.at(vdb_key);
                 if (vdb_ptr->dirty == false) continue;
-                
+
                 continue;
 
                 auto ibox = vdb_ptr->grids.front()->indexedBox();
 
-                auto imax = glm::vec3(ibox.max().x(), ibox.max().y(), ibox.max().z()); 
-                auto imin = glm::vec3(ibox.min().x(), ibox.min().y(), ibox.min().z()); 
+                auto imax = glm::vec3(ibox.max().x(), ibox.max().y(), ibox.max().z());
+                auto imin = glm::vec3(ibox.min().x(), ibox.min().y(), ibox.min().z());
 
                 auto diff = imax + 1.0f - imin;
                 auto center = imin + diff / 2.0f;
@@ -377,15 +778,36 @@ public:
 
     xinxinoptix::DlssSceneMotion dlssMotion;
     bool dlssSceneChanged{true};
+    bool dlssMotionTracking=false;
+    bool enableDlssMotion(bool enabled) {
+        if(enabled==dlssMotionTracking)return false;
+        dlssMotionTracking=enabled;dlssSceneChanged=true;
+        if(!enabled) {
+            dlssDirectMotion.reset();dlssMotion.clear();
+        }
+        // The RR tree alone is traced while tracking is enabled. Keep the old
+        // AS outputs as source identities, but retire their unused workspaces.
+        // On either toggle, revisit folded ancestors as well as actual IASs.
+        for(auto* cache:{&nodeCacheStatic,&nodeCache})
+            for(auto& [_,node]:*cache)if(node) {
+                node->valid=false;
+                if(enabled && node->handle && node->buffer.handle) {
+                    node->gpuDirty=true;
+                    node->buildWorkspace.instances.reset();node->buildWorkspace.temp.reset();
+                }
+            }
+        rootBoundsDirty=true;
+        return true;
+    }
     bool prepareDlssMotion(const CameraInfo &camera, DlssLaunchParameters &launch);
+    void setStreamedMotionRoot(const std::string& name,uint64_t handle,const m3r4c& transform) {
+        if(!dlssMotionTracking)return;
+        if(dlssDirectMotion && dlssDirectMotion->source==name && dlssDirectMotion->gas==handle && dlssDirectMotion->transform==transform)return;
+        dlssDirectMotion=DirectMotionRoot{name,handle,transform};
+        dlssSceneChanged=true;
+    }
 
 private:
-    struct TreeLookPolicy {
-        bool collapseSingleChild{};
-        bool allowUpdate{};
-        bool preferFastBuild{};
-    };
-
     static m3r4c composeAffine(const m3r4c& parent, const m3r4c& local) {
         m3r4c result{};
         for (int row = 0; row < 3; ++row) {
@@ -403,15 +825,25 @@ private:
         return result;
     }
 
+    static uint64_t motionIdentity(uint64_t parent, uint64_t child) {
+        return (parent ^ (child + 0x9e3779b97f4a7c15ull + (parent<<6) + (parent>>2)));
+    }
+    static uint64_t motionIdentity(const std::string& name) {
+        uint64_t result=14695981039346656037ull;
+        for(unsigned char c:name)result=(result^c)*1099511628211ull;
+        return result;
+    }
+
     static void appendInstance(InstanceCollector& collector, OptixTraversableHandle handle, const m3r4c& transform,
-                               uint32_t instance_id, uint32_t sbt_offset = 0, uint8_t visibility_mask = EverythingMask) {
+                               uint32_t instance_id, uint32_t sbt_offset = 0, uint8_t visibility_mask = EverythingMask,uint64_t placementId=0) {
+        if(!zeno::mega::visible(transform))return;
         OptixInstance instance{};
         memcpy(instance.transform, transform.data(), sizeof(float) * 12);
         instance.instanceId = instance_id;
         instance.sbtOffset = sbt_offset;
         instance.visibilityMask = visibility_mask;
         instance.traversableHandle = handle;
-        collector.append(instance);
+        collector.append(instance,placementId);
     }
 
     template <class Visitor>
@@ -420,6 +852,8 @@ private:
             const auto& item_key = item.key();
             const auto& matrix_keys = item.value();
             const auto candidate_it = candidates.find(item_key);
+            const auto childIdentity=motionIdentity(item_key);
+            auto matrixIdentity=motionIdentity(childIdentity,0);
 
             glm::mat4 geometry_transform(1.0f);
             const bool has_geometry_transform =
@@ -433,6 +867,8 @@ private:
             }
 
             auto visitMatrix = [&](const m3r4c& matrix, size_t matrix_index, const std::vector<int>* instance_ids, const std::string& matrix_key) {
+                // Independent of visibility and of other children's array sizes.
+                const auto placementId=motionIdentity(matrixIdentity,matrix_index+1);
                 const bool has_custom_id = instance_ids != nullptr && matrix_index < instance_ids->size();
                 const uint32_t instance_id = has_custom_id? static_cast<uint32_t>((*instance_ids)[matrix_index]) : 0u;
 
@@ -443,7 +879,9 @@ private:
                     matrix_with_geometry = geometry_transform * matrix_with_geometry;
                     memcpy(local_transform.data(), glm::value_ptr(matrix_with_geometry), sizeof(float) * 12);
                 }
-                if constexpr (std::is_invocable_v<Visitor, const std::string&, const m3r4c&, uint32_t, const std::string&>) {
+                if constexpr (std::is_invocable_v<Visitor, const std::string&, const m3r4c&, uint32_t, uint64_t>) {
+                    visit(item_key,local_transform,instance_id,placementId);
+                } else if constexpr (std::is_invocable_v<Visitor, const std::string&, const m3r4c&, uint32_t, const std::string&>) {
                     const auto identity = matrix_key + ":" + std::to_string(matrix_index) + ":" + std::to_string(instance_id);
                     visit(item_key, local_transform, instance_id, identity);
                 } else visit(item_key, local_transform, instance_id);
@@ -457,6 +895,9 @@ private:
 
             for (const auto& matrix_key_json : matrix_keys.items()) {
                 const auto& matrix_key = matrix_key_json.value().get_ref<const std::string&>();
+                // Repeated references to the same matrix array are still
+                // separate placements under this parent.
+                matrixIdentity=motionIdentity(childIdentity,motionIdentity(motionIdentity(matrix_key),motionIdentity(matrix_key_json.key())));
                 const auto matrix_it = matrix_map.find(matrix_key);
                 if (matrix_it == matrix_map.end()) continue;
                 const auto& matrix_list = matrix_it->second;
@@ -470,73 +911,11 @@ private:
         }
     }
 
-    void rebuildDynamicMatrixDependencies() {
-        dynamicMatrixDependencies.clear();
-
-        const auto groups_it = sceneJson.find("DynamicRenderGroups");
-        if (groups_it == sceneJson.end() || !groups_it->is_object()) return;
-        const auto& groups = *groups_it;
-
-        std::unordered_map<std::string, std::vector<std::string>> parents;
-        std::unordered_map<std::string, std::unordered_set<std::string>> direct_dependencies;
-
-        for (const auto& group : groups.items()) {
-            if (!group.value().is_object()) continue;
-            for (const auto& child : group.value().items()) {
-                if (groups.contains(child.key())) {
-                    parents[child.key()].push_back(group.key());
-                }
-                for (const auto& matrix : child.value().items()) {
-                    if (!matrix.value().is_string()) continue;
-                    const auto& matrix_key = matrix.value().get_ref<const std::string&>();
-                    direct_dependencies[matrix_key].insert(group.key());
-                }
-            }
-        }
-
-        for (auto& [matrix_key, direct] : direct_dependencies) {
-            std::unordered_set<std::string> dependencies = std::move(direct);
-            std::vector<std::string> pending(dependencies.begin(), dependencies.end());
-            while (!pending.empty()) {
-                auto group_name = std::move(pending.back());
-                pending.pop_back();
-
-                const auto parent_it = parents.find(group_name);
-                if (parent_it == parents.end()) continue;
-                for (const auto& parent : parent_it->second) {
-                    if (dependencies.insert(parent).second) {
-                        pending.push_back(parent);
-                    }
-                }
-            }
-
-            auto& cached = dynamicMatrixDependencies[matrix_key];
-            cached.reserve(dependencies.size());
-            for (const auto& group_name : dependencies) {
-                cached.push_back(group_name);
-            }
-        }
-    }
-
-    void invalidateDynamicMatrixDependencies() {
-        for (const auto& matrix_key : matrix_dirty) {
-            const auto dependency_it = dynamicMatrixDependencies.find(matrix_key);
-            if (dependency_it == dynamicMatrixDependencies.end()) continue;
-
-            for (const auto& group_name : dependency_it->second) {
-                const auto node_it = nodeCache.find(group_name);
-                if (node_it != nodeCache.end() && node_it->second) {
-                    node_it->second->frame = UINT32_MAX;
-                }
-            }
-        }
-    }
-
     void refreshCandidateBindings(const std::unordered_set<std::string>& geometry_dirty, std::unordered_set<std::string>& candidate_dirty) {
         const auto& bri = sceneJson[brikey];
 
         for (auto candidate_it = candidates.begin(); candidate_it != candidates.end();) {
-            if (!bri.contains(candidate_it->first)) {
+            if (!bri.contains(candidate_it->first) || isStreamedBinding(candidate_it->first)) {
                 candidate_dirty.insert(candidate_it->first);
                 candidate_it = candidates.erase(candidate_it);
             } else {
@@ -548,6 +927,7 @@ private:
         for (auto it = bri.begin(); it != bri.end(); ++it) {
             const auto& candidate_name = it.key();
             const auto& geometry_name = it.value()["Geom"].get_ref<const std::string&>();
+            if(isStreamedGeometry(geometry_name))continue;
 
             cleanTasks.erase(geometry_name);
 
@@ -621,312 +1001,223 @@ private:
 
 public:
 
-    inline void make_scene(OptixDeviceContext& context, float3 cam, bool camera_only) {
-        if (!matrix_dirty.empty() || sceneGraphDirty || candidateBindingsDirty || !dirtyTasks.empty())
-            dlssSceneChanged = true;
-
-        this->cameraPos = cam;
-        if (lightIasDirty) {
-            prepare_light_ias(context);
-            lightIasDirty = false;
+    // Retained group nodes stay in scene coordinates. Only the root carries
+    // the floating-origin camera translation.
+    uint8_t emitSceneNode(OptixDeviceContext& context,const std::string& key,Json& groups,
+                         std::unordered_map<std::string,std::shared_ptr<SceneNode>>& cache,
+                         InstanceCollector& destination,const m3r4c& transform,uint32_t instanceId,bool isStatic,uint64_t placementId) {
+        if(sceneJson.contains(brikey) && sceneJson.at(brikey).contains(key)) {
+            const auto name=sceneJson.at(brikey).at(key).value("Geom",std::string{});
+            const auto source=streamedGeometry.find(name);
+            if(source!=streamedGeometry.end()) {
+                if(!source->second.handle)return 0;
+                appendInstance(destination,source->second.handle,transform,instanceId,0,EverythingMask,placementId);
+                return source->second.depth;
+            }
+            if(isStreamedGeometry(name))return 0; // Its first complete publication is not ready.
         }
-        auto gather = [&]() {
-            
-            auto CameraSapceMatrix = IdentityMatrix;
-            CameraSapceMatrix[3] -= cam.x;
-            CameraSapceMatrix[7] -= cam.y;
-            CameraSapceMatrix[11] -= cam.z;
-
-            std::vector<OptixInstance> instanced {};
-            instanced.reserve(3);
-
-            OptixInstance opi {};
-            memcpy(opi.transform, CameraSapceMatrix.data(), sizeof(float)*12);
-
-            if (lightsWrapper.lightIasHandle != 0u) {
-                opi.instanceId = 0;
-                opi.visibilityMask = LightMatMask;
-                opi.traversableHandle = lightsWrapper.lightIasHandle;
-                instanced.push_back(opi);
-
-                maxNodeDepth = max(maxNodeDepth, 3);
-            }
-
-            if (staticRenderGroup != 0u) {
-                opi.instanceId = 1;
-                opi.visibilityMask = EverythingMask;
-                opi.traversableHandle = staticRenderGroup;
-                instanced.push_back(opi);
-            }
-            if (dynamicRenderGroup != 0u) {
-                opi.instanceId = 2;
-                opi.visibilityMask = EverythingMask;
-                opi.traversableHandle = dynamicRenderGroup;
-                memcpy(opi.transform, IdentityMatrix.data(), sizeof(float)*12);
-                instanced.push_back(opi);
-            }
-
-            const bool same_children = rootLightChild == lightsWrapper.lightIasHandle
-                                && rootStaticChild == staticRenderGroup
-                                && rootDynamicChild == dynamicRenderGroup;
-            xinxinoptix::buildIAS(context, instanced, this->rootNode, same_children, true);
-            rootLightChild = lightsWrapper.lightIasHandle;
-            rootStaticChild = staticRenderGroup;
-            rootDynamicChild = dynamicRenderGroup;
-        };
-
-        if (camera_only || !sceneJson.contains(brikey)) {
-            if (!nodeCache.empty())
-                dynamicRenderGroup = groupTask("DynamicRenderGroups", "DynamicEntries", true, nodeCache, true);
-            gather();
-            return;
+        const auto candidate=candidates.find(key);
+        if(candidate!=candidates.end()) {
+            const auto& c=candidate->second;if(!c.handle)return 0;
+            appendInstance(destination,c.handle,transform,instanceId,c.sbt,c.vmask,placementId);return 1;
         }
+        const auto group=groups.find(key);
+        if(group==groups.end())return 0;
+        auto& node=cache[key];if(!node)node=std::make_shared<SceneNode>();
+        if(!node->valid)buildSceneGroup(context,key,*group,groups,cache,*node,isStatic);
+        if(!node->depth)return 0;
+        if(node->singleChild) {
+            auto instance=*node->singleChild;m3r4c local;
+            memcpy(local.data(),instance.transform,sizeof(instance.transform));
+            const auto world=composeAffine(transform,local);
+            memcpy(instance.transform,world.data(),sizeof(instance.transform));
+            if(zeno::mega::visible(world))destination.append(instance,motionIdentity(placementId,node->singleChildPlacementId));
+        } else appendInstance(destination,node->handle,transform,instanceId,0,EverythingMask,placementId);
+        return node->depth;
+    }
 
-        dynamicRenderGroup = 0;
-        //nodeCache = {};
+    void buildSceneGroup(OptixDeviceContext& context,const std::string& key,const Json& children,Json& groups,
+                         std::unordered_map<std::string,std::shared_ptr<SceneNode>>& cache,SceneNode& node,bool isStatic) {
+        InstanceCollector collector(node);uint8_t childDepth=0;
+        forEachGroupChildInstance(children,collector,[&](const std::string& child,const m3r4c& matrix,uint32_t id,uint64_t placementId) {
+            childDepth=std::max(childDepth,emitSceneNode(context,child,groups,cache,collector,matrix,id,isStatic,placementId));
+        });
+        node.singleChild.reset();
+        if(collapseDynamicSingleChildIAS && node.hostInstances.size()==1) {
+            node.singleChild=node.hostInstances.front();node.singleChildPlacementId=node.hostPlacementIds.front();node.depth=childDepth;++node.revision;
+        } else if(skipFusedRootBuild && &node==fusedRootGroup) {
+            // This local instance layout is copied into root with its outer
+            // transform. Keep its world-space GPU cache lazy until it is needed
+            // as an actual child again (for example, after adding a root light).
+            node.gpuDirty=true;node.depth=node.hostInstances.empty()?0:childDepth+1;++node.revision;
+        } else if(dlssMotionTracking && node.handle && node.buffer.handle) {
+            // Retain its old AS as a stable source identity. The RR specializer
+            // builds the current native input once, including unique leaf IDs.
+            // Its history reads this host input, rather than stale GPU input.
+            node.gpuDirty=true;
+            node.buildWorkspace.instances.reset();node.buildWorkspace.temp.reset();
+            node.depth=node.hostInstances.empty()?0:childDepth+1;++node.revision;
+        } else {
+            // Logical static placement does not imply immutable acceleration
+            // bounds. Streamed descendants make their ancestors updateable.
+            // A changed authored-static parent is promoted once. Retain its
+            // update capability even after a streamed child is removed.
+            const auto policy=xinxinoptix::sceneIASPolicy(isStatic,mutableGroups.count({isStatic,key})!=0,node.buildFlags,node.count!=0);
+            const bool mutableAS=policy.updateable;
+            const auto previousHandle=node.handle;
+            xinxinoptix::buildIAS(context,node.hostInstances,node,mutableAS && !node.gpuDirty && collector.canUpdate(),false,!mutableAS);
+            node.gpuDirty=false;
+            if(previousHandle!=node.handle)ownedGroupHandles.erase(previousHandle);
+            if(node.handle && !ownedGroupHandles.count(node.handle))ownedGroupHandles.emplace(node.handle,OwnedGroup{&node,key,isStatic});
+            node.depth=node.hostInstances.empty()?0:childDepth+1;
+        }
+        collector.commit();node.frame=frameid;node.valid=true;
+    }
 
-        // A child GAS UPDATE keeps its traversable handle, but OptiX still
-        // requires every ancestor IAS to be updated or rebuilt. Preserve the
-        // dirty task keys through the existing candidate pass so dependency
-        // invalidation does not depend on the opaque handle changing.
-        std::unordered_set<std::string> geometry_dirty;
-        geometry_dirty.reserve(dirtyTasks.size());
-        if (!dirtyTasks.empty()) {
-            
-            for(auto& [key, task] : dirtyTasks) {
-                geometry_dirty.insert(key);
-                auto handle = task(context);
-                gas_handles[key] = handle;
-                gas_to_obj_id[handle] = key;
+    uint64_t sceneGroup(OptixDeviceContext& context,bool isStatic) {
+        const std::string category=isStatic?"StaticRenderGroups":"DynamicRenderGroups";
+        const std::string entries=isStatic?"StaticEntries":"DynamicEntries";
+        auto& rootInstance=isStatic?staticRootInstance:dynamicRootInstance;
+        rootInstance.reset();
+        if(!sceneJson.contains(category) || !sceneJson.contains(entries))return 0;
+        auto& cache=isStatic?nodeCacheStatic:nodeCache;
+        auto& top=cache[category];if(!top)top=std::make_shared<SceneNode>();
+        if(!top->valid)
+            buildSceneGroup(context,category,sceneJson.at(entries),sceneJson.at(category),cache,*top,isStatic);
+        if(!top->depth)return 0;
+        rootInstance=top->singleChild;
+        return rootInstance?rootInstance->traversableHandle:top->handle;
+    }
+
+    inline void make_scene(OptixDeviceContext& context,float3 cam,bool camera_only) {
+        if(dlssDirectMotion){dlssDirectMotion.reset();dlssSceneChanged=true;}
+        if(!matrix_dirty.empty() || sceneGraphDirty || candidateBindingsDirty || !dirtyTasks.empty())
+            dlssSceneChanged=true;
+        finalizeSceneRegistration();
+        cameraPos=cam;
+        if(lightIasDirty) {prepare_light_ias(context);lightIasDirty=false;rootBoundsDirty=true;}
+        if(!camera_only && sceneJson.contains(brikey)) {
+            std::unordered_set<std::string> geometryDirty,candidateDirty;
+            for(auto& [key,task]:dirtyTasks) {
+                geometryDirty.insert(key);const auto handle=task(context);
+                gas_handles[key]=handle;gas_to_obj_id[handle]=key;
             }
             dirtyTasks.clear();
-        }
-        if (!dirtyTextures.empty()) {
-            for (auto& key : dirtyTextures) {
-                auto& ref = OptixUtil::tex_lut.at(key);
-                if (ref.use_count()==1) {
-                    OptixUtil::removeTexture(key);
-                }
+            for(const auto& key:dirtyTextures) {
+                const auto& texture=OptixUtil::tex_lut.at(key);
+                if(texture.use_count()==1)OptixUtil::removeTexture(key);
             }
             dirtyTextures.clear();
-        }
-
-        std::unordered_set<std::string> candidate_dirty;
-        if (candidateBindingsDirty || !geometry_dirty.empty() || !cleanTasks.empty()) {
-            refreshCandidateBindings(geometry_dirty, candidate_dirty);
-        }
-
-        if (!cleanTasks.empty()) {
-            for (auto& [k, task] : cleanTasks) {
-                task(k);
-                gas_handles.erase(k);
-            }
+            if(candidateBindingsDirty || !geometryDirty.empty() || !cleanTasks.empty())
+                refreshCandidateBindings(geometryDirty,candidateDirty);
+            for(auto& [key,task]:cleanTasks){task(key);gas_handles.erase(key);}
             cleanTasks.clear();
+            for(const auto& key:candidateDirty)sceneDependencies.bindingChanged(key);
         }
-
-        if (sceneGraphDirty) {
-            for (auto& [_, node] : nodeCache) {
-                if (node) node->frame = UINT32_MAX;
-            }
-            for (auto& [_, node] : nodeCacheStatic) {
-                if (node) node->frame = UINT32_MAX;
-            }
-            staticRenderGroup = 0;
-            sceneGraphDirty = false;
+        const unsigned categories=unsigned(sceneJson.contains("StaticEntries") && !sceneJson.at("StaticEntries").empty())+
+            unsigned(sceneJson.contains("DynamicEntries") && !sceneJson.at("DynamicEntries").empty());
+        const bool canFuseRoot=collapseDynamicSingleChildIAS && !lightsWrapper.lightIasHandle && categories==1 &&
+            std::none_of(streamedGeometry.begin(),streamedGeometry.end(),[&](const auto& item){return item.second.handle && !streamedGeometryInScene(item.first);});
+        // A topology/visibility/matrix edit can change which group supplies the
+        // root. Make every lazy GPU cache current before changing that plan.
+        skipFusedRootBuild=canFuseRoot && fusedRootGroup && !sceneGraphDirty && matrix_dirty.empty() &&
+            candidates.empty() && !sourceTopologyDirty;
+        if(!skipFusedRootBuild && fusedRootGroup && fusedRootGroup->gpuDirty)
+            sceneDependencies.groupChanged(fusedRootName,fusedRootStatic);
+        if(sceneGraphDirty) {
+            fusedRootGroup=nullptr;
+            // Structural edits are rare. Resource/matrix changes below only
+            // touch their reverse dependencies, including shared ancestors.
+            for(auto* cache:{&nodeCache,&nodeCacheStatic})
+                for(auto& [_,node]:*cache)if(node)node->valid=false;
+            sceneGraphDirty=false;rootBoundsDirty=true;
         }
-
-        std::function<bool(const std::string&, nlohmann::json&, decltype(nodeCache)&)> dirtyCheck;
-
-        dirtyCheck = [&](const std::string& key, nlohmann::json& renderGroup, decltype(nodeCache)& nodeCache) -> bool {
-
-            auto& node = nodeCache[key];
-            if (nullptr == node) {
-                //return false;
-                node = std::make_shared<SceneNode>();
-            }
-
-            auto find_obj = renderGroup.find(key);
-            if (find_obj == renderGroup.end()) {
-                return candidate_dirty.count(key)>0 || candidates.count(key)==0;
-            }
-            auto& ref = *find_obj;
-
-            bool dirty = false;
-            for (auto& item : ref.items()) {
-                auto& item_key = item.key();
-                bool check = dirtyCheck(item_key, renderGroup, nodeCache);
-                dirty |= check;
-
-                auto& matrix_keys = item.value();
-                for (auto& matrix_key : matrix_keys.items()) {
-                    const auto& matrix_name = matrix_key.value().get_ref<const std::string&>();
-                    if (matrix_dirty.contains(matrix_name)) {
-                        dirty |= true; break;
-                    }
-                }
-            }
-            if (dirty) {
-                node->frame = UINT32_MAX;
-            }
-            return dirty;
-        };
-
-        auto dirtyGroup = [&](std::string_view group_key, std::string_view entry_key, decltype(nodeCache)& nodeCache) 
-        {
-            if (!sceneJson.contains(group_key)) return false;
-            if (!sceneJson.contains(entry_key)) return false;
-
-            auto& rg = sceneJson[group_key];
-            auto& entrys = sceneJson[entry_key];
-
-            bool dirty = false;
-            for (const auto& kv : entrys.items()) {
-                dirty |= dirtyCheck(kv.key(), rg, nodeCache);
-            }
-            return dirty;
-        };
-
-        if (!matrix_dirty.empty() || !candidate_dirty.empty()) {
-            if (candidate_dirty.empty()) {
-                invalidateDynamicMatrixDependencies();
-            } else {
-                // Candidate/GAS changes are rare and can affect topology, so
-                // retain the recursive dependency check for that general case.
-                dirtyGroup("DynamicRenderGroups", "DynamicEntries", nodeCache);
-            }
-            if (collapseDynamicSingleChildIAS && !candidate_dirty.empty()) {
-                // Candidate changes can alter the collapsed topology itself.
-                for (auto& [_, node] : nodeCache) {
-                    if (node) node->frame = UINT32_MAX;
-                }
-            }
-            if (!candidate_dirty.empty() && dirtyGroup("StaticRenderGroups", "StaticEntries", nodeCacheStatic)) {
-                staticRenderGroup = 0;
-            }
-            matrix_dirty.clear();
+        for(const auto& key:matrix_dirty)sceneDependencies.matrixChanged(key);
+        matrix_dirty.clear();
+        for(const auto& group:sceneDependencies.takeDirty()) {
+            auto& cache=group.isStatic?nodeCacheStatic:nodeCache;
+            const auto node=cache.find(group.name);
+            if(node!=cache.end() && node->second)node->second->valid=false;
+            rootBoundsDirty=true;
         }
-        
-        // Emit obj_key into destination and return its traversable depth.
-        // Unary groups emit their descendants directly; other groups append a
-        // cached or newly built IAS instance.
-        treeLook = [this, &context](const std::string& obj_key, nlohmann::json& renderGroup, decltype(nodeCache)& nodeCache,
-                                   InstanceCollector& destination, const m3r4c& transform, const uint32_t instance_id, const TreeLookPolicy& policy) -> uint
-        {
-            const auto candidate_it = candidates.find(obj_key);
-            if (candidate_it != candidates.end()) {
-                const auto& candidate = candidate_it->second;
-                if (candidate.handle == 0) return 0;
-                appendInstance(destination, candidate.handle, transform, instance_id, candidate.sbt, candidate.vmask);
-                return 1;
-            }
-
-            const auto group_it = renderGroup.find(obj_key);
-            if (group_it == renderGroup.end() || group_it->empty()) return 0;
-
-            if (group_it->size() == 1 && policy.collapseSingleChild) {
-
-                uint8_t max_depth = 0;
-                // One child key can still expand to many matrix instances.
-                forEachGroupChildInstance(*group_it, destination, [&](const std::string& item_key, const m3r4c& local_transform, uint32_t child_instance_id) {
-                    auto tmp_matrix = composeAffine(transform, local_transform);
-                    auto test_depth = treeLook(item_key, renderGroup, nodeCache, destination, tmp_matrix, child_instance_id, policy);
-                    max_depth = max(max_depth, test_depth);
-                });
-                return max_depth;
-            }
-
-            auto& node = nodeCache[obj_key];
-            if (nullptr == node) {
-                node = std::make_shared<SceneNode>();
-            } else if (node->frame != UINT32_MAX && node->handle != 0) {
-                appendInstance(destination, node->handle, transform, instance_id);
-                return node->depth;
-            }
-
-            InstanceCollector collector(*node);
-            uint8_t child_depth = 0;
-            forEachGroupChildInstance(*group_it, collector, [&](const std::string& item_key, const m3r4c& local_transform, uint32_t child_instance_id) {
-                auto test_depth = treeLook(item_key, renderGroup, nodeCache, collector, local_transform, child_instance_id, policy);
-                child_depth = max(child_depth, test_depth);
-            });
-
-            xinxinoptix::buildIAS(context, node->hostInstances, *node,
-                policy.allowUpdate && collector.canUpdate(), policy.preferFastBuild, !policy.preferFastBuild);
-            collector.commit();
-
-            if (node->handle == 0) return 0;
-            node->frame = frameid;
-            node->depth = node->hostInstances.empty()? 0 : child_depth + 1;
-
-            appendInstance(destination, node->handle, transform, instance_id);
-            return node->depth;
-        };
-
-        groupTask = [this, &context](std::string_view group_key, std::string_view entry_key, bool cameraSpace, decltype(nodeCache)& nodeCache, bool allow_update) -> uint64_t
-        {
-            if (!sceneJson.contains(group_key)) return 0;
-            if (!sceneJson.contains(entry_key)) return 0;
-
-            auto& rg = sceneJson[group_key];
-            auto& entrys = sceneJson[entry_key];
-            const TreeLookPolicy policy { cameraSpace && collapseDynamicSingleChildIAS, allow_update, cameraSpace };
-
-            auto& top_node = nodeCache[group_key.data()];
-            if (nullptr == top_node) top_node = std::make_shared<SceneNode>();
-            InstanceCollector collector(*top_node);
-            uint8_t child_depth = 0;
-            uint32_t instance_id = 0;
-
-            for (const auto& entry : entrys.items()) {
-                const auto& key = entry.key();
-                const auto& matrix_keys = entry.value();
-                for (const auto& matrix_key_json : matrix_keys.items()) {
-                    const auto& matrix_key = matrix_key_json.value().get_ref<const std::string&>();
-                    const auto matrix_it = matrix_map.find(matrix_key);
-                    if (matrix_it == matrix_map.end()) continue;
-                    collector.reserveAdditional(matrix_it->second.size());
-                    for (auto matrix : matrix_it->second) {
-                        if (cameraSpace) {
-                            matrix[3] -= cameraPos.x;
-                            matrix[7] -= cameraPos.y;
-                            matrix[11] -= cameraPos.z;
-                        }
-                        auto test_depth = treeLook(key, rg, nodeCache, collector, matrix, instance_id++, policy);
-                        child_depth = max(child_depth, test_depth);
-                    }
-                }
-            }
-
-            if (top_node->hostInstances.empty()) {
-                collector.commit();
-                top_node->depth = 0;
-                return 0;
-            }
-
-            xinxinoptix::buildIAS(context, top_node->hostInstances, *top_node, policy.allowUpdate && collector.canUpdate(), policy.preferFastBuild, !policy.preferFastBuild);
-            collector.commit();
-            top_node->frame = frameid;
-            top_node->depth = child_depth + 1;
-            maxNodeDepth = max(top_node->depth, maxNodeDepth);
-            return top_node->handle;
-        };
-
-        maxNodeDepth = 1;
-        {
-            dynamicRenderGroup = groupTask("DynamicRenderGroups", "DynamicEntries", true, nodeCache, true);
+        resolveStreamPlacements();
+        staticRenderGroup=sceneGroup(context,true);
+        dynamicRenderGroup=sceneGroup(context,false);
+        const auto singleRoot=staticRenderGroup?staticRenderGroup:dynamicRenderGroup;
+        const auto fused=canFuseRoot?ownedGroupHandles.find(singleRoot):ownedGroupHandles.end();
+        fusedRootGroup=fused!=ownedGroupHandles.end()?fused->second.node:nullptr;
+        fusedRootName=fusedRootGroup?fused->second.name:std::string{};
+        fusedRootStatic=fusedRootGroup && fused->second.isStatic;
+        sourceTopologyDirty=false;
+        maxNodeDepth=1;
+        for(const auto& entry:std::array<std::pair<const char*,const decltype(nodeCache)*>,2>{{
+                {"StaticRenderGroups",&nodeCacheStatic},{"DynamicRenderGroups",&nodeCache}}}) {
+            if(entry.second==&nodeCacheStatic?!staticRenderGroup:!dynamicRenderGroup)continue;
+            const auto n=entry.second->find(entry.first);
+            if(n!=entry.second->end() && n->second)maxNodeDepth=std::max(maxNodeDepth,uint8_t(1+n->second->depth));
         }
-        if (0 == staticRenderGroup) {
-            staticRenderGroup = groupTask("StaticRenderGroups", "StaticEntries", false, nodeCacheStatic, false);
+        auto camera=IdentityMatrix;camera[3]=-cam.x;camera[7]=-cam.y;camera[11]=-cam.z;
+        if(lightsWrapper.lightIasHandle)maxNodeDepth=std::max(maxNodeDepth,uint8_t(3));
+        for(const auto& [name,source]:streamedGeometry)if(source.handle && !streamedGeometryInScene(name))
+            maxNodeDepth=std::max(maxNodeDepth,uint8_t(source.depth+1));
+        if(fusedRootGroup)maxNodeDepth=fusedRootGroup->depth;
+        rootBoundsDirty|=clusterRootDirty || waterRootDirty || megaSurfaceRootDirty;
+        if(!rootBoundsDirty && rootCamera && *rootCamera==camera)return;
+        InstanceCollectorT<CudaPinnedAllocator> collector(rootNode);
+        collector.reserveAdditional(4+clusterPlacements.size()+waterSettings.size());
+        auto append=[&](OptixTraversableHandle handle,const m3r4c& local,uint32_t id,uint8_t mask=EverythingMask,uint64_t placementId=0) {
+            if(!handle)return;
+            OptixInstance instance{};instance.traversableHandle=handle;instance.instanceId=id;instance.visibilityMask=mask;
+            const auto world=composeAffine(camera,local);memcpy(instance.transform,world.data(),sizeof(instance.transform));
+            if(zeno::mega::visible(world))collector.append(instance,placementId?placementId:uint64_t(id)+1);
+        };
+        if(lightsWrapper.lightIasHandle) {
+            append(lightsWrapper.lightIasHandle,IdentityMatrix,0,LightMatMask);maxNodeDepth=std::max(maxNodeDepth,uint8_t(3));
+        }
+        auto appendGroup=[&](uint64_t handle,const std::optional<OptixInstance>& folded,uint32_t id) {
+            if(!handle)return;
+            if(!folded){append(handle,IdentityMatrix,id);return;}
+            auto instance=*folded;m3r4c local;memcpy(local.data(),instance.transform,sizeof(instance.transform));
+            const auto world=composeAffine(camera,local);memcpy(instance.transform,world.data(),sizeof(instance.transform));
+            const auto* group=id==1?nodeCacheStatic.at("StaticRenderGroups").get():nodeCache.at("DynamicRenderGroups").get();
+            collector.append(instance,motionIdentity(uint64_t(id)+1,group->singleChildPlacementId));
+        };
+        if(fusedRootGroup) {
+            auto outer=IdentityMatrix;
+            const auto& folded=staticRenderGroup?staticRootInstance:dynamicRootInstance;
+            if(folded)memcpy(outer.data(),folded->transform,sizeof(folded->transform));
+            const auto rootTransform=composeAffine(camera,outer);
+            collector.reserveAdditional(fusedRootGroup->hostInstances.size());
+            size_t placementIndex=0;
+            for(auto instance:fusedRootGroup->hostInstances) {
+                m3r4c local;memcpy(local.data(),instance.transform,sizeof(instance.transform));
+                const auto world=composeAffine(rootTransform,local);memcpy(instance.transform,world.data(),sizeof(instance.transform));
+                collector.append(instance,fusedRootGroup->hostPlacementIds[placementIndex++]);
+            }
         } else {
-            uint8_t depth = 1;
-            auto find = nodeCacheStatic.find("StaticRenderGroups");
-            if (find != nodeCacheStatic.end()) {
-                depth = find->second->depth;
-            }
-            maxNodeDepth = max(maxNodeDepth, depth);
+            appendGroup(staticRenderGroup,staticRootInstance,1);
+            appendGroup(dynamicRenderGroup,dynamicRootInstance,2);
         }
-        maxNodeDepth += 1;
-        gather();
+        // Preserve direct VIEW-node graphs, but grouped resources enter through
+        // their actual scene parents and must never also appear under root.
+        for(const auto& [name,source]:streamedGeometry)if(source.handle && !streamedGeometryInScene(name)) {
+            if(name==clusterObjectName){
+                size_t i=0;for(const auto& placement:clusterPlacements)append(source.handle,placement,3,EverythingMask,motionIdentity(source.identity,++i));
+            }else append(source.handle,IdentityMatrix,4,EverythingMask,source.identity);
+            maxNodeDepth=std::max(maxNodeDepth,uint8_t(source.depth+1));
+        }
+        // Child identity/layout decides UPDATE legality; bounds versions decide
+        // whether it is necessary. Stable handles still require ancestor refits.
+        if(dlssMotionTracking && rootNode.handle && rootNode.buffer.handle) {
+            rootNode.gpuDirty=true;
+            rootNode.buildWorkspace.instances.reset();rootNode.buildWorkspace.temp.reset();
+            ++rootNode.revision;
+        } else {
+            xinxinoptix::buildIAS(context,rootNode.hostInstances,rootNode,!rootNode.gpuDirty && collector.canUpdate(),false);
+            rootNode.gpuDirty=false;
+        }
+        collector.commit();rootNode.frame=frameid;rootNode.valid=true;rootCamera=camera;rootBoundsDirty=false;
+        clusterRootDirty=false;waterRootDirty=false;megaSurfaceRootDirty=false;
     }
 
     uint8_t maxNodeDepth = 1;
@@ -935,31 +1226,28 @@ public:
     bool collapseDynamicSingleChildIAS{true};
 
     float3 cameraPos;
-    SceneNode rootNode;
+    SceneNodeT<CudaPinnedAllocator> rootNode;
     IASBuildWorkspace iasBuildWorkspace;
-    uint64_t rootLightChild {};
-    uint64_t rootStaticChild {};
-    uint64_t rootDynamicChild {};
 
     uint64_t staticRenderGroup {};
     uint64_t dynamicRenderGroup {};
-    
+    std::optional<OptixInstance> staticRootInstance,dynamicRootInstance;
+
     std::unordered_map<std::string, Candidate> candidates {};
     bool volume_scene_bindings_dirty {};
 
-    std::function<uint8_t(const std::string&, nlohmann::json& renderGroup, decltype(nodeCache)& nodeCache, 
-        InstanceCollector& destination, const m3r4c& transform, const uint32_t instance_id, const TreeLookPolicy& policy)> treeLook;
-
-    std::function<uint64_t(std::string_view group_key, std::string_view entry_key, bool cameraSpace,
-        decltype(nodeCache)& nodeCache, bool allow_update)> groupTask;
-
-    void preload_mesh(const std::string &key, const std::string &mtlid, 
+    void preload_mesh(const std::string &key, const std::string &mtlid,
         const std::vector<std::string> &matNames, const int *matIds,
         const float *verts, size_t numverts, const uint *tris, size_t numtris,
         std::map<std::string, std::pair<float const *, size_t>> const &vtab, const GeoChange change=GeoChange::FullChange,
         const zeno::AlternativeAttributes &alternatives={});
 
     void unload_object(std::string const &key) {
+        if(waterSettings.count(key))waterUnloadPending.insert(key);
+        if(megaSurfaceSettings.count(key))megaSurfaceUnloadPending.insert(key);
+        if(clusterAssetKey==key) {
+            clusterUnloadPending=true;
+        }
         if (cleanTasks.count(key)==0) return;
         cleanTasks[key](key);
         cleanTasks.erase(key);
@@ -975,9 +1263,10 @@ public:
     void setCollapseDynamicSingleChildIAS(bool enabled) {
         if (collapseDynamicSingleChildIAS == enabled) return;
         collapseDynamicSingleChildIAS = enabled;
-        for (auto& [_, node] : nodeCache) {
+        rootBoundsDirty=true;
+        for (auto* cache:{&nodeCache,&nodeCacheStatic})for(auto& [_,node]:*cache) {
             if (!node) continue;
-            node->frame = UINT32_MAX;
+            node->valid = false;
             node->childHandles.clear();
             node->childHandlesScratch.clear();
         }
@@ -990,20 +1279,32 @@ public:
     }
 
     void preloadHair(const std::string& name, const std::string& filePath, uint mode, glm::mat4 transform=glm::mat4(1.0f));
-    void preloadCurveGroup(std::vector<float3>& points, std::vector<float>& widths, std::vector<float3>& normals, std::vector<uint>& strands, zeno::CurveType curveType, const std::string& key); 
-    
+    void preloadCurveGroup(std::vector<float3>& points, std::vector<float>& widths, std::vector<float3>& normals, std::vector<uint>& strands, zeno::CurveType curveType, const std::string& key);
+
     void preload_sphere(const std::string &key, const glm::mat4& transform);
     void preload_sphere_group(const std::string& key, std::vector<zeno::vec3f>& centerV, std::vector<float>& radiusV, std::vector<zeno::vec3f>& colorV);
 
-    auto prepareShaderSet() {
+    auto prepareShaderSet(GeometryShaderSet* geometryShaders = nullptr) {
+
+        finalizeSceneRegistration();
 
         std::map<std::string, std::set<ShaderMark>> shader_key_set;
 
-        uniqueMatsForMesh.insert("");
+        if (geometryShaders) geometryShaders->clear();
+        // Retain the default material as a template for structured geometry,
+        // without treating that template as an ordinary triangle hit program.
+        shader_key_set[""].insert(ShaderMark::Mesh);
+        if (geometryShaders && !_meshes_.empty())
+            geometryShaders->insert(std::make_tuple(std::string{}, ShaderMark::Mesh));
         for (auto& mat : uniqueMatsForMesh) {
             auto& cached = shader_key_set[mat];
             cached.insert( ShaderMark::Mesh );
+            if (geometryShaders) geometryShaders->insert(std::make_tuple(mat, ShaderMark::Mesh));
         }
+        for(const auto& [_,material]:waterMaterialNames)
+            shader_key_set[material].insert(ShaderMark::Mesh);
+        for(const auto& [_,material]:megaSurfaceMaterials)
+            shader_key_set[material].insert(ShaderMark::Mesh);
 
         if (sceneJson.contains(brikey)) {
             auto& bri = sceneJson[brikey];
@@ -1011,6 +1312,7 @@ public:
             for (auto it = bri.begin(); it != bri.end(); ++it) {
 
                 std::string geo_name = it.value()["Geom"].template get<std::string>();
+                if(isStreamedGeometry(geo_name))continue;
                 const auto geo_type = checkGeoType(geo_name);
 
                 const auto material_str = it.value().value("Material", "");
@@ -1020,6 +1322,7 @@ public:
                     shader_key_set[material_str] = std::set<ShaderMark>();
                 }
                 shader_key_set[material_str].insert(geo_type);
+                if (geometryShaders) geometryShaders->insert(material_key);
             }
         }
 
@@ -1224,7 +1527,7 @@ public:
 
             for (const auto& vdb_key : shader_ref.vbds) {
                 required.insert(vdb_key);
-            }    
+            }
             const auto density_slot = shader_ref.density_vdb_primary_slot;
             if (density_slot < shader_ref.vbds.size()) {
                 accel_required.insert(shader_ref.vbds[density_slot]);

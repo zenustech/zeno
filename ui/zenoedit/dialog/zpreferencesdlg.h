@@ -48,6 +48,13 @@ private:
     QCheckBox* m_pDenoise;
     QComboBox* m_pDenoiserBackend;
     QSpinBox* m_pMaxBounce;
+    QComboBox* m_pClasDebugView;
+    QCheckBox* m_pClasKeepHistory;
+    QSpinBox* m_pClasHistoryLimit;
+    QCheckBox* m_pClasTwoSidedOpaque;
+    QCheckBox* m_pClasAdaptiveLod;
+    QDoubleSpinBox* m_pClasPixelError;
+    QLabel* m_pClasLodStatus;
     QCheckBox* m_pEnableSharc;
     QPushButton* m_pSharcResetCache;
     QSpinBox* m_pSharcDownscaleFactor;

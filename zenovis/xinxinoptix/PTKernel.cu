@@ -5,6 +5,7 @@
 
 #include "optixPathTracer.h"
 #include "TraceStuff.h"
+#include "ClusterTextureHistory.h"
 #include "DlssReflection.h"
 #include "DisneyBSDF.h"
 #include "zxxglslvec.h"
@@ -18,6 +19,13 @@
 #ifndef __CUDACC_RTC__
 #define __AOV__ 1
 #define DENOISE 1
+#endif
+
+#ifndef DLSS_RAYGEN
+#define DLSS_RAYGEN 0
+#endif
+#ifndef DLSS_REFLECTED_MOTION
+#define DLSS_REFLECTED_MOTION 0
 #endif
 
 #ifndef SHARC_UPDATE_PASS
@@ -116,6 +124,7 @@ void homoVolumeLight(const RadiancePRD& prd, float _tmax_, float3 ray_origin, fl
     shadowPRD.fog_tmax = tmax;
     shadowPRD.ShadowNormal = ray_dir;
     shadowPRD.depth = prd.depth;
+    shadowPRD.textureConeWidth=prd.textureConeWidth;shadowPRD.textureConeSpread=prd.textureConeSpread;
     shadowPRD.origin = new_orig;
     shadowPRD.attanuation = vec3(1.0f);
 
@@ -160,11 +169,77 @@ void homoVolumeLight(const RadiancePRD& prd, float _tmax_, float3 ray_origin, fl
     attenuation = transmittance;
 };
 
+
+#if DENOISE
+constexpr bool useDlss = DLSS_RAYGEN != 0;
+constexpr bool reflectedMotion = DLSS_REFLECTED_MOTION != 0;
+
+static __forceinline__ __device__ void rrBeginPrimary(unsigned image_index, unsigned dlss_index)
+{
+    // Primary misses and untracked geometry keep these defaults.
+    if constexpr (reflectedMotion) {
+        const auto black = denoiserPack4(make_float3(0.f), 1.f);
+        params.dlss.diffuse[dlss_index] = black;
+        params.dlss.specular[dlss_index] = black;
+        params.normal_buffer[image_index].w = denoiserHalf(1.f);
+    }
+    // During the primary trace motion.xy/depth hold the previous point.
+    // A NaN z marks untracked history; all slots are finalized below.
+    params.dlss.motion[dlss_index] = make_float2(0.f);
+    params.dlss.depth[dlss_index] = __int_as_float(0x7fc00000);
+    if(params.dlss.surfaceHits)params.dlss.surfaceHits[dlss_index].object=SurfaceMotionInvalid;
+    if constexpr (reflectedMotion)params.dlss.specularHitDistance[dlss_index]=__int_as_float(0x7fc00000);
+}
+
+static __forceinline__ __device__ void rrFinishPrimaryPosition(const RadiancePRD& prd,
+    float3 ray_origin, float3 ray_direction, const CameraInfo& cam, unsigned w, unsigned h,
+    unsigned dlss_index, float2& dlssSurfaceMotion, float& dlssViewDepth)
+{
+    const bool background = !(prd._tmax_ < 1.e16f);
+    const float3 p = background ? ray_direction : ray_origin+ray_direction*prd._tmax_;
+    const float2 previousXY = params.dlss.motion[dlss_index];
+    const float3 previousPoint = make_float3(previousXY.x,previousXY.y,params.dlss.depth[dlss_index]);
+    if constexpr (!reflectedMotion) params.dlss.specularHitDistance[dlss_index] = 1.e8f;
+    dlssViewDepth = background ? 1.e8f : fmaxf(dot(p,cam.front),1.e-4f);
+    float2 motion = make_float2(0.f);
+    if (params.dlss.historyValid) {
+        if (background || isfinite(previousPoint.z))
+            motion = dlssReproject(cam,params.dlss_previous_camera,p,background ? p : previousPoint,w,h);
+        else motion = make_float2(1.e9f);
+    }
+    // Reflected motion still needs the previous point in these slots
+    // at the second hit. Primary motion can publish its final values now.
+    if constexpr (reflectedMotion) {
+        dlssSurfaceMotion = motion;
+    } else {
+        params.dlss.motion[dlss_index] = motion;
+        params.dlss.depth[dlss_index] = dlssViewDepth;
+    }
+}
+
+static __forceinline__ __device__ void rrWritePrimaryMaterial(const RadiancePRD& prd,
+    unsigned x, unsigned row, unsigned image_index)
+{
+    // The primary hit already returned half precision. Keep the
+    // fallback denoiser inputs valid without carrying floats across bounces.
+    const ushort3 n = prd.denoiser_normal;
+    const auto& dst = *params.dlss.guideSurfaces;
+    auto roughness = prd.rrMaterialRoughness;
+    if (roughness == RadiancePRD::noGuideRoughness) {
+        const auto black = denoiserPack4(make_float3(0.f), 1.f);
+        surf2Dwrite(black, dst.diffuse, x * sizeof(ushort4), row);
+        surf2Dwrite(black, dst.specular, x * sizeof(ushort4), row);
+        roughness = denoiserHalf(1.f);
+    }
+    const ushort4 normalRoughness = {n.x, n.y, n.z, roughness};
+    surf2Dwrite(normalRoughness, dst.normalRoughness, x * sizeof(ushort4), row);
+    params.albedo_buffer[image_index] = prd.denoiser_albedo;
+    params.normal_buffer[image_index] = {n.x, n.y, n.z, denoiserHalf(1.f)};
+}
+#endif
+
 extern "C" __global__ void __raygen__rg()
 {
-#if DENOISE
-    const bool use_dlss = !SHARC_UPDATE_PASS && params.dlss.enabled;
-#endif
     const auto w = params.width;
     const auto h = params.height;
 
@@ -228,6 +303,7 @@ extern "C" __global__ void __raygen__rg()
     }
     
     float3 result = make_float3( 0.0f );
+    bool primaryTextureMissing=false;
 
 #if __AOV__
     float3 aov[4] {};
@@ -237,7 +313,12 @@ extern "C" __global__ void __raygen__rg()
     float&  result_b = aov[0].x;
 #endif
 
-    int i = params.samples_per_launch;
+#if DLSS_RAYGEN && !SHARC_UPDATE_PASS
+    const unsigned launchSamples = Params::maxSamplesPerLaunch == 1 ? 1u : params.samples_per_launch;
+#else
+    const unsigned launchSamples = params.samples_per_launch;
+#endif
+    int i = launchSamples;
     
 #if DENOISE
     float3 tmp_albedo{};
@@ -252,7 +333,7 @@ extern "C" __global__ void __raygen__rg()
         const unsigned pathIndex = sampleIndex + samplerOffset;
         float2 subpixel_jitter;
 #if DENOISE
-        if (use_dlss) subpixel_jitter = params.dlss.jitter + make_float2(.5f);
+        if constexpr (useDlss) subpixel_jitter = params.dlss.jitter + make_float2(.5f);
         else
 #endif
             subpixel_jitter = zeno_path_sampling::sample2(
@@ -350,6 +431,12 @@ extern "C" __global__ void __raygen__rg()
 #endif
         prd.print_info = params.click_dirty && params.click_coord.x==idx.x && params.click_coord.y==idx.y;
         prd.pixel_area   = cam.height/(float)(h)/(cam.focal_length);
+        prd.textureConeWidth=0.f;prd.textureConeSpread=prd.pixel_area;
+        if(params.physical_camera_panorama_camera) {
+            const float theta=(float(idx.y)+subpixel_jitter.y)/float(h)*M_PIf;
+            prd.pixel_area=fmaxf(M_PIf/float(h),2.f*M_PIf*sinf(theta)/float(w));
+            prd.textureConeSpread=prd.pixel_area;
+        }
 
         prd.emission     = make_float3(0.f);
         prd.radiance     = make_float3(0.f);
@@ -395,16 +482,8 @@ extern "C" __global__ void __raygen__rg()
 
         auto _attenuation = prd.attenuation;
 #if DENOISE
-        if (use_dlss) {
-            // Primary misses and untracked geometry keep these defaults.
-            params.dlss.diffuse[dlss_index] = denoiserPack4(make_float3(0.f), 1.f);
-            params.dlss.specular[dlss_index] = denoiserPack4(make_float3(0.f), 1.f);
-            params.normal_buffer[image_index].w = denoiserHalf(1.f);
-            // During the primary trace motion.xy/depth hold the previous point.
-            // A NaN z marks untracked history; all slots are finalized below.
-            params.dlss.motion[dlss_index] = make_float2(0.f);
-            params.dlss.depth[dlss_index] = __int_as_float(0x7fc00000);
-            if(params.dlss.reflectionMotion)params.dlss.specularHitDistance[dlss_index]=__int_as_float(0x7fc00000);
+        if constexpr (useDlss) {
+            rrBeginPrimary(image_index, dlss_index);
         }
 #endif
         // Primary Ray
@@ -415,7 +494,13 @@ extern "C" __global__ void __raygen__rg()
             prd._mask_ = 255;
             prd.alphaHit = false;
             prd.radianceCache.event = static_cast<uint8_t>(RadianceCacheEvent::None);
+            // RR hits write guides at the camera pixel. Skip explicit reordering
+            // on these coherent rays. Indirect bounces still use reordering.
+#if DLSS_RAYGEN && !SHARC_UPDATE_PASS
+            traceRadiance(params.handle, ray_origin, ray_direction, _tmin_, prd.maxDistance, &prd, _mask_);
+#else
             traceRadianceSER(params.handle, ray_origin, ray_direction, _tmin_, prd.maxDistance, &prd, _mask_);
+#endif
         } while (prd.alphaHit); // skip alpha
 
 #if SHARC_UPDATE_PASS
@@ -438,20 +523,8 @@ extern "C" __global__ void __raygen__rg()
 #if DENOISE
         float2 dlssSurfaceMotion={0.f,0.f};
         float dlssViewDepth=0.f;
-        if (use_dlss) {
-            const bool background = !(prd._tmax_ < 1.e16f);
-            const float3 p = background ? ray_direction : ray_origin+ray_direction*prd._tmax_;
-            const float2 previousXY = params.dlss.motion[dlss_index];
-            const float3 previousPoint = make_float3(previousXY.x,previousXY.y,params.dlss.depth[dlss_index]);
-            if(!params.dlss.reflectionMotion)params.dlss.specularHitDistance[dlss_index] = 1.e8f;
-            dlssViewDepth = background ? 1.e8f : fmaxf(dot(p,cam.front),1.e-4f);
-            float2 motion = make_float2(0.f);
-            if (params.dlss.historyValid) {
-                if (background || isfinite(previousPoint.z))
-                    motion = dlssReproject(cam,params.dlss_previous_camera,p,background ? p : previousPoint,w,h);
-                else motion = make_float2(1.e9f);
-            }
-            dlssSurfaceMotion = motion;
+        if constexpr (useDlss) {
+            rrFinishPrimaryPosition(prd, ray_origin, ray_direction, cam, w, h, dlss_index, dlssSurfaceMotion, dlssViewDepth);
         }
 #endif
         if(params.pause) return;
@@ -474,14 +547,18 @@ extern "C" __global__ void __raygen__rg()
     #endif
 
     #if DENOISE
-        tmp_albedo = denoiserUnpack3(prd.denoiser_albedo);
-        tmp_normal = denoiserUnpack3(prd.denoiser_normal);
+        if constexpr (useDlss && !reflectedMotion) {
+            rrWritePrimaryMaterial(prd, idx.x, h - 1 - idx.y, image_index);
+        } else {
+            tmp_albedo = denoiserUnpack3(prd.denoiser_albedo);
+            tmp_normal = denoiserUnpack3(prd.denoiser_normal);
+        }
         prd.denoise = false;
     #endif
 
 #if DENOISE
-        bool dlssSpecularDistancePending=use_dlss && prd.hit_type==SPECULAR_HIT;
-        if(use_dlss && params.dlss.reflectionMotion){
+        bool dlssSpecularDistancePending=useDlss && prd.hit_type==SPECULAR_HIT;
+        if constexpr (useDlss && reflectedMotion){
             auto packed=denoiserPack4(tmp_normal,1.f);packed.w=params.normal_buffer[image_index].w;
             params.normal_buffer[image_index]=packed;
             prd.denoise=dlssSpecularDistancePending;
@@ -559,7 +636,7 @@ extern "C" __global__ void __raygen__rg()
             } while(prd.alphaHit);
 #if DENOISE
             if (dlssSpecularDistancePending) {
-                if(params.dlss.reflectionMotion){
+                if constexpr (reflectedMotion){
                     if(prd.denoise)reinterpret_cast<ushort2*>(params.dlss.specularHitDistance)[dlss_index]=denoiserPackMotion({65504.f,65504.f});
                     prd.denoise=false;
                 } else params.dlss.specularHitDistance[dlss_index]=fminf(prd._tmax_,1.e8f);
@@ -571,14 +648,13 @@ extern "C" __global__ void __raygen__rg()
             zenoApplySharcUpdateAfterTrace(prd, sharcState, sharcParameters);
 #endif
         }
+        primaryTextureMissing=primaryTextureMissing||prd.primaryTextureMissing;
 #if DENOISE
-        if(use_dlss){
+        if constexpr (useDlss && reflectedMotion) {
             params.dlss.motion[dlss_index]=dlssSurfaceMotion;
             params.dlss.depth[dlss_index]=dlssViewDepth;
-            if(params.dlss.reflectionMotion){
-                if(dlssSpecularDistancePending)reinterpret_cast<ushort2*>(params.dlss.specularHitDistance)[dlss_index]={0,0};
-                params.dlss.diffuse[dlss_index].w=params.dlss.specular[dlss_index].w=denoiserHalf(1.f);
-            }
+            if(dlssSpecularDistancePending)reinterpret_cast<ushort2*>(params.dlss.specularHitDistance)[dlss_index]={0,0};
+            params.dlss.diffuse[dlss_index].w=params.dlss.specular[dlss_index].w=denoiserHalf(1.f);
         }
 #endif
         seed = prd.seed;
@@ -592,12 +668,12 @@ extern "C" __global__ void __raygen__rg()
     float iso           = params.physical_camera_iso;
     float midGray       = 0.18f;
 
-    bool need_manual_exposure = params.physical_camera_exposure;
-    bool need_tone_mapping = params.physical_camera_aces;
+    bool need_manual_exposure = params.physical_camera_exposure && !params.cluster_debug_view;
+    bool need_tone_mapping = params.physical_camera_aces && !params.cluster_debug_view;
 
-    auto samples_per_launch = static_cast<float>( params.samples_per_launch );
+    const auto samples_per_launch = static_cast<float>(launchSamples);
 
-    const auto tmp = 1.0f / params.samples_per_launch;
+    const auto tmp = 1.0f / launchSamples;
     auto& accum_color    = result; accum_color *= tmp;
 #if __AOV__
     auto& accum_color_d  = aov[1]; accum_color_d *= tmp;
@@ -609,7 +685,7 @@ extern "C" __global__ void __raygen__rg()
 #endif
 
 #if DENOISE
-    if (use_dlss) {
+    if constexpr (useDlss) {
         // RR receives fresh, unexposed scene-linear samples. Accumulate only
         // this frame's spp, never the progressive image from earlier frames.
         const float4 prev = params.dlss.sampleIndex ? params.dlss.color[dlss_index] : make_float4(0.f);
@@ -629,13 +705,18 @@ extern "C" __global__ void __raygen__rg()
     #endif
     }
 
-    if( subframe_index > 0
+    unsigned int history=params.history_samples;
+    if(params.cluster_materials.primaryCoverage && primaryTextureMissing)
+        params.cluster_materials.primaryCoverage[image_index]|=1u;
+    if(params.cluster_materials.textureHistory)
+        history=clusterMaterial::textureHistory(params.cluster_materials.textureHistory[image_index],history,primaryTextureMissing);
+    if( history > 0
 #if DENOISE
-        && !use_dlss
+        && !useDlss
 #endif
       )
     {
-        const float                 a = 1.0f / static_cast<float>( subframe_index+1 );
+        const float a = 1.0f / (static_cast<float>(history) + 1.0f);
         const float3 accum_color_prev   = params.accum_buffer[ image_index ];
         accum_color = mix( accum_color_prev, accum_color, a );
     #if __AOV__
@@ -662,10 +743,12 @@ extern "C" __global__ void __raygen__rg()
 
     params.accum_buffer[ image_index ] = accum_color;
     #if DENOISE
-        params.albedo_buffer[ image_index ] = denoiserPack3(tmp_albedo);
-        auto normal = denoiserPack4(tmp_normal, 1.f);
-        if (use_dlss) normal.w = params.normal_buffer[image_index].w;
-        params.normal_buffer[ image_index ] = normal;
+        if constexpr (!useDlss || reflectedMotion) {
+            params.albedo_buffer[image_index] = denoiserPack3(tmp_albedo);
+            auto normal = denoiserPack4(tmp_normal, 1.f);
+            if constexpr (useDlss) normal.w = params.normal_buffer[image_index].w;
+            params.normal_buffer[image_index] = normal;
+        }
     #endif
 
     #if __AOV__
@@ -679,6 +762,11 @@ extern "C" __global__ void __raygen__rg()
     #endif
 
 
+#if DENOISE
+    // Both RR and its same-frame fallback display their own converted output.
+    // Keep the exposed linear color, fallback guides and explicit AOVs above.
+    if constexpr (useDlss) return;
+#endif
     auto uv = float2{idx.x+0.5f, idx.y+0.5f};
     auto dither = InterleavedGradientNoise(uv);
 
@@ -703,8 +791,14 @@ extern "C" __global__ void __miss__radiance()
             );
     MissData* rt_data  = reinterpret_cast<MissData*>( optixGetSbtDataPointer() );
     RadiancePRD* prd = getPRD();
-#if DENOISE
-    if(params.dlss.enabled && params.dlss.reflectionMotion && prd->denoise && prd->depth==1){
+    if(params.cluster_data && params.cluster_debug_view && !prd->test_distance) {
+        // A diagnostic miss must not resemble a dark surface or depend on the
+        // user's background/lighting setting.
+        prd->radiance=make_float3(1.f,0.f,1.f);prd->denoiser_albedo=denoiserPack3(prd->radiance);
+        prd->done=true;prd->hit_type=MISS_HIT;return;
+    }
+#if DLSS_REFLECTED_MOTION
+    if(prd->denoise && prd->depth==1){
         const auto pixel=optixGetLaunchIndex();const unsigned image=pixel.y*params.width+pixel.x;
         const unsigned guide=(params.height-1-pixel.y)*params.width+pixel.x;
         const float3 origin=optixGetWorldRayOrigin();
