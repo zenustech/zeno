@@ -1,5 +1,7 @@
 #include "ClusterMaterials.h"
 #include "RasterImage.h"
+#include "DdsImage.h"
+#include "DdsCoarse.h"
 #include "CompletedTextureUpload.h"
 #include "ClusterProfiling.h"
 #include "ClusterCache.h"
@@ -163,7 +165,8 @@ class KtxImage final:public imageSource::ImageSourceBase {
     imageSource::TextureInfo info{};
     std::vector<Level> levels;
     uint32_t blockBytes=0,scheme=0,imageId=0;
-    bool raster=false,rasterSrgb=false;
+    bool raster=false,rasterSrgb=false,dds=false,ddsSrgb=false,bgra=false;
+    unsigned pixelBytes=0;
     uint32_t componentMapping=0x03020100u,orientation=0;
     std::unique_ptr<texturecache::Reader> tileCache;
     std::filesystem::path tileRoot;
@@ -219,11 +222,19 @@ class KtxImage final:public imageSource::ImageSourceBase {
 public:
     KtxImage(std::filesystem::path file,std::shared_ptr<MipCache> pool,const std::filesystem::path& tileRoot,bool srgb=false):path(std::move(file)),cache(std::move(pool)) {
         auto extension=path.extension().u8string();std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char c){return char(std::tolower(c));});
-        if(extension==".jpg"||extension==".jpeg"||extension==".png") {
+        if(extension!=".dds"&&extension!=".ktx2") {
             const auto size=zeno::mega::rasterInfo(path);raster=true;rasterSrgb=srgb;info.width=size.width;info.height=size.height;info.format=CU_AD_FORMAT_UNSIGNED_INT8;info.numChannels=4;
             uint64_t offset=0;
             for(unsigned w=info.width,h=info.height;;w=std::max(w/2,1u),h=std::max(h/2,1u)){const uint64_t bytes=uint64_t(w)*h*4;levels.push_back({offset,0,bytes});offset+=bytes;if(w==1&&h==1)break;}
             info.numMipLevels=unsigned(levels.size());info.isValid=true;info.isTiled=true;imageId=cache->registerImage(offset);return;
+        }
+        if(extension==".dds") {
+            const auto layout=zeno::mega::readDdsImage(path);
+            dds=true;ddsSrgb=layout.srgb;bgra=layout.bgra;
+            info.width=layout.width;info.height=layout.height;info.format=layout.format;info.numChannels=layout.channels;
+            blockBytes=layout.blockBytes;pixelBytes=layout.channels*layout.componentBytes;
+            uint64_t bytes=0;for(const auto& l:layout.levels){levels.push_back({l.offset,l.bytes,l.bytes});bytes+=l.bytes;}
+            info.numMipLevels=unsigned(levels.size());info.isValid=true;info.isTiled=true;imageId=cache->registerImage(bytes);return;
         }
         std::ifstream stream(path,std::ios::binary);char header[80]{};stream.read(header,80);
         const unsigned char magic[]={0xab,0x4b,0x54,0x58,0x20,0x32,0x30,0xbb,0x0d,0x0a,0x1a,0x0a};
@@ -283,6 +294,12 @@ public:
     uint32_t flip() const{return orientation;}
     void close() override{} // Header state is immutable; no retained file handle.
     bool isOpen() const override{return true;}
+    bool sourceSrgb(bool requested) const{return dds?ddsSrgb:requested;}
+    imageSource::TextureInfo coarseInfo() const {
+        auto result=info;
+        if(dds&&levels.size()==1){result.format=CU_AD_FORMAT_FLOAT;result.numChannels=4;result.numMipLevels=1;for(auto n=std::max(info.width,info.height);n>1;n>>=1)++result.numMipLevels;}
+        return result;
+    }
     const imageSource::TextureInfo& getInfo() const override{return info;}
     CUmemorytype getFillType() const override{return CU_MEMORYTYPE_HOST;}
     bool readTile(char* dest,unsigned int level,const imageSource::Tile& tile,CUstream) override {
@@ -291,6 +308,24 @@ public:
             const auto width=std::max(info.width>>level,1u),height=std::max(info.height>>level,1u),x=tile.x*tile.width,y=tile.y*tile.height;
             std::memset(dest,0,size_t(tile.width)*tile.height*4);if(x<width&&y<height)for(unsigned row=0;row<std::min(tile.height,height-y);++row)std::memcpy(dest+size_t(row)*tile.width*4,source.data()+(size_t(y+row)*width+x)*4,size_t(std::min(tile.width,width-x))*4);
             cache->deliveredBytes.fetch_add(size_t(tile.width)*tile.height*4);std::lock_guard<std::mutex> lock(statsMutex);++reads;return true;
+        }
+        if(dds&&!blockBytes) {
+            if(level>=levels.size())throw std::runtime_error("DDS tile mip out of range");
+            const auto bytes=size_t(tile.width)*tile.height*pixelBytes;
+            const auto key=path.u8string()+":raw-tile:"+std::to_string(level)+":"+std::to_string(tile.x)+":"+std::to_string(tile.y)+":"+std::to_string(tile.width)+":"+std::to_string(tile.height);
+            auto data=cache->get(key,bytes,[&](char* out){
+                const auto start=Clock::now();std::memset(out,0,bytes);
+                const auto width=std::max(info.width>>level,1u),height=std::max(info.height>>level,1u),x=tile.x*tile.width,y=tile.y*tile.height;
+                uint64_t readBytes=0;std::ifstream input(path,std::ios::binary);
+                if(x<width&&y<height)for(unsigned row=0;row<std::min(tile.height,height-y);++row){
+                    const auto n=size_t(std::min(tile.width,width-x))*pixelBytes;
+                    input.seekg(levels[level].offset+(uint64_t(y+row)*width+x)*pixelBytes);
+                    input.read(out+size_t(row)*tile.width*pixelBytes,n);if(!input)throw std::runtime_error("DDS tile read failed");readBytes+=n;
+                }
+                if(bgra)for(size_t i=0;i+3<bytes;i+=4)std::swap(out[i],out[i+2]);
+                cache->sourceBytes.fetch_add(readBytes);cache->decodedBytes.fetch_add(readBytes);cache->sourceReadUs.fetch_add(uint64_t(elapsedMs(start)*1000));
+            });
+            std::memcpy(dest,data.data(),bytes);cache->deliveredBytes.fetch_add(bytes);std::lock_guard<std::mutex> lock(statsMutex);++reads;return true;
         }
         if(tile.width%4||tile.height%4)throw std::runtime_error("BC tile must align to blocks");
         if(level>=levels.size())throw std::runtime_error("KTX tile mip out of range");
@@ -360,6 +395,11 @@ public:
         if(level>=levels.size()||width!=std::max(info.width>>level,1u)||height!=std::max(info.height>>level,1u))
             throw std::runtime_error("KTX mip dimensions do not match CUDA array");
         if(raster){auto source=mip(level);std::memcpy(dest,source.data(),size_t(levels[level].decoded));return true;}
+        if(dds&&!blockBytes) {
+            auto source=mip(level);std::memcpy(dest,source.data(),source.size());
+            if(bgra)for(size_t i=0;i+3<source.size();i+=4)std::swap(dest[i],dest[i+2]);
+            return true;
+        }
         if(!scheme||levels[level].decoded>cache->totalBudget) {
             const auto l=levels[level];
             const auto s=readTextureBlockTile(path,l.offset,l.bytes,l.decoded,scheme,width,height,blockBytes,0,0,(width+3)&~3u,(height+3)&~3u,
@@ -376,6 +416,7 @@ public:
         return true;
     }
     std::vector<std::vector<char>> readCoarseMips(unsigned int first) {
+        if(dds&&levels.size()==1)return zeno::mega::coarseDdsMips(path,first);
         if(first>=levels.size())throw std::runtime_error("KTX coarse mip index out of bounds");
         if(raster){std::vector<std::vector<char>> result;for(size_t level=first;level<levels.size();++level){auto data=mip(unsigned(level));result.emplace_back(data.data(),data.data()+data.size());}return result;}
         // KTX2 normally stores the small mips together, smallest first. Read
@@ -403,6 +444,7 @@ public:
             decodeUs+=uint64_t(elapsedMs(decodeStart)*1000);
         }
         const uint64_t bytes=range.empty()?total:range.size();
+        if(bgra)for(auto& bytes:result)for(size_t i=0;i+3<bytes.size();i+=4)std::swap(bytes[i],bytes[i+2]);
         cache->sourceReadUs.fetch_add(uint64_t(elapsedMs(start)*1000)-decodeUs,std::memory_order_relaxed);
         cache->decodeUs.fetch_add(decodeUs,std::memory_order_relaxed);cache->sourceBytes.fetch_add(bytes,std::memory_order_relaxed);
         cache->mipLoads.fetch_add(result.size(),std::memory_order_relaxed);
@@ -433,6 +475,7 @@ class CoarseTextures {
     std::vector<std::unique_ptr<Group>> groups;
     std::map<std::array<unsigned int,11>,Group*> active;
     unsigned int maxLayers=0,side=32;
+    std::vector<CoarseTexture> bindings;
 public:
     uint64_t deviceBytes=0,sourceBytes=0;
     CoarseTextures() {
@@ -446,7 +489,7 @@ public:
             CUdevice device;int limit;check(cuCtxGetDevice(&device));
             check(cuDeviceGetAttribute(&limit,CU_DEVICE_ATTRIBUTE_MAXIMUM_TEXTURE2D_LAYERED_LAYERS,device));maxLayers=unsigned(limit);
         }
-        const auto& info=image->getInfo();unsigned int first=0;
+        const auto info=image->coarseInfo();unsigned int first=0;
         while(first+1<info.numMipLevels&&std::max(info.width>>first,info.height>>first)>side)++first;
         const auto width=std::max(info.width>>first,1u),height=std::max(info.height>>first,1u),levels=info.numMipLevels-first;
         const std::array<unsigned int,11> key={unsigned(info.format),info.numChannels,width,height,levels,
@@ -459,16 +502,18 @@ public:
             group->levels=levels;
             auto& td=group->textureDesc;
             td.addressMode[0]=desc.addressMode[0];td.addressMode[1]=desc.addressMode[1];td.filterMode=demandLoading::toCudaFilterMode(desc.filterMode);
-            td.flags=CU_TRSF_NORMALIZED_COORDINATES|desc.flags;td.maxAnisotropy=desc.maxAnisotropy;
+            td.flags=CU_TRSF_NORMALIZED_COORDINATES|desc.flags;
+            if(info.format==CU_AD_FORMAT_FLOAT)td.flags&=~CU_TRSF_SRGB;
+            td.maxAnisotropy=desc.maxAnisotropy;
             td.mipmapFilterMode=desc.mipmapFilterMode;td.maxMipmapLevelClamp=float(levels-1);
         }
         group->items.push_back({std::move(image),id,first});
     }
     std::vector<CoarseTexture> upload(unsigned int count,uint64_t budget) {
-        std::vector<CoarseTexture> bindings(count);
+        bindings.resize(count);
         CUdevice device;check(cuCtxGetDevice(&device));
         for(auto& ptr:groups) {
-            auto& g=*ptr;g.arrayDesc.Depth=g.items.size();
+            auto& g=*ptr;if(g.texture)continue;g.arrayDesc.Depth=g.items.size();
             // Query the actual dense allocation requirement with a metadata-
             // only deferred array; charge it to the texture budget before any
             // sparse tile pool is allocated. The resident arrays use ordinary
@@ -482,7 +527,8 @@ public:
                 throw std::runtime_error("Texture budget cannot hold the permanent coarse mips and a 16 MiB streaming pool");
             check(cuMipmappedArrayCreate(&g.array,&g.arrayDesc,g.levels));deviceBytes+=requirements.size;
             const bool compressed=imageSource::isBcFormat(g.arrayDesc.Format);
-            const auto blockBytes=compressed?(g.arrayDesc.Format==CU_AD_FORMAT_BC4_UNORM?8u:16u):g.arrayDesc.NumChannels;
+            const auto bytesPerChannel=g.arrayDesc.Format==CU_AD_FORMAT_FLOAT?4u:g.arrayDesc.Format==CU_AD_FORMAT_HALF||g.arrayDesc.Format==CU_AD_FORMAT_UNSIGNED_INT16?2u:1u;
+            const auto blockBytes=compressed?(g.arrayDesc.Format==CU_AD_FORMAT_BC1_UNORM||g.arrayDesc.Format==CU_AD_FORMAT_BC4_UNORM?8u:16u):g.arrayDesc.NumChannels*bytesPerChannel;
             std::vector<std::vector<std::vector<char>>> layers;
             for(const auto& item:g.items)layers.push_back(item.image->readCoarseMips(item.first));
             for(unsigned int level=0;level<g.levels;++level) {
@@ -500,7 +546,8 @@ public:
             }
             CUDA_RESOURCE_DESC resource{};resource.resType=CU_RESOURCE_TYPE_MIPMAPPED_ARRAY;resource.res.mipmap.hMipmappedArray=g.array;
             check(cuTexObjectCreate(&g.texture,&resource,&g.textureDesc,nullptr));
-            for(unsigned int layer=0;layer<g.items.size();++layer)bindings[g.items[layer].id]={g.texture,layer,g.items[layer].first};
+            for(unsigned int layer=0;layer<g.items.size();++layer){const auto& item=g.items[layer];bindings[item.id]={g.texture,layer,item.first|
+                (item.image->getInfo().numMipLevels==1&&item.image->coarseInfo().numMipLevels>1?GeneratedCoarse:0u)};}
             // The demand loader owns the readers; release our startup records.
             g.items.clear();g.items.shrink_to_fit();
         }
@@ -523,6 +570,9 @@ struct Materials::Impl {
     std::vector<RequestBatch> tickets;
     struct Source {std::shared_ptr<KtxImage> image;demandLoading::TextureDescriptor descriptor;};
     std::vector<Source> sources;
+    std::map<std::tuple<std::filesystem::path,bool,bool>,TextureBinding> shadingBindings;
+    bool shadingRegistration=false;
+    uint64_t textureCeiling=0;
     OpaqueSlotPolicy shadowPolicy;
     demandLoading::Options loaderOptions;
     bool stagedUploads=false;
@@ -579,10 +629,11 @@ struct Materials::Impl {
     explicit Impl(const std::filesystem::path& manifest,uint32_t textureMiB,uint32_t hostMiB) {
         const auto startup=Clock::now();
         if(textureMiB<64||hostMiB<32)throw std::runtime_error("CLAS textures require at least 64 MiB GPU and 32 MiB host cache");
-        const auto asset=readJson(manifest);
-        auto source=std::filesystem::u8path(asset.at("source").get<std::string>());
-        if(!source.is_absolute())source=manifest.parent_path()/source;
-        const auto gltf=readJson(source);
+        textureCeiling=uint64_t(textureMiB)<<20;
+        const auto asset=manifest.empty()?Json{{"meshes",Json::array()},{"nodes",Json::array()}}:readJson(manifest);
+        auto source=manifest.empty()?std::filesystem::path{}:std::filesystem::u8path(asset.at("source").get<std::string>());
+        if(!manifest.empty()&&!source.is_absolute())source=manifest.parent_path()/source;
+        const auto gltf=manifest.empty()?Json::object():readJson(source);
         // Imported KTX2 plus the bounded host cache is the disk-free default.
         // A separately baked tile cache is an explicit storage tradeoff.
         std::filesystem::path tileRoot;
@@ -769,7 +820,9 @@ struct Materials::Impl {
             if(hostMiss)cudaFreeHost(hostMiss);
             throw;
         }
-        launch.materials=static_cast<const Material*>(materialBuffer.p);launch.placements=static_cast<const PlacementMaterials*>(placementBuffer.p);
+        // A character-only loader supplies texture services, not Zorah
+        // placement materials. Gray CLAS must keep its normal shader path.
+        launch.materials=placements.empty()?nullptr:static_cast<const Material*>(materialBuffer.p);launch.placements=static_cast<const PlacementMaterials*>(placementBuffer.p);
         launch.materialIds=static_cast<const uint32_t*>(idBuffer.p);launch.materialCount=uint32_t(materials.size());launch.placementCount=uint32_t(placements.size());
         launch.missing=static_cast<uint32_t*>(missingBuffer.p);
         launch.coarseTextures=static_cast<const CoarseTexture*>(coarseBuffer.p);
@@ -821,6 +874,37 @@ struct Materials::Impl {
     }
 };
 Materials::Materials(const std::filesystem::path& manifest,uint32_t textureMiB,uint32_t hostMiB):impl(std::make_unique<Impl>(manifest,textureMiB,hostMiB)){}
+TextureBinding Materials::registerShadingTexture(const std::filesystem::path& file,bool srgb,bool clamp) {
+    auto& p=*impl;
+    const auto path=std::filesystem::weakly_canonical(file);
+    const auto key=std::make_tuple(path,srgb,clamp);
+    if(const auto found=p.shadingBindings.find(key);found!=p.shadingBindings.end())return found->second;
+    if(p.sources.size()>=p.loaderOptions.maxTextures)throw std::runtime_error("Scene texture limit exceeded");
+    // This boundary is reached only when a new material source is introduced,
+    // never for pose/LOD updates. Existing jobs and readers retain their IDs.
+    if(!p.shadingRegistration){wait();check(cudaStreamSynchronize(0));p.shadingRegistration=true;}
+    auto reader=std::make_shared<KtxImage>(path,p.cache,std::filesystem::path{},srgb);
+    demandLoading::TextureDescriptor desc;desc.filterMode=FILTER_BILINEAR;desc.maxAnisotropy=8;
+    desc.addressMode[0]=desc.addressMode[1]=clamp?CU_TR_ADDRESS_MODE_CLAMP:CU_TR_ADDRESS_MODE_WRAP;
+    desc.flags=reader->sourceSrgb(srgb)?CU_TRSF_SRGB:0;
+    desc.conservativeFilter=false;
+    TextureBinding binding;binding.id=int(p.loader->createTexture(reader,desc).getId());
+    if(binding.id!=int(p.sources.size()))throw std::runtime_error("Unexpected shading texture ID ordering");
+    binding.width=reader->getInfo().width;binding.height=reader->getInfo().height;
+    p.sources.push_back({reader,desc});p.coarse.add(unsigned(binding.id),reader,desc);
+    p.shadingBindings.emplace(key,binding);return binding;
+}
+void Materials::publishShadingTextures() {
+    auto& p=*impl;if(!p.shadingRegistration)return;
+    const auto bindings=p.coarse.upload(p.loaderOptions.maxTextures,p.textureCeiling-sizeof(CoarseTexture)*p.loaderOptions.maxTextures);
+    check(cudaMemcpy(p.coarseBuffer.p,bindings.data(),bindings.size()*sizeof(CoarseTexture),cudaMemcpyHostToDevice));
+    const auto ceiling=(p.textureCeiling-p.coarse.deviceBytes)/p.textureBudget.quantum*p.textureBudget.quantum;
+    p.textureBudget.ceiling=ceiling;p.textureBudget.limit=std::min(p.textureBudget.limit,ceiling);
+    p.loaderOptions.maxTexMemPerDevice=p.textureBudget.limit;
+    p.loader->setMaxTextureMemory(p.textureBudget.limit);
+    p.shadingRegistration=false;p.latestMiss=true;p.prepared=false;
+
+}
 Materials::~Materials()=default;
 bool Materials::primaryDetailPending() const {
     const auto& p=*impl;

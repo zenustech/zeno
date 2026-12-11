@@ -18,6 +18,18 @@ function(zeno_otk_block_mip_compat)
     string(REPLACE "${_old_pitch}" "copyArgs.srcPitch      = ( blockScale * ((levelDims.x + blockScale - 1) / blockScale * blockScale) * bitsPerPixel ) / BITS_PER_BYTE;" _text "${_text}")
     string(REPLACE "${_old_height}" "copyArgs.Height        = (levelDims.y + blockScale - 1) / blockScale;" _text "${_text}")
     string(REPLACE "${_old_offset}" "offset += copyArgs.WidthInBytes * copyArgs.Height;" _text "${_text}")
+    # NPOT DDS levels also end in partial BC blocks. CUDA copies the complete
+    # edge block even though the logical array width/height stop inside it.
+    set(_tile_width "copyArgs.WidthInBytes  = ( blockScale * tileDims.x * bitsPerPixel ) / BITS_PER_BYTE;")
+    set(_tile_height "copyArgs.Height        = tileDims.y / blockScale;")
+    foreach(_pattern _tile_width _tile_height)
+        string(FIND "${_text}" "${${_pattern}}" _found)
+        if(_found EQUAL -1)
+            message(FATAL_ERROR "OTK edge tile source changed; review BC copy extents")
+        endif()
+    endforeach()
+    string(REPLACE "${_tile_width}" "copyArgs.WidthInBytes  = ( blockScale * ((tileDims.x + blockScale - 1) / blockScale * blockScale) * bitsPerPixel ) / BITS_PER_BYTE;" _text "${_text}")
+    string(REPLACE "${_tile_height}" "copyArgs.Height        = (tileDims.y + blockScale - 1) / blockScale;" _text "${_text}")
     string(PREPEND _text "#include \"BatchedTextureUpload.h\"\n#include \"ClusterProfiling.h\"\n")
     string(REPLACE "void SparseArray::init( const imageSource::TextureInfo& info )\n{"
         "void SparseArray::init( const imageSource::TextureInfo& info )\n{\n    zeno::cluster::TimelineRange timeline(\"Textures: sparse array init\",(uint64_t(info.width)<<32)|info.height);" _text "${_text}")

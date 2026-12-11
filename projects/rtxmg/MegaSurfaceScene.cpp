@@ -9,6 +9,7 @@
 namespace zeno::mega {
 using namespace surface;
 struct SurfaceScene::Impl {
+  ShadingTextureLoader textures;
   struct Source {
     std::unique_ptr<SurfaceRuntime> runtime;
     std::string path;
@@ -53,7 +54,9 @@ struct SurfaceScene::Impl {
     source.count = 0;
   }
 };
-SurfaceScene::SurfaceScene() : impl(std::make_unique<Impl>()) {}
+SurfaceScene::SurfaceScene(ShadingTextureLoader textures) : impl(std::make_unique<Impl>()) {
+  impl->textures=std::move(textures);
+}
 SurfaceScene::~SurfaceScene() = default;
 bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
                           const std::vector<SceneSurface> &settings,
@@ -124,7 +127,7 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
     }
     if (!source.runtime && input.visible) {
       auto runtime = std::make_unique<SurfaceRuntime>(
-          input.settings.source, input.settings.subdivision, 0, input.settings.instances);
+          input.settings.source, input.settings.subdivision, 0, input.settings.instances, p.textures);
       const auto count = runtime->objectCount();
       source.slot = p.allocate(count);
       runtime->setFirstSlot(source.slot);

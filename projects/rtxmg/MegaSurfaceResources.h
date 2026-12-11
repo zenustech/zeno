@@ -3,6 +3,7 @@
 #include "AllocatorBudget.h"
 #include "OtkGeometryPool.h"
 #include "MegaSurfaceDevice.h"
+#include "MegaSurface.h"
 #include <algorithm>
 #include <chrono>
 #include <cuda_runtime.h>
@@ -191,10 +192,11 @@ class Textures {
   std::unique_ptr<Impl> impl;
 
 public:
-  Textures();
+  explicit Textures(ShadingTextureLoader = {});
   ~Textures();
   // Register all shading uses before loading tables that share height maps.
-  void prepare(const std::vector<SurfaceMaterial> &);
+  void prepare(const std::vector<SurfaceMaterial> &,
+               const std::vector<zeno_mega_surface::Face>* faces=nullptr);
   std::vector<zeno_mega_surface::Material>
   load(const std::vector<SurfaceMaterial> &);
   uint64_t bytes() const;

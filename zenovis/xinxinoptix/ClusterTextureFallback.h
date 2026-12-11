@@ -11,15 +11,16 @@ __forceinline__ __device__ bool coarseFallback(
     if(!launch.coarseTextures)return false;
     const auto coarse=launch.coarseTextures[id];
     if(!coarse.texture)return false;
+    const auto firstLevel=coarse.firstLevel&31u;
     if(!sampling)value=::tex2DLayeredGrad<float4>(coarse.texture,uv.x,uv.y,int(coarse.layer),dx,dy);
     else {
         using namespace zeno_cluster_device;
         const float desired=getMipLevel(dx,dy,float(width),float(height),1.f);
         const auto wanted=textureSampleLevels(sampling,desired,31u);
-        const unsigned int first=wanted.first>coarse.firstLevel?wanted.first-coarse.firstLevel:0;
-        const unsigned int second=wanted.second>coarse.firstLevel?wanted.second-coarse.firstLevel:0;
+        const unsigned int first=wanted.first>firstLevel?wanted.first-firstLevel:0;
+        const unsigned int second=wanted.second>firstLevel?wanted.second-firstLevel:0;
         auto fetch=[&](unsigned int level) {
-            const auto w=max(width>>(min(level+coarse.firstLevel,31u)),1u),h=max(height>>(min(level+coarse.firstLevel,31u)),1u);
+            const auto w=max(width>>(min(level+firstLevel,31u)),1u),h=max(height>>(min(level+firstLevel,31u)),1u);
             return ::tex2DLayeredLod<float4>(coarse.texture,textureSampleCoordinate(uv.x,w,wanted.point),
                 textureSampleCoordinate(uv.y,h,wanted.point),int(coarse.layer),float(level));
         };

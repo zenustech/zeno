@@ -41,6 +41,8 @@ struct Node {
 struct TextureTile {
   cudaTextureObject_t texture;
   float2 scale;
+  int demandId = -1;
+  unsigned width = 1, height = 1;
 };
 struct Texture {
   TextureTile tile;

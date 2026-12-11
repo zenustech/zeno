@@ -64,9 +64,9 @@
 
 using m3r4c = std::array<float, 12>;
 
-const m3r4c IdentityMatrix = { 
-    1,0,0,0, 
-    0,1,0,0, 
+const m3r4c IdentityMatrix = {
+    1,0,0,0,
+    0,1,0,0,
     0,0,1,0 };
 
 const std::string brikey = "BasicRenderInstances";
@@ -170,7 +170,7 @@ private:
     uint16_t mesh_sbt_max = 0;
     std::unordered_map<shader_key_t, uint16_t, ByShaderKey> shader_indice_table;
     bool lightIasDirty = false;
-    
+
 public:
     using GeometryShaderSet = std::set<shader_key_t, ByShaderKey>;
     std::shared_ptr<zeno::cluster::Runtime> clusterAsset;
@@ -317,10 +317,19 @@ public:
         if(megaSurfaceSettings.empty())return false;resolveStreamPlacements();
         std::vector<zeno::mega::SceneSurface> settings;unsigned maxSbt=0;
         for(const auto& [key,value]:megaSurfaceSettings){auto s=value;s.sbt=shader_indice_table.at(std::make_tuple(zeno::mega::surfaceShaderKey(megaSurfaceMaterials.at(key)),ShaderMark::Mesh));maxSbt=std::max(maxSbt,s.sbt);s.placements=megaSurfacePlacements.at(key);settings.push_back({megaSurfaceNames.at(key),std::move(s),!megaSurfacePlacements.at(key).empty()});}
-        if(!megaSurfaces)megaSurfaces=std::make_unique<zeno::mega::SurfaceScene>();
+        if(!megaSurfaces) {
+            zeno::mega::ShadingTextureLoader textures;
+            textures=[this](const auto& path,bool srgb,bool clamp) {
+                if(!clusterMaterials)clusterMaterials=std::make_unique<zeno::cluster::Materials>(std::filesystem::path{},4096,8192);
+                const auto binding=clusterMaterials->registerShadingTexture(path,srgb,clamp);
+                zeno_mega_surface::TextureTile tile{};tile.scale={1,1};tile.demandId=binding.id;tile.width=binding.width;tile.height=binding.height;return tile;
+            };
+            megaSurfaces=std::make_unique<zeno::mega::SurfaceScene>(std::move(textures));
+        }
         const auto& camera=params.cam;const float projection=params.physical_camera_panorama_camera?float(params.height)/3.14159265358979323846f:float(params.height)*camera.focal_length/std::max(camera.height,.001f);
         zeno::water::View view{{camera.eye.x,camera.eye.y,camera.eye.z},projection};view.right={camera.right.x,camera.right.y,camera.right.z};view.up={camera.up.x,camera.up.y,camera.up.z};view.front={camera.front.x,camera.front.y,camera.front.z};
         const bool changed=megaSurfaces->update(OptixUtil::context,maxSbt,settings,view,interactive,deferBuild);
+        if(clusterMaterials)clusterMaterials->publishShadingTextures();
         for(const auto& source:megaSurfaces->publications())publishGeometry(source.key,source.handle,source.version,uint8_t(source.depth),source.contentVersion,source.instances);
         megaSurfaceRootDirty|=changed;return changed;
     }
@@ -346,6 +355,8 @@ public:
             clusterAssetKey=key;clusterUnloadPending=false;return;
         }
         auto next=std::make_shared<zeno::cluster::Runtime>(std::filesystem::u8path(path),settings);
+        if(megaSurfaces)for(const auto& source:megaSurfaces->publications())removePublishedGeometry(source.key);
+        megaSurfaces.reset();megaSurfaceRootDirty=true;
         clusterMaterials.reset();clusterAsset=std::move(next);
         removePublishedGeometry(clusterObjectName);
         clusterAssetKey=key;clusterAssetManifest=path;clusterAssetRevision=revision;clusterSettings=settings;
@@ -360,6 +371,8 @@ public:
         // retain its renderer-owned residency instead of reloading every frame.
         if(!clusterUnloadPending)return;
         removePublishedGeometry(clusterObjectName);
+        if(megaSurfaces)for(const auto& source:megaSurfaces->publications())removePublishedGeometry(source.key);
+        megaSurfaces.reset();megaSurfaceRootDirty=true;
         clusterMaterials.reset();clusterAsset.reset();clusterAssetKey.clear();clusterAssetManifest.clear();clusterAssetRevision.clear();
         clusterObjectName.clear();placementsDirty=true;
         clusterRootDirty=true;clusterUnloadPending=false;
@@ -518,7 +531,7 @@ public:
     inline void load_matrix_list(std::string key, std::vector<m3r4c>& matrix_list, std::vector<int> instance_ids) {
         const std::lock_guard<std::mutex> lock(registrationMutex());
         pendingMatrices[std::move(key)]={std::move(matrix_list),std::move(instance_ids)};
-    }    
+    }
 
     // Owner-thread matrix input; no temporary graphic or primitive clone.
     inline bool load_matrix_primitive(const std::string& key, const zeno::PrimitiveObject* prim) {
@@ -634,7 +647,7 @@ public:
             if (shader_index >= OptixUtil::rtMaterialShaders.size()) { continue; }
 
             const auto& shader_ref = OptixUtil::rtMaterialShaders[shader_index];
-    
+
             if ( shader_ref.vbds.size() > 0 ) {
 
                 volmats.insert(shader_index);
@@ -647,13 +660,13 @@ public:
 
                 auto vdb_ptr = _vdb_grids_cached.at(vdb_key);
                 if (vdb_ptr->dirty == false) continue;
-                
+
                 continue;
 
                 auto ibox = vdb_ptr->grids.front()->indexedBox();
 
-                auto imax = glm::vec3(ibox.max().x(), ibox.max().y(), ibox.max().z()); 
-                auto imin = glm::vec3(ibox.min().x(), ibox.min().y(), ibox.min().z()); 
+                auto imax = glm::vec3(ibox.max().x(), ibox.max().y(), ibox.max().z());
+                auto imin = glm::vec3(ibox.min().x(), ibox.min().y(), ibox.min().z());
 
                 auto diff = imax + 1.0f - imin;
                 auto center = imin + diff / 2.0f;
@@ -1219,11 +1232,11 @@ public:
     uint64_t staticRenderGroup {};
     uint64_t dynamicRenderGroup {};
     std::optional<OptixInstance> staticRootInstance,dynamicRootInstance;
-    
+
     std::unordered_map<std::string, Candidate> candidates {};
     bool volume_scene_bindings_dirty {};
 
-    void preload_mesh(const std::string &key, const std::string &mtlid, 
+    void preload_mesh(const std::string &key, const std::string &mtlid,
         const std::vector<std::string> &matNames, const int *matIds,
         const float *verts, size_t numverts, const uint *tris, size_t numtris,
         std::map<std::string, std::pair<float const *, size_t>> const &vtab, const GeoChange change=GeoChange::FullChange,
@@ -1266,8 +1279,8 @@ public:
     }
 
     void preloadHair(const std::string& name, const std::string& filePath, uint mode, glm::mat4 transform=glm::mat4(1.0f));
-    void preloadCurveGroup(std::vector<float3>& points, std::vector<float>& widths, std::vector<float3>& normals, std::vector<uint>& strands, zeno::CurveType curveType, const std::string& key); 
-    
+    void preloadCurveGroup(std::vector<float3>& points, std::vector<float>& widths, std::vector<float3>& normals, std::vector<uint>& strands, zeno::CurveType curveType, const std::string& key);
+
     void preload_sphere(const std::string &key, const glm::mat4& transform);
     void preload_sphere_group(const std::string& key, std::vector<zeno::vec3f>& centerV, std::vector<float>& radiusV, std::vector<zeno::vec3f>& colorV);
 
@@ -1514,7 +1527,7 @@ public:
 
             for (const auto& vdb_key : shader_ref.vbds) {
                 required.insert(vdb_key);
-            }    
+            }
             const auto density_slot = shader_ref.density_vdb_primary_slot;
             if (density_slot < shader_ref.vbds.size()) {
                 accel_required.insert(shader_ref.vbds[density_slot]);

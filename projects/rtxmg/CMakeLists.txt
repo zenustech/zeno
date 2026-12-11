@@ -97,7 +97,7 @@ target_compile_options(zeno_water_surface PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--g
 # Immutable control topology is prepared once by Far. Evaluation and adaptive
 # structured-cluster generation are CUDA work, including animated characters.
 add_library(zeno_mega_surface STATIC MegaSceneSource.cpp MegaSurfaceTopology.cpp
-  MegaSurfaceTextures.cpp MegaSurface.cu MegaSurfaceScene.cpp)
+  MegaSurfaceTextures.cpp MegaSurface.cu MegaSurfaceScene.cpp DdsCoarse.cu)
 target_compile_features(zeno_mega_surface PUBLIC cxx_std_17)
 set_target_properties(zeno_mega_surface PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
   CUDA_ARCHITECTURES "75-real;89-real;75-virtual")

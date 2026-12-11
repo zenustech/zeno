@@ -25,6 +25,8 @@ struct Material {
     TextureBinding textures[TextureSlots];
 };
 struct PlacementMaterials { unsigned int offset,count; float transform[12]; };
+// Generated tails of base-only images are fallbacks, never authored shading LOD.
+constexpr unsigned int GeneratedCoarse = 1u << 31;
 struct CoarseTexture { unsigned long long texture; unsigned int layer, firstLevel; };
 struct MaterialLaunch {
     // Launch parameters must remain POD: OptiX declares Params __constant__.

@@ -657,9 +657,11 @@ struct SurfaceRuntime::Impl {
   void queueSelection();
   void finishSelection(OptixDeviceContext, bool wait = true);
   explicit Impl(const std::string &path, bool subdivision, unsigned slot,
-                const std::vector<InstancePlacement> &instances)
+                const std::vector<InstancePlacement> &instances,
+                ShadingTextureLoader shadingTextures)
       : prototype(readScene(std::filesystem::u8path(path))),
-        source(instanceScene(prototype, instances)), authoredInstances(instances), firstSlot(slot) {
+        source(instanceScene(prototype, instances)), authoredInstances(instances),
+        textures(std::move(shadingTextures)), firstSlot(slot) {
     // Keep OptiX scratch in separate arenas from build arguments and vertices.
     scratch.dedicatedScratch = true;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -681,10 +683,11 @@ struct SurfaceRuntime::Impl {
     if (firstSlot + models.size() > MaxObjects)
       throw std::runtime_error(
           "Mega surfaces exceed their cluster-ID directory");
-    // Resolve shared texture roles before loading any table. A height map
-    // also used for shading must retain the complete mip chain.
+    // Resolve roles and the complete UV domain before loading any table.
+    // Dense compatibility shading can share a full mip chain with height;
+    // streamed shading keeps geometry-critical height residency independent.
     for (const auto& [_, mesh] : meshes)
-      textures.prepare(mesh->mesh->materialTable);
+      textures.prepare(mesh->mesh->materialTable,&mesh->topology.faces);
     check(cudaStreamSynchronize(stream));
   }
   ~Impl() {
@@ -877,8 +880,9 @@ struct SurfaceRuntime::Impl {
 };
 SurfaceRuntime::SurfaceRuntime(const std::string &path, bool subd,
                                unsigned slot,
-                               const std::vector<InstancePlacement> &instances)
-    : impl(std::make_unique<Impl>(path, subd, slot, instances)) {}
+                               const std::vector<InstancePlacement> &instances,
+                               ShadingTextureLoader textures)
+    : impl(std::make_unique<Impl>(path, subd, slot, instances, std::move(textures))) {}
 SurfaceRuntime::~SurfaceRuntime() = default;
 
 Evaluation SurfaceRuntime::Impl::evaluation(const Bank &b, size_t i, bool displace) const {

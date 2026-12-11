@@ -45,6 +45,11 @@ public:
     Materials(const Materials&)=delete;
     // Close the previous upload window before scene/camera GPU preparation.
     void beginFrame();
+    // Registration is serialized with outstanding texture jobs once per new
+    // source batch. Shading shares the scene's budget; height maps do not.
+    zeno_cluster_device::TextureBinding registerShadingTexture(
+        const std::filesystem::path&,bool srgb,bool clamp);
+    void publishShadingTextures();
     bool primaryDetailPending() const;
     // Prepare mappings before OptiX; collect requests after it. No host IO wait
     // in interactive mode. The renderer retries offline samples after misses.

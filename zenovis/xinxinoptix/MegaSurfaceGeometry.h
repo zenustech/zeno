@@ -86,7 +86,7 @@ __device__ inline void motionHit(SurfaceMotionHit& hit,float3 point,unsigned tra
       bary.x*vertexDomain(*o,*c,indices.y)+bary.y*vertexDomain(*o,*c,indices.z);
 }
 __forceinline__ __device__ MatOutput evaluate(const MatInput &attrs,
-                                              float footprint) {
+                                              float footprint,bool* textureMissing=nullptr) {
   const Object *o;
   const auto *c = cluster(o);
   const auto face = c->face + (c->segments ? 0 : optixGetPrimitiveIndex());
@@ -107,10 +107,18 @@ __forceinline__ __device__ MatOutput evaluate(const MatInput &attrs,
     dx.x = footprint * length((t[1].x - t[0].x) * a + (t[2].x - t[0].x) * b);
     dy.y = footprint * length((t[1].y - t[0].y) * a + (t[2].y - t[0].y) * b);
   }
-  auto sample = [&](const Texture &texture) {
-    return sampleTexture(texture, uv, dx, dy, (m.flags & 1u) != 0);
+  auto sample = [&](const Texture &texture,zeno_cluster_device::TextureSlot slot) {
+    auto coordinate=uv;
+    const bool flip=(m.flags&FlipV)&&!(texture.flags&NativeDDSCoordinates);
+    const auto tile=textureTile(texture,coordinate,flip);
+    if(tile.demandId<0)return sampleTexture(texture,uv,dx,dy,flip);
+    clusterMaterial::Surface surface{};surface.uv=coordinate;surface.textureMissing=textureMissing;
+    surface.dx=make_float2(dx.x*tile.scale.x,dx.y*tile.scale.y*(flip?-1.f:1.f));
+    surface.dy=make_float2(dy.x*tile.scale.x,dy.y*tile.scale.y*(flip?-1.f:1.f));
+    zeno_cluster_device::TextureBinding binding;binding.id=tile.demandId;binding.width=tile.width;binding.height=tile.height;
+    return clusterMaterial::sample(surface,binding,slot);
   };
-  const auto base = sample(m.colorMap);
+  const auto base = sample(m.colorMap,zeno_cluster_device::BaseColor);
   MatOutput out{};
   out.basecolor = vec3(baseColor(m, base));
   out.emission = vec3(m.emission);
@@ -120,13 +128,13 @@ __forceinline__ __device__ MatOutput evaluate(const MatInput &attrs,
   const float metallicFactor =
       wavefront && hasTexture(m.metallicMap) ? 1.f : m.metallic;
   out.roughness =
-      fminf(fmaxf(roughnessFactor * ((m.flags & 2u) ? sample(m.roughnessMap).y
-                                                    : sample(m.roughnessMap).x),
+      fminf(fmaxf(roughnessFactor * ((m.flags & 2u) ? sample(m.roughnessMap,zeno_cluster_device::MetallicRoughness).y
+                                                    : sample(m.roughnessMap,zeno_cluster_device::MetallicRoughness).x),
                   0.f),
             1.f);
   out.metallic =
-      fminf(fmaxf(metallicFactor * ((m.flags & 2u) ? sample(m.metallicMap).z
-                                                   : sample(m.metallicMap).x),
+      fminf(fmaxf(metallicFactor * ((m.flags & 2u) ? sample(m.metallicMap,zeno_cluster_device::MetallicRoughness).z
+                                                   : sample(m.metallicMap,zeno_cluster_device::MetallicRoughness).x),
                   0.f),
             1.f);
   out.ior = m.ior;
@@ -145,7 +153,7 @@ __forceinline__ __device__ MatOutput evaluate(const MatInput &attrs,
   out.metalColor = out.transColor = out.transTint = vec3(1);
   out.reflectance = attrs.reflectance;
   if (hasTexture(m.normalMap)) {
-    const auto map = 2.f * make_float3(sample(m.normalMap)) - 1.f;
+    const auto map = 2.f * make_float3(sample(m.normalMap,zeno_cluster_device::Normal)) - 1.f;
     auto T = static_cast<float3>(attrs.T), N = static_cast<float3>(attrs.N);
     T = T - dot(T, N) * N;
     if (dot(T, T) > 1.e-12f) {

@@ -4,10 +4,13 @@
 #include "WaterSurface.h"
 #include "PublishedInstances.h"
 #include <optix_types.h>
+#include <functional>
 
 struct SurfaceMotionInput;
 
 namespace zeno::mega {
+using ShadingTextureLoader = std::function<zeno_mega_surface::TextureTile(
+    const std::filesystem::path&, bool srgb, bool clamp)>;
 inline std::string surfaceShaderKey(const std::string &material) {
   return "__mega_surface__/" + material;
 }
@@ -44,7 +47,8 @@ class SurfaceRuntime {
 public:
   SurfaceRuntime(const std::string &source, bool subdivision,
                  unsigned firstSlot = 0,
-                 const std::vector<InstancePlacement> &instances = {});
+                 const std::vector<InstancePlacement> &instances = {},
+                 ShadingTextureLoader textures = {});
   ~SurfaceRuntime();
   // Deferred interactive updates enqueue selection. Pair them with prepare()
   // after rendered(); initialization, offline and binding changes block.
@@ -84,7 +88,7 @@ class SurfaceScene {
   std::unique_ptr<Impl> impl;
 
 public:
-  SurfaceScene();
+  explicit SurfaceScene(ShadingTextureLoader textures = {});
   ~SurfaceScene();
   bool update(OptixDeviceContext, unsigned maxSbt,
               const std::vector<SceneSurface> &, water::View, bool interactive,

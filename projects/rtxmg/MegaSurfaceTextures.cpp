@@ -1,3 +1,5 @@
+#include "DdsImage.h"
+#include "DisplacementCoverage.h"
 #include "MegaSurfaceResources.h"
 #include "RasterImage.h"
 #include <cuda.h>
@@ -6,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <tinygltf/stb_image.h>
@@ -85,13 +88,79 @@ struct Texture {
   CUmipmappedArray array{};
   CUtexObject texture = 0;
   uint64_t bytes = 0;
+  CUmemGenericAllocationHandle backing=0;
+  std::vector<CUarrayMapInfo> mappings;
+  bool mapped=false;
   ~Texture() {
     if (texture)
       cuTexObjectDestroy(texture);
+    if(mapped) {
+      for(auto& map:mappings){map.memOperationType=CU_MEM_OPERATION_TYPE_UNMAP;map.memHandle.memHandle=0;map.offset=0;}
+      cuMemMapArrayAsync(mappings.data(),unsigned(mappings.size()),nullptr);
+      cuStreamSynchronize(nullptr);
+    }
     if (array)
       cuMipmappedArrayDestroy(array);
+    if(backing)cuMemRelease(backing);
   }
 };
+std::unique_ptr<Texture> sparseHeight(const std::filesystem::path& path,
+    const DdsImage& d,const std::vector<HeightBounds>& bounds) {
+  // Compressed, UDIM and unsupported devices retain the dense exact path.
+  if(d.blockBytes||bounds.empty())return {};
+  CUdevice device;driver(cuCtxGetDevice(&device));int supported=0;
+  driver(cuDeviceGetAttribute(&supported,CU_DEVICE_ATTRIBUTE_SPARSE_CUDA_ARRAY_SUPPORTED,device));
+  if(!supported||device>=32)return {};
+  auto result=std::make_unique<Texture>();
+  CUDA_ARRAY3D_DESCRIPTOR desc{};desc.Width=d.width;desc.Height=d.height;desc.Format=d.format;
+  desc.NumChannels=d.channels;desc.Flags=CUDA_ARRAY3D_SPARSE;
+  driver(cuMipmappedArrayCreate(&result->array,&desc,1));
+  CUDA_ARRAY_SPARSE_PROPERTIES sparse{};driver(cuMipmappedArrayGetSparseProperties(&sparse,result->array));
+  if(!sparse.miptailFirstLevel||!sparse.tileExtent.width||!sparse.tileExtent.height)return {};
+  const auto tw=sparse.tileExtent.width,th=sparse.tileExtent.height;
+  // Keeping complete tiles avoids CUDA copy padding and wrap ambiguities.
+  if(d.width%tw||d.height%th)return {};
+  const auto tiles=displacementTiles(bounds,d.width,d.height,tw,th);
+  const uint64_t tileBytes=uint64_t(tw)*th*d.channels*d.componentBytes;
+  if(tiles.empty()||tiles.size()*tileBytes>=d.levels[0].bytes*9/10)return {};
+  CUmemAllocationProp prop{};prop.type=CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type=CU_MEM_LOCATION_TYPE_DEVICE;prop.location.id=device;prop.allocFlags.usage=CU_MEM_CREATE_USAGE_TILE_POOL;
+  size_t granularity=0;driver(cuMemGetAllocationGranularity(&granularity,&prop,CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+  result->bytes=(tiles.size()*tileBytes+granularity-1)/granularity*granularity;
+  if(result->bytes>=d.levels[0].bytes*9/10)return {};
+  driver(cuMemCreate(&result->backing,size_t(result->bytes),&prop,0));
+  const auto cols=d.width/tw;
+  for(size_t i=0;i<tiles.size();++i) {
+    CUarrayMapInfo map{};map.resourceType=CU_RESOURCE_TYPE_MIPMAPPED_ARRAY;map.resource.mipmap=result->array;
+    map.subresourceType=CU_ARRAY_SPARSE_SUBRESOURCE_TYPE_SPARSE_LEVEL;
+    auto& region=map.subresource.sparseLevel;region.offsetX=tiles[i]%cols*tw;region.offsetY=tiles[i]/cols*th;
+    region.extentWidth=tw;region.extentHeight=th;region.extentDepth=1;
+    map.memOperationType=CU_MEM_OPERATION_TYPE_MAP;map.memHandleType=CU_MEM_HANDLE_TYPE_GENERIC;
+    map.memHandle.memHandle=result->backing;map.offset=i*tileBytes;map.deviceBitMask=1u<<device;
+    result->mappings.push_back(map);
+  }
+  driver(cuMemMapArrayAsync(result->mappings.data(),unsigned(result->mappings.size()),nullptr));result->mapped=true;
+  driver(cuStreamSynchronize(nullptr));
+  CUarray array;driver(cuMipmappedArrayGetLevel(&array,result->array,0));
+  std::ifstream input(path,std::ios::binary);
+  const auto pixelBytes=d.channels*d.componentBytes;
+  // Read/upload contiguous mapped runs rather than one transfer per tile.
+  for(size_t i=0;i<tiles.size();) {
+    size_t end=i+1;while(end<tiles.size()&&tiles[end]==tiles[end-1]+1&&tiles[end]/cols==tiles[i]/cols)++end;
+    const auto x=tiles[i]%cols*tw,y=tiles[i]/cols*th;const auto pitch=(end-i)*tw*pixelBytes;
+    std::vector<unsigned char> bytes(pitch*th);
+    for(unsigned row=0;row<th;++row){input.seekg(d.levels[0].offset+(uint64_t(y+row)*d.width+x)*pixelBytes);input.read(reinterpret_cast<char*>(bytes.data()+row*pitch),pitch);if(!input)throw std::runtime_error("Height tile read failed: "+path.u8string());}
+    if(d.bgra)for(size_t k=0;k+3<bytes.size();k+=4)std::swap(bytes[k],bytes[k+2]);
+    CUDA_MEMCPY2D copy{};copy.srcMemoryType=CU_MEMORYTYPE_HOST;copy.srcHost=bytes.data();copy.srcPitch=pitch;
+    copy.dstMemoryType=CU_MEMORYTYPE_ARRAY;copy.dstArray=array;copy.dstXInBytes=x*pixelBytes;copy.dstY=y;
+    copy.WidthInBytes=pitch;copy.Height=th;driver(cuMemcpy2D(&copy));i=end;
+  }
+  CUDA_RESOURCE_DESC resource{};resource.resType=CU_RESOURCE_TYPE_MIPMAPPED_ARRAY;resource.res.mipmap.hMipmappedArray=result->array;
+  CUDA_TEXTURE_DESC texture{};texture.flags=CU_TRSF_NORMALIZED_COORDINATES|(d.srgb?CU_TRSF_SRGB:0);
+  texture.addressMode[0]=texture.addressMode[1]=CU_TR_ADDRESS_MODE_WRAP;texture.filterMode=CU_TR_FILTER_MODE_LINEAR;
+  driver(cuTexObjectCreate(&result->texture,&resource,&texture,nullptr));
+  return result;
+}
 uint32_t word(const std::vector<unsigned char> &data, size_t offset) {
   if (offset + 4 > data.size())
     throw std::runtime_error("Truncated DDS header");
@@ -115,127 +184,11 @@ std::unique_ptr<Texture> load(const std::filesystem::path &path, bool srgb,
     f.read(reinterpret_cast<char *>(data.data()), data.size());
     if (!f || word(data, 0) != 0x20534444 || word(data, 4) != 124)
       throw std::runtime_error("Invalid DDS: " + path.u8string());
-    height = word(data, 12);
-    width = word(data, 16);
-    mips = std::max(word(data, 28), 1u);
-    offset = 128;
-    const auto fourcc = word(data, 84);
-    unsigned dxgi = 0;
-    if (fourcc == 0x30315844) {
-      dxgi = word(data, 128);
-      if (word(data, 132) != 3 || word(data, 140) != 1)
-        throw std::runtime_error("DDS must be a single 2D texture");
-      offset += 20;
-    } else if (fourcc == 0x31545844)
-      dxgi = 71;
-    else if (fourcc == 0x33545844)
-      dxgi = 74;
-    else if (fourcc == 0x35545844)
-      dxgi = 77;
-    else if (fourcc == 0x31495441 || fourcc == 0x55344342)
-      dxgi = 80;
-    else if (fourcc == 0x32495441 || fourcc == 0x55354342)
-      dxgi = 83;
-    else if (fourcc == 114)
-      dxgi = 41;
-    else if (fourcc == 111)
-      dxgi = 54;
-    else if (fourcc == 113)
-      dxgi = 10;
-    else if (word(data, 88) == 32)
-      dxgi = 28;
-    // DDS carries its color space. In particular, the native sample's BC7
-    // UNORM albedo is already linear; applying an sRGB transfer darkens it
-    // twice.
-    srgb = dxgi == 29 || dxgi == 72 || dxgi == 75 || dxgi == 78 || dxgi == 99;
-    switch (dxgi) {
-    case 71:
-    case 72:
-      format = CU_AD_FORMAT_BC1_UNORM;
-      channels = 4;
-      block = 8;
-      break;
-    case 74:
-    case 75:
-      format = CU_AD_FORMAT_BC2_UNORM;
-      channels = 4;
-      block = 16;
-      break;
-    case 77:
-    case 78:
-      format = CU_AD_FORMAT_BC3_UNORM;
-      channels = 4;
-      block = 16;
-      break;
-    case 80:
-      format = CU_AD_FORMAT_BC4_UNORM;
-      channels = 1;
-      block = 8;
-      srgb = false;
-      break;
-    case 83:
-      format = CU_AD_FORMAT_BC5_UNORM;
-      channels = 2;
-      block = 16;
-      srgb = false;
-      break;
-    case 95:
-      format = CU_AD_FORMAT_BC6H_UF16;
-      channels = 3;
-      block = 16;
-      srgb = false;
-      break;
-    case 98:
-    case 99:
-      format = CU_AD_FORMAT_BC7_UNORM;
-      channels = 4;
-      block = 16;
-      break;
-    case 2:
-      format = CU_AD_FORMAT_FLOAT;
-      channels = 4;
-      bytes = 4;
-      srgb = false;
-      break;
-    case 10:
-      format = CU_AD_FORMAT_HALF;
-      channels = 4;
-      bytes = 2;
-      srgb = false;
-      break;
-    case 41:
-      format = CU_AD_FORMAT_FLOAT;
-      channels = 1;
-      bytes = 4;
-      srgb = false;
-      break;
-    case 54:
-      format = CU_AD_FORMAT_HALF;
-      channels = 1;
-      bytes = 2;
-      srgb = false;
-      break;
-    case 56:
-      format = CU_AD_FORMAT_UNSIGNED_INT16;
-      channels = 1;
-      bytes = 2;
-      srgb = false;
-      break;
-    case 61:
-      format = CU_AD_FORMAT_UNSIGNED_INT8;
-      channels = 1;
-      srgb = false;
-      break;
-    case 28:
-    case 29:
-      break;
-    default:
-      throw std::runtime_error("Unsupported DDS format " +
-                               std::to_string(dxgi) + ": " + path.u8string());
-    }
-    if (!fourcc && dxgi == 28 && word(data, 92) == 0xff0000)
-      for (size_t i = offset; i + 3 < data.size(); i += 4)
-        std::swap(data[i], data[i + 2]);
+    const auto dds=readDdsImage(path);
+    width=dds.width;height=dds.height;mips=unsigned(dds.levels.size());
+    offset=size_t(dds.levels.front().offset);format=dds.format;
+    channels=dds.channels;bytes=dds.componentBytes;block=dds.blockBytes;srgb=dds.srgb;
+    if(dds.bgra)for(size_t i=offset;i+3<data.size();i+=4)std::swap(data[i],data[i+2]);
   } else {
     const auto size = rasterInfo(path);
     width = size.width;
@@ -258,7 +211,8 @@ std::unique_ptr<Texture> load(const std::filesystem::path &path, bool srgb,
   if (!width || !height || width > 32768 || height > 32768 || mips > 16)
     throw std::runtime_error("Invalid texture dimensions");
   // Displacement evaluates the authored height with tex2DLod(..., 0).
-  // Lower levels cannot contribute to either tessellation or ray shading.
+  // Height reads always use mip zero. Shared dense compatibility shading is
+  // the only case in which this same allocation needs lower levels.
   if (baseOnly) mips = 1;
   CUDA_ARRAY3D_DESCRIPTOR descriptor{};
   descriptor.Width = width;
@@ -315,6 +269,8 @@ std::unique_ptr<Texture> load(const std::filesystem::path &path, bool srgb,
 }
 } // namespace
 struct Textures::Impl {
+  ShadingTextureLoader shadingLoader;
+  std::map<std::filesystem::path,std::vector<HeightBounds>> heightCoverage;
   struct Udims {
     Buffer buffer;
     std::vector<zeno_mega_surface::TextureTile> tiles;
@@ -326,9 +282,15 @@ struct Textures::Impl {
   std::map<std::tuple<std::filesystem::path, bool, bool>, std::unique_ptr<Udims>>
       udims;
 };
-Textures::Textures() : impl(std::make_unique<Impl>()) {}
+Textures::Textures(ShadingTextureLoader loader) : impl(std::make_unique<Impl>()) {
+  impl->shadingLoader=std::move(loader);
+}
 Textures::~Textures() = default;
-void Textures::prepare(const std::vector<SurfaceMaterial> &table) {
+void Textures::prepare(const std::vector<SurfaceMaterial> &table,
+                       const std::vector<zeno_mega_surface::Face>* faces) {
+  if(faces)for(const auto& face:*faces)
+    if(!face.hole&&face.material<table.size()&&!table[face.material].displacementMap.empty())
+      impl->heightCoverage[table[face.material].displacementMap].push_back(heightBounds(face));
   for (const auto &m : table)
     for (const auto &path : {m.colorMap, m.roughnessMap, m.metallicMap, m.normalMap})
       if (!path.empty()) impl->shadingMaps.insert(path);
@@ -338,7 +300,13 @@ Textures::load(const std::vector<SurfaceMaterial> &table) {
   prepare(table);
   std::vector<zeno_mega_surface::Material> out;
   auto tile = [&](const std::filesystem::path &path, bool srgb, bool clamp, bool baseOnly) {
+    if(!baseOnly && impl->shadingLoader)
+      return impl->shadingLoader(path,srgb,clamp);
     auto &t = impl->textures[{path, srgb, clamp, baseOnly}];
+    if(!t&&baseOnly&&!clamp&&path.extension()==".dds") {
+      const auto coverage=impl->heightCoverage.find(path);
+      if(coverage!=impl->heightCoverage.end())t=sparseHeight(path,readDdsImage(path),coverage->second);
+    }
     if (!t)
       t = surface::load(path, srgb, clamp, baseOnly);
     return zeno_mega_surface::TextureTile{cudaTextureObject_t(t->texture),
@@ -348,7 +316,7 @@ Textures::load(const std::vector<SurfaceMaterial> &table) {
     zeno_mega_surface::Texture result{};
     if (path.empty())
       return result;
-    baseOnly = baseOnly && !impl->shadingMaps.count(path);
+    baseOnly = baseOnly && (impl->shadingLoader || !impl->shadingMaps.count(path));
     auto extension = path.extension().u8string();
     for (auto &c : extension)
       c = char(std::tolower(c));

@@ -60,7 +60,7 @@ __host__ __device__ inline float2 vertexUV(const Object &object,const Cluster &c
   return authoredUV(object.faces[cluster.face],vertexDomain(object,cluster,vertex));
 }
 __device__ inline bool hasTexture(const Texture &texture) {
-  return texture.tile.texture || texture.udim;
+  return texture.tile.texture || texture.tile.demandId >= 0 || texture.udim;
 }
 __device__ inline TextureTile textureTile(const Texture &texture, float2 &uv,
                                           bool flipV) {

@@ -636,7 +636,8 @@ extern "C" __global__ void __closesthit__radiance()
             mats=clusterMaterial::evaluate(attrs,prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread,
                 prd->depth==0?&prd->primaryTextureMissing:nullptr,clusterNormalOrientation);
     } else if(megaSurfaceHit && megaSurfaceGeometry::sourceMaterial()) {
-        mats=megaSurfaceGeometry::evaluate(attrs,prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread);
+        mats=megaSurfaceGeometry::evaluate(attrs,prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread,
+            prd->depth==0?&prd->primaryTextureMissing:nullptr);
     } else {
         mats=optixDirectCall<MatOutput, cudaTextureObject_t[], MatInput&>(rt_data->dc_index,rt_data->textures,attrs);
     }

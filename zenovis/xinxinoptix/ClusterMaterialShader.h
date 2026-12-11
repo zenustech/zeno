@@ -159,8 +159,7 @@ __forceinline__ __device__ float2 uvTransform(const TextureBinding& b,float2 uv,
     return make_float2(b.transform[0]*uv.x+b.transform[1]*uv.y+(vector?0.f:b.transform[2]),
                       b.transform[3]*uv.x+b.transform[4]*uv.y+(vector?0.f:b.transform[5]));
 }
-__forceinline__ __device__ float4 sample(const Surface& s,TextureSlot slot) {
-    const auto& b=s.material->textures[slot];
+__forceinline__ __device__ float4 sample(const Surface& s,const TextureBinding& b,TextureSlot slot) {
     if(b.id<0)return make_float4(1.f);
     if(s.textureMissing && params.cluster_materials.primaryCoverage) {
         const auto pixel=optixGetLaunchIndex();
@@ -176,10 +175,10 @@ __forceinline__ __device__ float4 sample(const Surface& s,TextureSlot slot) {
     // exact same levels. Primary requests keep their existing priority path.
     if(!b.sampling && !s.textureMissing && params.cluster_materials.denseCoarseSampling && params.cluster_materials.coarseTextures) {
         const auto coarse=params.cluster_materials.coarseTextures[b.id];
-        const auto scale=1u<<coarse.firstLevel;
+        const auto scale=1u<<(coarse.firstLevel&31u);
         // Cropping odd dimensions or clamping a thin axis changes gradient
         // scale. Keep those textures on the normal sparse sampler.
-        if(b.width>=scale && b.height>=scale && b.width%scale==0 && b.height%scale==0) {
+        if(!(coarse.firstLevel&GeneratedCoarse) && b.width>=scale && b.height>=scale && b.width%scale==0 && b.height%scale==0) {
             const float level=getMipLevel(dx,dy,b.width,b.height,1.f/8.f);
             // Leave one full mip of margin for the hardware LOD estimate and
             // trilinear neighbors; this never forces a coarser requested mip.
@@ -224,7 +223,7 @@ __forceinline__ __device__ float4 sample(const Surface& s,TextureSlot slot) {
                 if(isfinite(desired)) {
                     const unsigned int level=b.sampling?textureSampleLevels(b.sampling,desired,sampler->desc.numMipLevels-1u).first:
                         unsigned(fminf(fmaxf(floorf(desired),0.f),float(sampler->desc.numMipLevels-1)));
-                    const unsigned int set=params.cluster_materials.materialSets && unsigned(slot)<3?s.material->feedbackSet[slot]:0u;
+                    const unsigned int set=params.cluster_materials.materialSets && s.material && unsigned(slot)<3?s.material->feedbackSet[slot]:0u;
                     const unsigned int weight=set?4u:slot==BaseColor?4u:slot==Normal||slot==MetallicRoughness?2u:1u;
                     recordTextureImportance(textureCenterPage(*sampler,uv.x,uv.y,level),weight,false);
                     if(level+2<sampler->mipTailFirstLevel)
@@ -286,6 +285,9 @@ __forceinline__ __device__ float4 sample(const Surface& s,TextureSlot slot) {
     }
     const float components[6]={value.x,value.y,value.z,value.w,0.f,1.f};
     return make_float4(components[b.swizzle&255],components[(b.swizzle>>8)&255],components[(b.swizzle>>16)&255],components[b.swizzle>>24]);
+}
+__forceinline__ __device__ float4 sample(const Surface& s,TextureSlot slot) {
+    return sample(s,s.material->textures[slot],slot);
 }
 __forceinline__ __device__ float alpha(const Surface& s,float4 base) {
     const auto& m=*s.material;
