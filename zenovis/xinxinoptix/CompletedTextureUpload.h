@@ -18,6 +18,9 @@ namespace zeno { namespace cluster {
 // Exported from DemandLoading so renderer admission and OTK workers share one
 // queue even when the SDK is a DLL. No CUDA host callback holds SDK locks.
 ZENO_UPLOAD_API void enqueueTextureUpload(CUstream stream, void* owner, unsigned int page, std::function<void()> publish, bool tile);
+ZENO_UPLOAD_API void enqueueTextureRelease(CUstream stream,void* owner,std::function<void()> release);
+ZENO_UPLOAD_API bool beginTexturePageUnmap(void* owner,unsigned int page);
+ZENO_UPLOAD_API void endTexturePageUnmap(void* owner,unsigned int page);
 ZENO_UPLOAD_API bool textureUploadPending(void* owner, unsigned int page);
 ZENO_UPLOAD_API unsigned int pendingTextureUploads(void* owner);
 // Commands already submitted to CUDA, excluding CPU-prepared transfer jobs.

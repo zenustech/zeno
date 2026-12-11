@@ -81,16 +81,16 @@ target_sources(zenovis PRIVATE
   LightBounds.cpp
   LightBounds.h
   LightsWrapper.h
-  
+
   ies/ies.cpp
   ies/ies.h
   TypeCaster.cpp
   TypeCaster.h
-  
+
   ShaderBuffer.h
   GeometryAux.h
   SharcLaunchParameters.h
-  
+
   SDK/sutil/Aabb.h              SDK/sutil/Quaternion.h
   SDK/sutil/Camera.cpp          SDK/sutil/Record.h
   SDK/sutil/Camera.h            SDK/cuda/climits.h
@@ -159,7 +159,7 @@ if (NOT TARGET CUDA::cudart_static OR
     NOT TARGET CUDA::nvrtc OR
     NOT TARGET CUDA::cuda_driver)
     # FindCUDAToolkit currently probes every optional CUDA library even though
-    # we only link the targets below. Limit those probes to the toolkit's own 
+    # we only link the targets below. Limit those probes to the toolkit's own
     # explicit paths while the module runs. The function scope restores normal discovery automatically.
     function(_zeno_find_cuda_toolkit)
         # CUDA's static runtime needs the platform real-time library on Linux;
@@ -260,6 +260,8 @@ include(cmake/OtkBlockMipCompat.cmake)
 zeno_otk_block_mip_compat()
 zeno_otk_request_dispatch_compat()
 zeno_otk_sync_events_compat()
+include(cmake/OtkTextureBudget.cmake)
+zeno_otk_texture_budget_compat()
 # TextureInfo.cpp in this SDK includes EXRReader.h even with its EXR reader
 # disabled. Use the existing OpenEXR target for that header dependency.
 target_link_libraries(ImageSource PRIVATE OpenEXR::OpenEXR)
@@ -309,10 +311,10 @@ target_include_directories(zeno_dlss_motion_test PRIVATE ${CUDAToolkit_INCLUDE_D
 if(WIN32)
     set(CUDA_BIN_DIR "${CUDAToolkit_BIN_DIR}")
     # Search in both CUDA 13 Layout (bin/x64/) and CUDA 12 Layout (bin/)
-    file(GLOB NVRTC_DLLS 
-        "${CUDA_BIN_DIR}/x64/nvrtc64_*.dll" 
+    file(GLOB NVRTC_DLLS
+        "${CUDA_BIN_DIR}/x64/nvrtc64_*.dll"
         "${CUDA_BIN_DIR}/x64/nvrtc-builtins64_*.dll"
-        "${CUDA_BIN_DIR}/nvrtc64_*.dll" 
+        "${CUDA_BIN_DIR}/nvrtc64_*.dll"
         "${CUDA_BIN_DIR}/nvrtc-builtins64_*.dll"
     )
      # Safety check to verify files were actually found
@@ -371,12 +373,12 @@ set(FILE_LIST
     ${OPTIX_PATH}/include/@internal/optix_device_impl_transformations.h
 
     ${CUDA_PATH}/include/@cuda_fp16.h
-    ${CUDA_PATH}/include/@cuda_fp16.hpp  
-    # ${CUDA_PATH}/include/@nvfunctional 
+    ${CUDA_PATH}/include/@cuda_fp16.hpp
+    # ${CUDA_PATH}/include/@nvfunctional
     ${CUDA_PATH}/include/@math_constants.h
     ${CUDA_PATH}/include/@vector_types.h
-    ${CUDA_PATH}/include/@vector_functions.h 
-    
+    ${CUDA_PATH}/include/@vector_functions.h
+
     ${CMAKE_CURRENT_SOURCE_DIR}/@OptiXToolkit/ShaderUtil/Preprocessor.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@OptiXToolkit/ShaderUtil/SelfIntersectionAvoidance.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@OptiXToolkit/ShaderUtil/CudaSelfIntersectionAvoidance.h
@@ -439,7 +441,7 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@Portal.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@OSD.h
 
-    ${CMAKE_CURRENT_SOURCE_DIR}/@Sampling.h    
+    ${CMAKE_CURRENT_SOURCE_DIR}/@Sampling.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@Shape.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@EllipseShape.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@SphericalEllipse.h
@@ -448,7 +450,7 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@Light.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@volume.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/@volume.h
-    
+
     ${NVDB_PATH}/@nanovdb/NanoVDB.h
     ${NVDB_PATH}/@nanovdb/util/Ray.h
     ${NVDB_PATH}/@nanovdb/util/HDDA.h

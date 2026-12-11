@@ -1,5 +1,6 @@
 #include "CompletedTextureUpload.h"
 #include "BatchedTextureUpload.h"
+#include "TextureMemoryRetirement.h"
 #include "ClusterProfiling.h"
 #include "BackgroundEventWait.h"
 #include "TextureUploadSchedule.h"
@@ -324,6 +325,7 @@ void configurePreparedTextureUploads(void* owner) {
 bool usePreparedTextureUploads(void* owner){return bool(find(owner));}
 bool executingPreparedTextureUpload(void* owner,unsigned int page){return activeJob&&activeJob->owner==owner&&activeJob->page==page;}
 unsigned int preparedTextureReclaimPages(void* owner) {
+    if(retiringTextureMemory(owner))return 64u;
     static const bool credits=[] {const auto* v=std::getenv("ZENO_CLAS_TEXTURE_RECLAIM_CREDITS");return !v||*v!='0';}();
     return credits&&activeJob&&activeJob->owner==owner?textureReclaimPages(activeJob->data.size()):8u;
 }

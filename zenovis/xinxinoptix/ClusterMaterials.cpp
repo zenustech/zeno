@@ -9,6 +9,8 @@
 #include "TextureFeedback.h"
 #include "TextureMaterialSet.h"
 #include "TextureBudget.h"
+#include "AllocatorBudget.h"
+#include "TextureMemoryRetirement.h"
 #include <zeno/utils/FrameCapture.h>
 #include <OptiXToolkit/DemandLoading/DemandLoader.h>
 #include <OptiXToolkit/DemandLoading/DemandTexture.h>
@@ -33,6 +35,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include "VideoMemoryProbe.h"
 
 namespace zeno::cluster {
 namespace {
@@ -62,10 +65,13 @@ public:
         CUcontext context{};check(cuCtxGetCurrent(&context));
         worker=std::thread([this,context] {
             if(cuCtxSetCurrent(context)!=CUDA_SUCCESS)return;
+            VideoMemoryProbe video;
             for(;;) {
                 size_t free=0,total=0;const auto status=cuMemGetInfo(&free,&total);
+                const auto memory=video.sample();
+                const auto available=zeno::gpu_memory::deviceHeadroom(free,memory.valid?memory.budget:0,memory.used);
                 std::unique_lock<std::mutex> lock(mutex);
-                if(status==CUDA_SUCCESS)latest={free,total,latest.sequence+1};
+                if(status==CUDA_SUCCESS)latest={available,total,latest.sequence+1};
                 if(changed.wait_for(lock,std::chrono::seconds(1),[&]{return stopping;}))break;
             }
             cuCtxSetCurrent(nullptr);
@@ -601,6 +607,7 @@ struct Materials::Impl {
         const auto* sets=std::getenv("ZENO_CLAS_TEXTURE_MATERIAL_SETS");
         const auto* budget=std::getenv("ZENO_CLAS_TEXTURE_BUDGET_GOVERNOR");
         materialSetsEnabled=!(sets&&*sets=='0');budgetEnabled=!(budget&&*budget=='0');
+
         const auto* coverage=std::getenv("ZENO_FRAME_CAPTURE_COVERAGE");
         measureCoverage=framecapture::enabled()&&!(coverage&&std::string(coverage)=="0");
         if(const auto* quality=std::getenv("ZENO_CLAS_TEXTURE_QUALITY_TRACE");quality&&*quality) {
@@ -741,7 +748,8 @@ struct Materials::Impl {
         textureBudget={streamBytes,arenaBytes,streamBytes};
         if(budgetEnabled) {
             size_t free=0,total=0;check(cuMemGetInfo(&free,&total));
-            loader->setMaxTextureMemory(textureBudget.initial(free,total));
+            VideoMemoryProbe video;const auto memory=video.sample();
+            loader->setMaxTextureMemory(textureBudget.initial(zeno::gpu_memory::deviceHeadroom(free,memory.valid?memory.budget:0,memory.used),total));
             memorySampler=std::make_unique<TextureMemorySampler>();
         }
         loaderOptions=options;loaderOptions.maxTexMemPerDevice=textureBudget.limit;
@@ -875,30 +883,6 @@ void Materials::prepare(bool interactive,uint32_t pixels,bool moving,bool geomet
     const auto start=Clock::now();
     missed(false);
     p.tickets.erase(std::remove_if(p.tickets.begin(),p.tickets.end(),[](const auto& t){return t.numTasksRemaining()==0;}),p.tickets.end());
-    if(interactive && p.textureBudget.limit!=p.loaderOptions.maxTexMemPerDevice) {
-        const auto uploads=preparedTextureStats(p.loader.get());
-        const bool growth=p.textureBudget.limit>p.loaderOptions.maxTexMemPerDevice;
-        const bool idle=!moving && !geometryBusy && p.tickets.empty() && !uploads.queued && !uploads.inFlight &&
-            !pendingTextureUploads(p.loader.get()) && cudaStreamQuery(p.requestStream)==cudaSuccess && cudaEventQuery(p.missReady)==cudaSuccess;
-        if(growth || idle) {
-            uint64_t backingBefore=0,backingAfter=0;
-            if(!growth) {
-                backingBefore=textureTileBackingBytes(p.loader.get());
-                // Skip unused ceiling space. Reclaim at most one physically
-                // allocated arena, rather than taking minutes to reach it.
-                const auto next=backingBefore>p.textureBudget.quantum?backingBefore-p.textureBudget.quantum:0;
-                p.textureBudget.limit=std::max(p.textureBudget.floor(),std::min(p.textureBudget.limit,next));
-            }
-            const auto resizeStart=Clock::now();p.loader->setMaxTextureMemory(p.textureBudget.limit);
-            p.loaderOptions.maxTexMemPerDevice=p.textureBudget.limit;++p.budgetChanges;
-            p.budgetChangeMs=elapsedMs(resizeStart);p.maxBudgetChangeMs=std::max(p.maxBudgetChangeMs,p.budgetChangeMs);
-            if(!growth)backingAfter=textureTileBackingBytes(p.loader.get());
-            p.hints.poolPages=uint32_t(p.textureBudget.limit/(64u<<10));
-            std::cout<<"[CLAS texture budget] stream MiB="<<(p.textureBudget.limit>>20)<<" free MiB="<<(p.budgetSampleFree>>20)
-                <<" reserve MiB="<<(p.textureBudget.reserve(p.budgetSampleTotal,p.budgetBuildGrowth)>>20)
-                <<" released MiB="<<((backingBefore-backingAfter)>>20)<<" resize ms="<<p.budgetChangeMs<<std::endl;
-        }
-    }
     // The build-tree OTK adapter adds mappings only after each worker's
     // upload has completed. Publish those ready mappings/invalidations in
     // render order; incomplete uploads keep their old coarse fallback.
@@ -953,7 +937,7 @@ void Materials::prepare(bool interactive,uint32_t pixels,bool moving,bool geomet
             if(p.predictEnabled) {
                 auto& ahead=p.lookAheadFeedback[p.launch.textures.poolIndex];
                 if(!ahead.p)check(cudaMalloc(&ahead.p,bytes));
-                if(!p.frozen&&p.predictionActive&&p.completedFrames%4==1)p.launch.lookAheadReferences=static_cast<uint32_t*>(ahead.p);
+                if(!p.frozen&&!p.textureBudget.pressured&&p.predictionActive&&p.completedFrames%4==1)p.launch.lookAheadReferences=static_cast<uint32_t*>(ahead.p);
             }
         }
     }
@@ -1024,6 +1008,9 @@ void Materials::endPass(bool interactive,bool moving) {
         p.pendingRequests=pending;
     }
     p.requestsAllowed=requests.requestedPages.capacity;
+    const auto retirement=textureRetirementStats(p.loader.get());
+    const bool retiring=p.textureBudget.pressured && retirement.backing>p.textureBudget.limit;
+    if(retiring)requests.requestedPages.capacity=p.requestsAllowed=0;
     if(p.launch.primaryReferences) {
         const auto words=(p.launch.textures.maxNumPages+31u)/32u;
         if(p.hintCounts.p) {
@@ -1036,15 +1023,16 @@ void Materials::endPass(bool interactive,bool moving) {
                 p.hintsReset=false;
             }
             p.hints.predicted=p.launch.lookAheadReferences;p.hints.frame=p.completedFrames;
-            p.hints.prefetchPages=p.launch.lookAheadReferences?std::min(2u,requests.requestedPages.capacity):0u;
+            p.hints.prefetchPages=!p.textureBudget.pressured&&p.launch.lookAheadReferences?std::min(2u,requests.requestedPages.capacity):0u;
+            if(p.textureBudget.pressured)p.hints.retentionPages=0;
             p.hints.requestPages=requests.requestedPages.capacity;
             check(hintTextureRequests(requests.referenceBits,p.launch.primaryReferences,requests.residenceBits,words,
-                p.prioritizePrimary&&p.completedFrames%4!=3,p.hints,p.requestStream));
+                p.prioritizePrimary&&(p.textureBudget.pressured||p.completedFrames%4!=3),p.hints,p.requestStream));
             check(cudaMemcpyAsync(p.hostHints,p.hintCounts.p,TextureFeedbackCounters*sizeof(uint32_t),cudaMemcpyDeviceToHost,p.requestStream));
             check(cudaEventRecord(p.hintsReady,p.requestStream));
             p.hintsRecorded=true;
         } else check(prioritizeTextureRequests(requests.referenceBits,p.launch.primaryReferences,requests.residenceBits,
-            words,p.prioritizePrimary&&p.completedFrames%4!=3,p.requestStream));
+            words,p.prioritizePrimary&&(p.textureBudget.pressured||p.completedFrames%4!=3),p.requestStream));
         if(p.launch.demandImportance && requests.requestedPages.capacity && p.prioritizePrimary && p.completedFrames%4!=3) {
             check(rankTextureRequests(requests.referenceBits,p.launch.primaryReferences,requests.residenceBits,words,
                 p.loaderOptions.numPageTableEntries,requests.requestedPages.capacity,128,p.launch.demandImportance,
@@ -1075,13 +1063,22 @@ void Materials::frameComplete(double milliseconds,bool geometryBusy,uint64_t bui
         if(memory.sequence!=p.memorySequence) {
             p.memorySequence=memory.sequence;
             p.budgetSampleFree=memory.free;p.budgetSampleTotal=memory.total;
-            // Decide after this frame; apply before the next launch context is
-            // prepared, once old feedback has retired. Never resize underneath
-            // the request callback submitted by this same frame.
-            if(p.textureBudget.limit==p.loaderOptions.maxTexMemPerDevice)
-                p.textureBudget.update(memory.free,memory.total,buildGrowth,!p.lastMoving&&!geometryBusy);
-            else if(memory.free>p.textureBudget.reserve(memory.total,buildGrowth)+(uint64_t(256)<<20))
-                p.textureBudget.limit=p.loaderOptions.maxTexMemPerDevice;
+            const auto before=p.textureBudget.limit;
+            p.textureBudget.update(memory.free,memory.total,buildGrowth,textureRetirementStats(p.loader.get()).backing);
+            if(p.textureBudget.limit<before) {
+                const auto backing=textureRetirementStats(p.loader.get()).backing;
+                if(backing) {
+                    const auto next=backing>p.textureBudget.quantum?backing-p.textureBudget.quantum:0;
+                    p.textureBudget.limit=std::max(p.textureBudget.floor(),std::min(p.textureBudget.limit,next));
+                }
+            }
+            if(before!=p.textureBudget.limit) {
+                ++p.budgetChanges;p.loaderOptions.maxTexMemPerDevice=p.textureBudget.limit;
+                p.hints.poolPages=uint32_t(p.textureBudget.limit/(64u<<10));
+            }
+            requestTextureMemoryBudget(p.loader.get(),p.textureBudget.limit,p.requestStream);
+        } else if(p.textureBudget.pressured) {
+            requestTextureMemoryBudget(p.loader.get(),p.textureBudget.limit,p.requestStream);
         }
     }
     advancePreparedTextureUploads(p.loader.get(),true,p.lastMoving,headroom,geometryBusy,primaryDetailPending());
@@ -1102,6 +1099,7 @@ bool Materials::missed(bool wait){
     impl->latestMiss=*impl->hostMiss!=0;return impl->latestMiss;
 }
 void Materials::wait(){
+    releaseTextureMemoryRetirement(impl->loader.get());
     advancePreparedTextureUploads(impl->loader.get(),false,false);
     for(auto& t:impl->tickets)t.wait();drainPreparedTextureUploads(impl->loader.get());
     drainTextureUploads(impl->loader.get());check(cudaStreamSynchronize(impl->requestStream));impl->tickets.clear();

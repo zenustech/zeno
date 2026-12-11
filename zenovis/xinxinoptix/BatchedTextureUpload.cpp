@@ -267,7 +267,9 @@ void releaseTextureMappingRecorder(){
     auto& trace=mappingTrace();std::lock_guard<std::mutex> lock(trace.mutex);trace.recorder.reset();
 }
 CUstream textureUploadStream(void* owner,CUstream requestStream){
-    if(!enabled()||usePreparedTextureUploads(owner))return requestStream;
+    // Upload and retirement ordering is independent of map batching. A shared
+    // explicit stream also avoids cross-thread default-stream ambiguity.
+    if(usePreparedTextureUploads(owner))return requestStream;
     auto& state=uploadStreams();std::lock_guard<std::mutex> lock(state.mutex);
     const auto found=state.streams.find(owner);if(found!=state.streams.end())return found->second.stream;
     UploadStreams::Stream created{};OTK_ERROR_CHECK(cuCtxGetCurrent(&created.context));
@@ -293,9 +295,15 @@ void endBatchedTextureUnmaps(){
     const auto start=framecapture::nowMs();
     OTK_ERROR_CHECK(submitMaps(job->maps.data(),unsigned(job->maps.size()),job->stream));
     if(!job->maps.empty())noteTextureEviction(job->owner,framecapture::nowMs()-start,unsigned(job->maps.size()));
-    for(auto& release:job->after)release();
+    if(!job->after.empty())enqueueTextureRelease(job->stream,job->owner,[actions=std::move(job->after)] {
+        for(const auto& release:actions)release();
+    });
 }
 void afterTextureUnmaps(std::function<void()> release){if(unmaps)unmaps->after.push_back(std::move(release));else release();}
+void afterTextureUnmaps(void* owner,CUstream stream,std::function<void()> release){
+    if(unmaps)unmaps->after.push_back(std::move(release));
+    else enqueueTextureRelease(stream,owner,std::move(release));
+}
 bool retainTextureStandby(){static const bool value=[] {const auto* p=std::getenv("ZENO_CLAS_TEXTURE_STANDBY");return !p||*p!='0';}();return value;}
 bool recycleCompletedTextureTransfers(){static const bool value=[] {const auto* p=std::getenv("ZENO_CLAS_TEXTURE_COMPLETION_RECYCLE");return !p||*p!='0';}();return enabled()&&value;}
 }} // namespace zeno::cluster

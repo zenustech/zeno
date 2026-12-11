@@ -27,12 +27,13 @@ inline uint64_t cacheHeadroom(uint64_t total) {
 }
 // CUDA's free count and WDDM's process budget describe different limits. Keep
 // room for the next complete back scene as well as the currently traced scene.
+inline uint64_t deviceHeadroom(uint64_t free, uint64_t processBudget=0, uint64_t processUsed=0) {
+    return processBudget ? std::min(free,processBudget>processUsed?processBudget-processUsed:0) : free;
+}
 inline float memoryPressure(uint64_t total, uint64_t free, uint64_t reclaimable,
                             uint64_t processBudget = 0, uint64_t processUsed = 0) {
     if (!total) return 0.f;
-    uint64_t available = std::min(free, total);
-    if (processBudget)
-        available = std::min(available, processBudget > processUsed ? processBudget - processUsed : 0);
+    uint64_t available = deviceHeadroom(std::min(free,total),processBudget,processUsed);
     available += std::min(reclaimable, total - available);
     const auto keep = cacheHeadroom(total);
     const auto band = std::max(256 * MiB, keep / 6);

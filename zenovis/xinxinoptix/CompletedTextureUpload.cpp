@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <thread>
 #include <vector>
+#include <atomic>
 
 namespace zeno { namespace cluster { namespace {
 struct Upload {
@@ -25,7 +26,8 @@ struct Upload {
     CUevent completed{};
     void* owner{};
     unsigned int page{};
-    bool tile=false;
+    uint64_t key{};
+    bool tile=false,release=false;
     std::function<void()> publish;
     ~Upload() { if(completed) OTK_ERROR_CHECK_NOTHROW(cuEventDestroy(completed)); }
 };
@@ -34,7 +36,7 @@ class Completions {
     std::mutex mutex;
     std::condition_variable wake;
     std::deque<std::unique_ptr<Upload>> queue;
-    std::map<void*,std::set<unsigned int>> pending;
+    std::map<void*,std::set<uint64_t>> pending;
     std::map<void*,CompletedTextureStats> counts;
     std::map<void*,std::vector<CachedEvent>> events;
     std::thread worker;
@@ -58,7 +60,7 @@ class Completions {
                 // and queue subsequent uploads while rendering continues.
                 OTK_ERROR_CHECK(waitBackgroundEvent(job->completed));
                 job->publish();
-                const auto owner=job->owner;const auto page=job->page;const bool tile=job->tile;
+                const auto owner=job->owner;const auto key=job->key;const bool tile=job->tile,release=job->release;
                 // Only a completed, published event is recycled. No reader
                 // outside this worker observes its handle or waits on it.
                 if(reuseEvents()) {
@@ -70,8 +72,8 @@ class Completions {
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     auto it=pending.find(owner);
-                    if(tile)++counts[owner].tiles;else ++counts[owner].samplers;
-                    it->second.erase(page);
+                    if(!release){if(tile)++counts[owner].tiles;else ++counts[owner].samplers;}
+                    it->second.erase(key);
                     if(it->second.empty())pending.erase(it);
                 }
                 wake.notify_all();
@@ -92,7 +94,7 @@ public:
     void enqueue(std::unique_ptr<Upload> job) {
         std::unique_lock<std::mutex> lock(mutex);
         wake.wait(lock,[&]{return !draining;});
-        if(!pending[job->owner].insert(job->page).second)
+        if(!pending[job->owner].insert(job->key).second)
             throw std::runtime_error("Duplicate in-flight texture upload");
         queue.push_back(std::move(job));
         if(!worker.joinable())worker=std::thread([this]{run();});
@@ -155,11 +157,20 @@ public:
     }
 };
 Completions& completions() { static Completions queue;return queue; }
+std::mutex unmapMutex;
+std::map<void*,std::set<unsigned int>> unmapping;
 std::unique_ptr<framecapture::Recorder>& pagingRecorder() {
     static thread_local std::unique_ptr<framecapture::Recorder> recorder;
     return recorder;
 }
 } // namespace
+bool beginTexturePageUnmap(void* owner,unsigned int page) {
+    std::lock_guard<std::mutex> lock(unmapMutex);return unmapping[owner].insert(page).second;
+}
+void endTexturePageUnmap(void* owner,unsigned int page) {
+    std::lock_guard<std::mutex> lock(unmapMutex);auto it=unmapping.find(owner);
+    if(it!=unmapping.end()){it->second.erase(page);if(it->second.empty())unmapping.erase(it);}
+}
 void enqueueTextureUpload(CUstream stream,void* owner,unsigned int page,std::function<void()> publish,bool tile) {
     if(capturingTextureTransfer()) {
         if(recycleCompletedTextureTransfers())deferTextureTransferAction(std::move(publish));
@@ -167,14 +178,26 @@ void enqueueTextureUpload(CUstream stream,void* owner,unsigned int page,std::fun
         return;
     }
     auto job=std::unique_ptr<Upload>(new Upload);
-    job->owner=owner;job->page=page;job->publish=std::move(publish);
+    job->owner=owner;job->page=page;job->key=page;job->publish=std::move(publish);
     job->tile=tile;
     OTK_ERROR_CHECK(cuCtxGetCurrent(&job->context));
     job->completed=completions().acquire(owner,job->context);
     OTK_ERROR_CHECK(cuEventRecord(job->completed,stream));
     completions().enqueue(std::move(job));
 }
+void enqueueTextureRelease(CUstream stream,void* owner,std::function<void()> release) {
+    static std::atomic<uint64_t> sequence{0};
+    auto job=std::make_unique<Upload>();
+    job->owner=owner;job->key=(uint64_t(1)<<63)|sequence.fetch_add(1,std::memory_order_relaxed);
+    job->release=true;job->publish=std::move(release);
+    OTK_ERROR_CHECK(cuCtxGetCurrent(&job->context));
+    job->completed=completions().acquire(owner,job->context);
+    OTK_ERROR_CHECK(cuEventRecord(job->completed,stream));
+    completions().enqueue(std::move(job));
+}
 bool textureUploadPending(void* owner,unsigned int page) {
+    {std::lock_guard<std::mutex> lock(unmapMutex);auto it=unmapping.find(owner);
+        if(it!=unmapping.end()&&it->second.count(page))return true;}
     // A batched transfer registers its completion before dropping its own
     // pending marker. Inspect the earlier stage first so a concurrent handoff
     // cannot make a still-uploading page appear absent from both stages.

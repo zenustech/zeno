@@ -36,6 +36,7 @@ ZENO_TRANSFER_API void releaseTextureUploadStream(void* owner);
 ZENO_TRANSFER_API bool beginBatchedTextureUnmaps(void* owner,CUstream stream);
 ZENO_TRANSFER_API void endBatchedTextureUnmaps();
 ZENO_TRANSFER_API void afterTextureUnmaps(std::function<void()> release);
+ZENO_TRANSFER_API void afterTextureUnmaps(void* owner,CUstream stream,std::function<void()> release);
 ZENO_TRANSFER_API bool retainTextureStandby();
 ZENO_TRANSFER_API bool recycleCompletedTextureTransfers();
 
