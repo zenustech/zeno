@@ -1655,6 +1655,9 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     
     if (refresh) {
         clearShaderCoreLUT();
+        // A full module refresh also invalidates compiled callable programs.
+        // Pipeline relinks and stack-depth updates retain their cache.
+        OptixUtil::clearCallableProgramCache();
 
         OptixUtil::_compile_group.run([&] () {
 
@@ -1789,7 +1792,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
 
     for (int i = 0; i < shaders.size(); i++) {
         const bool shader_source_dirty = shaders[i]->dirty;
-        if (!refresh && !shader_source_dirty) { continue; }
+        // A clean source may move to a different slot when shaders are added.
+        // Reconcile its wrapper; the program comparison below retains reuse.
         shaders[i]->dirty = false;
 
 OptixUtil::_compile_group.run([&shaders, i, shader_source_dirty] () {
