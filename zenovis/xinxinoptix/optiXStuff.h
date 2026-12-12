@@ -25,6 +25,7 @@
 #include <sutil/PPMLoader.h>
 #include <optix_stack_size.h>
 #include "NvrtcWorker.h"
+#include "optixPathTracer.h"
 #include "AllocatorBudget.h"
 #include "VideoMemoryProbe.h"
 #include "ClusterRuntime.h"
@@ -86,12 +87,19 @@ static void context_log_cb( unsigned int level, const char* tag, const char* mes
 namespace OptixUtil
 {
     using namespace xinxinoptix;
+enum ShaderCompileFeature : unsigned int {
+    ShaderFeatureSharc = 1u,
+    ShaderFeatureCaustics = 2u,
+    ShaderFeaturesAll = ShaderFeatureSharc | ShaderFeatureCaustics
+};
 ////these are all material independent stuffs;
 inline raii<OptixDeviceContext>             context                  ;
 
 inline OptixPipelineCompileOptions          pipeline_compile_options ;
 inline raii<OptixPipeline>                  pipeline                 ;
 
+inline raii<OptixModule> cluster_texture_module;
+inline raii<OptixProgramGroup> cluster_texture_library_group;
 inline raii<OptixModule>                    raygen_module            ;
 inline raii<OptixProgramGroup>              raygen_prog_group        ;
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
@@ -127,6 +135,8 @@ inline void resetPipelineProgramGroupsDirty(bool dirty = false);
 
 inline void resetAll() {
 
+    cluster_texture_library_group.reset();
+    cluster_texture_module.reset();
     raygen_prog_group.reset();
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
     sharc_update_raygen_prog_group.reset();
@@ -660,12 +670,22 @@ inline bool createModule(
     const char *name,
     const std::vector<std::string>& macros = {},
     tbb::task_group* _c_group = nullptr,
-    std::string* compiled_ptx = nullptr)
+    std::string* compiled_ptx = nullptr,
+    unsigned int features = ShaderFeaturesAll)
 {
     const auto module_kind = classifyCompileModule(name);
 
     OptixModuleCompileOptions module_compile_options = OptixUtil::DefaultCompileOptions();
     module_compile_options.maxRegisterCount  = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
+    const uint32_t disabledSharcPass = static_cast<uint32_t>(SharcPass::Disabled);
+    const OptixModuleCompileBoundValueEntry sharcBinding {
+        offsetof(Params, sharc) + offsetof(SharcLaunchParameters, pass),
+        sizeof(disabledSharcPass), &disabledSharcPass, "SHARC disabled"
+    };
+    if (!(features & ShaderFeatureSharc)) {
+        module_compile_options.boundValues = &sharcBinding;
+        module_compile_options.numBoundValues = 1;
+    }
 
     char log[16384] = {};
     size_t sizeof_log = sizeof( log );
@@ -714,6 +734,16 @@ inline bool createModule(
     }
 
     std::string flat_macros = "";
+    if (pipeline_compile_options.allowClusteredGeometry) {
+        const char* option = "--define-macro=ZENO_CLUSTER_TEXTURE_LIBRARY=1";
+        compilerOptions.push_back(option);
+        flat_macros += std::string(option) + "\n";
+    }
+    if (!(features & ShaderFeatureCaustics)) {
+        const char* option = "--define-macro=ZENO_SHADER_MNEE=0";
+        compilerOptions.push_back(option);
+        flat_macros += std::string(option) + "\n";
+    }
     if(const auto* prediction=std::getenv("ZENO_CLAS_TEXTURE_LOOKAHEAD");prediction&&*prediction=='1') {
         const char* option="--define-macro=ZENO_CLAS_TEXTURE_LOOKAHEAD=1";
         compilerOptions.push_back(option);flat_macros+=std::string(option)+"\n";
@@ -1776,12 +1806,13 @@ struct OptixShaderCore {
         _occlusionEntry = occlusionEntry;
     }
 
-    bool loadProgram(uint idx, const std::vector<std::string> &macro_list = {}, tbb::task_group* _c_group = nullptr)
+    bool loadProgram(uint idx, const std::vector<std::string> &macro_list = {}, tbb::task_group* _c_group = nullptr,
+                     unsigned int features = ShaderFeaturesAll)
     {
         std::string tmp_name = "MatShader.cu";
         tmp_name = "$" + std::to_string(idx) + tmp_name;
 
-        if(createModule(module.reset(), context, _source, tmp_name.c_str(), macro_list, _c_group))
+        if(createModule(module.reset(), context, _source, tmp_name.c_str(), macro_list, _c_group, nullptr, features))
         {
             // std::cout<<"module created"<<std::endl;
 
@@ -2070,16 +2101,19 @@ inline void createPipeline(uint tree_depth, bool shaderDirty)
     pipeline_link_options.maxTraceDepth            = 2;
 
     size_t num_progs = 3 + rtMaterialShaders.size() * 2;
+    const bool textureLibrary = cluster_texture_library_group.handle != nullptr;
+    if (textureLibrary) ++num_progs;
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
-    ++num_progs;
+    if (sharc_update_raygen_prog_group.handle) ++num_progs;
 #endif
     num_progs += rtMaterialShaders.size(); // callables;
 
     std::vector<OptixProgramGroup> program_groups(num_progs, {});
     size_t program_index = 0;
     program_groups[program_index++] = raygen_prog_group;
+    if (textureLibrary) program_groups[program_index++] = cluster_texture_library_group;
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
-    program_groups[program_index++] = sharc_update_raygen_prog_group;
+    if (sharc_update_raygen_prog_group.handle) program_groups[program_index++] = sharc_update_raygen_prog_group;
 #endif
     program_groups[program_index++] = radiance_miss_group;
     program_groups[program_index++] = occlusion_miss_group;
@@ -2108,8 +2142,9 @@ inline void createPipeline(uint tree_depth, bool shaderDirty)
 
     OptixStackSizes stack_sizes = {};
     OPTIX_CHECK( optixUtilAccumulateStackSizes( raygen_prog_group,    &stack_sizes, pipeline ) );
+    if (textureLibrary) OPTIX_CHECK(optixUtilAccumulateStackSizes(cluster_texture_library_group, &stack_sizes, pipeline));
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
-    OPTIX_CHECK( optixUtilAccumulateStackSizes( sharc_update_raygen_prog_group, &stack_sizes, pipeline ) );
+    if (sharc_update_raygen_prog_group.handle) OPTIX_CHECK( optixUtilAccumulateStackSizes( sharc_update_raygen_prog_group, &stack_sizes, pipeline ) );
 #endif
     OPTIX_CHECK( optixUtilAccumulateStackSizes( radiance_miss_group,  &stack_sizes, pipeline ) );
     OPTIX_CHECK( optixUtilAccumulateStackSizes( occlusion_miss_group, &stack_sizes, pipeline ) );

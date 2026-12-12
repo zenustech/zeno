@@ -1,4 +1,5 @@
 #include "NvrtcCompileProtocol.h"
+#include "NvrtcCache.h"
 
 #include <nvrtc.h>
 #include <sutil/sutil.h>
@@ -147,7 +148,14 @@ int main(int argc, char** argv)
         const auto request = argc == 3
             ? zeno_nvrtc_ipc::readRequest(argv[1])
             : zeno_nvrtc_ipc::readRequest(std::cin);
-        response.success = compileShader(response.data, response.log, request);
+        const auto headers=zeno::nvrtc_cache::headersFingerprint(sutil::getIncPathTab(),sutil::getIncFileTab());
+        if(request.headersFingerprint!=headers ||
+           (!request.compilerFingerprint.empty() && request.compilerFingerprint!=zeno::nvrtc_cache::compilerFingerprint())) {
+            response.retryInProcess=true;
+            response.log="NVRTC helper inputs differ (headers="+std::to_string(request.headersFingerprint!=headers)+
+                ", compiler="+std::to_string(!request.compilerFingerprint.empty()&&request.compilerFingerprint!=zeno::nvrtc_cache::compilerFingerprint())+
+                ")";
+        } else response.success = compileShader(response.data, response.log, request);
     } catch (const std::exception& e) {
         response.success = false;
         response.log = e.what();

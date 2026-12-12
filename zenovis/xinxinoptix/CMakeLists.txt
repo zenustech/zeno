@@ -359,6 +359,9 @@ set(FILE_LIST
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@TextureFootprint.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@TextureSampling.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterMaterialShader.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureSampling.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureSamplingImpl.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureSampling.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterMatShader.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureFallback.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureHistory.h
@@ -495,8 +498,11 @@ foreach (FILE_INFO IN ITEMS ${FILE_LIST})
     # Shader contents are embedded at configure time; edits must rerun CMake.
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${FILE_PATH}")
     set(DUMMY_SOURCE_FILE ${CMAKE_CURRENT_BINARY_DIR}/${ENCODED_FILE}_bundle.cpp)
-    # SDK replacements can preserve older timestamps. Compare contents instead.
-    file(SHA256 "${FILE_PATH}" NVRTC_SOURCE_HASH)
+    # Use the same compiler input on Windows and in source snapshots. Raw
+    # LF/CRLF differences otherwise invalidate the entire NVRTC header cache.
+    file(READ "${FILE_PATH}" NVRTC_SOURCE_CONTENTS)
+    string(REPLACE "\r\n" "\n" NVRTC_SOURCE_CONTENTS "${NVRTC_SOURCE_CONTENTS}")
+    string(SHA256 NVRTC_SOURCE_HASH "${NVRTC_SOURCE_CONTENTS}")
     set(NVRTC_HASH_FILE "${DUMMY_SOURCE_FILE}.sha256")
     set(NVRTC_PREVIOUS_HASH "")
     if (EXISTS "${NVRTC_HASH_FILE}")
@@ -506,7 +512,7 @@ foreach (FILE_INFO IN ITEMS ${FILE_LIST})
         NOT "${NVRTC_SOURCE_HASH}" STREQUAL "${NVRTC_PREVIOUS_HASH}")
 
         message(STATUS "Encoding NVRTC header: ${FILE_PATH}")
-        file(READ ${FILE_PATH} HEX_CONTENTS HEX)
+        string(HEX "${NVRTC_SOURCE_CONTENTS}" HEX_CONTENTS)
         string(REGEX MATCHALL "([A-Za-z0-9][A-Za-z0-9])" SEPARATED_HEX "${HEX_CONTENTS}")
         list(JOIN SEPARATED_HEX ",\n0x" FORMATTED_HEX)
         string(PREPEND FORMATTED_HEX "0x")
@@ -522,6 +528,18 @@ foreach (FILE_INFO IN ITEMS ${FILE_LIST})
     target_sources(zenovis PRIVATE ${DUMMY_SOURCE_FILE})
 endforeach()
 
+add_library(zeno_nvrtc_cache STATIC NvrtcCache.cpp NvrtcCache.h)
+set_target_properties(zeno_nvrtc_cache PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_features(zeno_nvrtc_cache PUBLIC cxx_std_17)
+target_link_libraries(zeno_nvrtc_cache PUBLIC CUDA::nvrtc ${CMAKE_DL_LIBS})
+if(WIN32)
+    find_package(cryptopp CONFIG REQUIRED)
+    target_link_libraries(zeno_nvrtc_cache PUBLIC cryptopp::cryptopp)
+else()
+    target_link_libraries(zeno_nvrtc_cache PUBLIC cryptopp)
+endif()
+target_link_libraries(zenovis PRIVATE zeno_nvrtc_cache)
+
 add_executable(zeno_nvrtc_helper
     NvrtcCompileHelper.cpp
     NvrtcCompileProtocol.h
@@ -534,7 +552,7 @@ target_include_directories(zeno_nvrtc_helper PRIVATE
     .
     ${CMAKE_CURRENT_BINARY_DIR}
 )
-target_link_libraries(zeno_nvrtc_helper PRIVATE CUDA::nvrtc)
+target_link_libraries(zeno_nvrtc_helper PRIVATE CUDA::nvrtc zeno_nvrtc_cache)
 add_dependencies(zenovis zeno_nvrtc_helper)
 
 set(_zeno_saved_vcpkg_applocal_deps "${VCPKG_APPLOCAL_DEPS}")
@@ -557,6 +575,7 @@ if(MSVC)
     target_compile_options(zeno_sharc_spike_test PRIVATE /EHsc)
 endif()
 target_link_libraries(zeno_sharc_spike_test PRIVATE
+    zeno_nvrtc_cache
     CUDA::cudart_static
     CUDA::nvrtc
     CUDA::cuda_driver)

@@ -2662,8 +2662,10 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
             );
         }
         bool scenePrepared = false;
+        const bool shaderFeatureUpdate = xinxinoptix::shaderFeaturesNeedUpdate();
+        matNeedUpdate |= shaderFeatureUpdate;
         bool second_matNeedUpdate = zeno::getSession().userData().get2<bool>("viewport-optix-matNeedUpdate", true);
-        second_matNeedUpdate = second_matNeedUpdate || cached_shaders.empty();
+        second_matNeedUpdate = second_matNeedUpdate || cached_shaders.empty() || shaderFeatureUpdate;
         if ((meshNeedUpdate || matNeedUpdate || staticNeedUpdate) && second_matNeedUpdate) {
             std::random_device rd;
             std::mt19937 gen(rd());
@@ -2718,7 +2720,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 return default_shader;
             };
 
-            bool ShaderDirty = false;
+            bool ShaderDirty = shaderFeatureUpdate;
             std::vector<std::string> dirtyShaderNames {};
             const auto shaderCount = cached_shaders.size();
             

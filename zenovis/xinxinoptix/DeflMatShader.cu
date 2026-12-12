@@ -15,7 +15,9 @@
 
 #include "DisneyBRDF.h"
 #include "DisneyBSDF.h"
+#if !defined(ZENO_SHADER_MNEE) || ZENO_SHADER_MNEE
 #include "Mnee.h"
+#endif
 #include "SharcDevice.h"
 #include "ClusterMaterialShader.h"
 #include "WaterGeometry.h"
@@ -1326,6 +1328,7 @@ extern "C" __global__ void __closesthit__radiance()
         mats.specular = coming_out_from_sss?0:mats.specular;
         auto vdir = dot(prd->sssDirBegin,prd->geometryNormal)>0?prd->sssDirBegin:prd->direction;
         const float3 directRayDir = coming_out_from_sss ? -vdir : ray_dir;
+#if !defined(ZENO_SHADER_MNEE) || ZENO_SHADER_MNEE
         if (rt_data->causticReceiver) {
             auto taskMnee = [&](const LightSampleRecord& lightSample,
                                 const float3& lightEmission,
@@ -1354,7 +1357,9 @@ extern "C" __global__ void __closesthit__radiance()
             };
             DirectLighting<true>(shadowPRD, shadingP, directRayDir, evalBxDF, &taskAux, &taskMnee);
         }
-        else {
+        else
+#endif
+        {
             DirectLighting<true>(shadowPRD, shadingP, directRayDir, evalBxDF, &taskAux);
         }
 

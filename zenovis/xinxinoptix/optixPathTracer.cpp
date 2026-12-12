@@ -421,7 +421,10 @@ static bool prepareSharc(PathTracerState& state)
         state.sharc_failed = false;
     }
 
-    if (!user_data.get2<bool>("optix-sharc", true)) {
+    // Replay and viewport settings may change after shader preparation. Keep
+    // this frame on the complete old variant until its replacement is ready.
+    if (!user_data.get2<bool>("optix-sharc", true) || shaderFeaturesNeedUpdate() ||
+        !OptixUtil::sharc_update_raygen_prog_group.handle) {
         if (state.params.sharc.pass != static_cast<uint32_t>(SharcPass::Disabled)) {
             // A later runtime re-enable must not reuse cache data that could
             // have gone stale while SHARC was disabled.
@@ -752,11 +755,13 @@ static void createSBT( PathTracerState& state, bool raygen=false)
 
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
     raii<CUdeviceptr>& d_sharc_update_raygen_record = OptixUtil::d_sharc_update_raygen_record;
-    d_sharc_update_raygen_record.resize(raygen_record_size);
-    RayGenRecord sharc_update_rg_sbt = {};
-    OPTIX_CHECK(optixSbtRecordPackHeader(OptixUtil::sharc_update_raygen_prog_group, &sharc_update_rg_sbt));
-    CUDA_CHECK(cudaMemcpy(reinterpret_cast<void*>(static_cast<CUdeviceptr>(d_sharc_update_raygen_record)),
-        &sharc_update_rg_sbt, raygen_record_size, cudaMemcpyHostToDevice));
+    if (OptixUtil::sharc_update_raygen_prog_group.handle) {
+        d_sharc_update_raygen_record.resize(raygen_record_size);
+        RayGenRecord sharc_update_rg_sbt = {};
+        OPTIX_CHECK(optixSbtRecordPackHeader(OptixUtil::sharc_update_raygen_prog_group, &sharc_update_rg_sbt));
+        CUDA_CHECK(cudaMemcpy(reinterpret_cast<void*>(static_cast<CUdeviceptr>(d_sharc_update_raygen_record)),
+            &sharc_update_rg_sbt, raygen_record_size, cudaMemcpyHostToDevice));
+    }
 #endif
 
     raii<CUdeviceptr>  &d_miss_records = OptixUtil::d_miss_records;
@@ -1722,7 +1727,31 @@ void buildLightTree() {
 
 }
 
-using ShaderCoreKey = std::tuple<std::string, ShaderMark>;
+using ShaderCoreBaseKey = std::tuple<std::string, ShaderMark>;
+using ShaderCoreKey = std::tuple<std::string, ShaderMark, unsigned int>;
+inline std::map<ShaderCoreBaseKey, unsigned int> selectedShaderFeatures;
+inline std::optional<bool> compiledShaderSharcSupport;
+
+static bool shaderSharcSupport()
+{
+#if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
+    return zeno::getSession().userData().get2<bool>("optix-sharc", true);
+#else
+    return false;
+#endif
+}
+
+bool shaderFeaturesNeedUpdate()
+{
+    return compiledShaderSharcSupport && *compiledShaderSharcSupport != shaderSharcSupport();
+}
+
+static ShaderCoreKey shaderCoreKey(std::string filename, ShaderMark mark)
+{
+    const auto it = selectedShaderFeatures.find(ShaderCoreBaseKey{filename, mark});
+    const auto features = it != selectedShaderFeatures.end() ? it->second : OptixUtil::ShaderFeaturesAll;
+    return {std::move(filename), mark, features};
+}
 inline std::map<ShaderCoreKey, std::shared_ptr<OptixUtil::OptixShaderCore>> shaderCoreLUT {};
 inline std::mutex shaderCoreLUTMutex;
 
@@ -1756,6 +1785,20 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
 
     OptixUtil::resetShaderModuleBuildStats();
 
+    const bool sharcSupport = shaderSharcSupport();
+    compiledShaderSharcSupport = sharcSupport;
+    selectedShaderFeatures.clear();
+    for (const auto& shader : shaders) {
+        if (!shader) continue;
+        auto& features = selectedShaderFeatures[ShaderCoreBaseKey{shader->filename, shader->mark}];
+        if (sharcSupport) features |= OptixUtil::ShaderFeatureSharc;
+        if (!shader->parameters.empty()) {
+            const auto parameters = nlohmann::json::parse(shader->parameters);
+            if (parameters.is_object() && parameters.value("causticReceiver", false))
+                features |= OptixUtil::ShaderFeatureCaustics;
+        }
+    }
+
     timer.tick();
     OptixUtil::resetPipelineProgramGroupsDirty(refresh);
     int dirty_shader_count = 0;
@@ -1768,7 +1811,14 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         refresh || dirty_shader_count >= OptixUtil::callableNvrtcHelperDirtyThreshold());
     
     if (refresh) {
+        OptixUtil::cluster_texture_library_group.reset();
+        OptixUtil::cluster_texture_module.reset();
         clearShaderCoreLUT();
+#if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
+        OptixUtil::sharc_update_raygen_prog_group.reset();
+        OptixUtil::sharc_update_raygen_module.reset();
+        OptixUtil::d_sharc_update_raygen_record.reset();
+#endif
 
         OptixUtil::_compile_group.run([&] () {
 
@@ -1788,7 +1838,10 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             OptixUtil::createRenderGroups(OptixUtil::context, OptixUtil::raygen_module);
         });
 
+    } // refresh
+
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
+    if (sharcSupport && !OptixUtil::sharc_update_raygen_module.handle) {
         OptixUtil::_compile_group.run([&] () {
             const std::vector<std::string> sharc_update_macros {
                 "--define-macro=__AOV__=0",
@@ -1808,125 +1861,143 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
                 OptixUtil::context,
                 OptixUtil::sharc_update_raygen_module);
         });
+    }
 #endif
 
-        if (requireSphereObj) {
+    if (requireSphereObj && (refresh || !findShaderCore(shaderCoreKey("DeflMatShader.cu", ShaderMark::Sphere)))) {
 
-            OptixUtil::_compile_group.run([&] () {
-                auto shader_string = sutil::lookupIncFile("DeflMatShader.cu"); 
+        OptixUtil::_compile_group.run([&] () {
+            auto shader_string = sutil::lookupIncFile("DeflMatShader.cu");
+            auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
+            shaderCore->moduleIS = &OptixUtil::sphere_ism;
+
+            std::vector<std::string> macros = {"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=1"};
+            shaderCore->loadProgram(1, macros, nullptr, std::get<2>(shaderCoreKey("DeflMatShader.cu", ShaderMark::Sphere)));
+            storeShaderCore(shaderCoreKey("DeflMatShader.cu", ShaderMark::Sphere), shaderCore);
+        });
+    }
+
+    if (requireVolumeObj && (refresh || !findShaderCore(shaderCoreKey("volume.cu", ShaderMark::Volume)))) {
+
+        OptixUtil::_compile_group.run([&] () {
+            auto shader_string = sutil::lookupIncFile("volume.cu");
+            auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string,
+                                                    "__closesthit__radiance_volume", "__anyhit__occlusion_volume", "__intersection__volume");
+            shaderCore->loadProgram(4, {}, nullptr, std::get<2>(shaderCoreKey("volume.cu", ShaderMark::Volume)));
+            storeShaderCore(shaderCoreKey("volume.cu", ShaderMark::Volume), shaderCore);
+        });
+    }
+
+    if (usesCurveTypeFlags) {
+
+        OptixUtil::_compile_group.run([&] () {
+            auto shader_string = sutil::lookupIncFile("DeflMatShader.cu");
+            std::vector<std::string> macros = {"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=2"};
+
+            const std::vector<std::tuple<OptixPrimitiveTypeFlags, OptixModule*, ShaderMark>> curveTypes {
+
+                { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_QUADRATIC_BSPLINE, &OptixUtil::round_quadratic_ism, ShaderMark::CURVE_QUADRATIC },
+                { OPTIX_PRIMITIVE_TYPE_FLAGS_FLAT_QUADRATIC_BSPLINE,  &OptixUtil::flat_quadratic_ism,  ShaderMark::CURVE_RIBBON    },
+                { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE,     &OptixUtil::round_cubic_ism,     ShaderMark::CURVE_CUBIC     },
+
+                { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR,       &OptixUtil::round_linear_ism, ShaderMark::CURVE_LINEAR },
+                { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CATMULLROM,   &OptixUtil::round_catrom_ism, ShaderMark::CURVE_CATROM },
+                { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BEZIER, &OptixUtil::round_bezier_ism, ShaderMark::CURVE_BEZIER },
+            };
+
+            for (auto& [tflag, module_ptr, mark]: curveTypes) {
+
+                bool ignore = !(usesCurveTypeFlags & tflag);
+                if (ignore || (!refresh && findShaderCore(shaderCoreKey("DeflMatShader.cu", mark)))) continue;
+
                 auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
-                shaderCore->moduleIS = &OptixUtil::sphere_ism;
+                shaderCore->moduleIS = module_ptr;
 
-                std::vector<std::string> macros = {"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=1"};
-                shaderCore->loadProgram(1, macros);
-                storeShaderCore(ShaderCoreKey{"DeflMatShader.cu", ShaderMark::Sphere}, shaderCore);
-            });
-        }
+                shaderCore->loadProgram(10, macros, nullptr, std::get<2>(shaderCoreKey("DeflMatShader.cu", mark)));
+                storeShaderCore(shaderCoreKey("DeflMatShader.cu", mark), shaderCore);
+            }
+        });
+    } // usesCurveTypeFlags
 
-        if (requireVolumeObj) {
-
-            OptixUtil::_compile_group.run([&] () {
-                auto shader_string = sutil::lookupIncFile("volume.cu");
-                auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, 
-                                                        "__closesthit__radiance_volume", "__anyhit__occlusion_volume", "__intersection__volume");
-                shaderCore->loadProgram(4);
-                storeShaderCore(ShaderCoreKey{"volume.cu", ShaderMark::Volume}, shaderCore);
-            });
-        }
-
-        if (usesCurveTypeFlags) {
-
-            OptixUtil::_compile_group.run([&] () {
-                auto shader_string = sutil::lookupIncFile("DeflMatShader.cu"); 
-                std::vector<std::string> macros = {"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=2"};
-
-                const std::vector<std::tuple<OptixPrimitiveTypeFlags, OptixModule*, ShaderMark>> curveTypes {
-
-                    { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_QUADRATIC_BSPLINE, &OptixUtil::round_quadratic_ism, ShaderMark::CURVE_QUADRATIC },
-                    { OPTIX_PRIMITIVE_TYPE_FLAGS_FLAT_QUADRATIC_BSPLINE,  &OptixUtil::flat_quadratic_ism,  ShaderMark::CURVE_RIBBON    },
-                    { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BSPLINE,     &OptixUtil::round_cubic_ism,     ShaderMark::CURVE_CUBIC     },
-
-                    { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR,       &OptixUtil::round_linear_ism, ShaderMark::CURVE_LINEAR },
-                    { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CATMULLROM,   &OptixUtil::round_catrom_ism, ShaderMark::CURVE_CATROM },
-                    { OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BEZIER, &OptixUtil::round_bezier_ism, ShaderMark::CURVE_BEZIER },
-                };
-
-                for (auto& [tflag, module_ptr, mark]: curveTypes) {
-
-                    bool ignore = !(usesCurveTypeFlags & tflag);
-                    if (ignore) continue;
-
-                    auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
-                    shaderCore->moduleIS = module_ptr;
-
-                    shaderCore->loadProgram(10, macros);
-                    storeShaderCore(ShaderCoreKey{"DeflMatShader.cu", mark}, shaderCore);
-                }
-            });
-        } // usesCurveTypeFlags
-        
-    } // refresh
-
-    const auto triangleKey=ShaderCoreKey{"DeflMatShader.cu",ShaderMark::Mesh};
+    const auto triangleKey=shaderCoreKey("DeflMatShader.cu",ShaderMark::Mesh);
     const bool requireTriangleShader=requireTriangObj && std::any_of(shaders.begin(),shaders.end(),[](const auto& shader) {
         return shader->filename=="DeflMatShader.cu" && shader->mark==ShaderMark::Mesh;
     });
     if(requireTriangleShader && (refresh || !findShaderCore(triangleKey))) {
         OptixUtil::_compile_group.run([triangleKey] {
             auto core=std::make_shared<OptixUtil::OptixShaderCore>(sutil::lookupIncFile("DeflMatShader.cu"),"__closesthit__radiance","__anyhit__shadow_cutout");
-            if(!core->loadProgram(0,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}))
+            if(!core->loadProgram(0,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}, nullptr, std::get<2>(triangleKey)))
                 throw std::runtime_error("Triangle hit program failed to compile");
             storeShaderCore(triangleKey,core);
         });
     }
 
-    const auto clusterKey=ShaderCoreKey{"ClusterMatShader.cu",ShaderMark::Mesh};
+    const auto clusterKey=shaderCoreKey("ClusterMatShader.cu",ShaderMark::Mesh);
     const bool requireClusterShader=std::any_of(shaders.begin(),shaders.end(),[](const auto& shader){return shader->filename=="ClusterMatShader.cu";});
     if(requireClusterShader && (refresh || !findShaderCore(clusterKey))) {
         OptixUtil::_compile_group.run([clusterKey,opaqueShadowProgram] {
             auto core=std::make_shared<OptixUtil::OptixShaderCore>(sutil::lookupIncFile("ClusterMatShader.cu"),"__closesthit__radiance","__anyhit__shadow_cutout");
             core->opaqueOcclusionClosestHit=opaqueShadowProgram;
-            core->loadProgram(5,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"});
+            if (!core->loadProgram(5,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}, nullptr, std::get<2>(clusterKey)))
+                throw std::runtime_error("Cluster hit program failed to compile");
             storeShaderCore(clusterKey,core);
         });
     }
-    const auto waterKey=ShaderCoreKey{"WaterHitShader.cu",ShaderMark::Mesh};
+    const auto waterKey=shaderCoreKey("WaterHitShader.cu",ShaderMark::Mesh);
     const bool requireWaterShader=std::any_of(shaders.begin(),shaders.end(),[](const auto& shader){return shader->filename=="WaterHitShader.cu";});
     if(requireWaterShader && (refresh || !findShaderCore(waterKey))) {
         OptixUtil::_compile_group.run([waterKey] {
             auto core=std::make_shared<OptixUtil::OptixShaderCore>(sutil::lookupIncFile("WaterHitShader.cu"),"__closesthit__radiance","__anyhit__shadow_cutout");
-            if(!core->loadProgram(6,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}))
+            if(!core->loadProgram(6,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}, nullptr, std::get<2>(waterKey)))
                 throw std::runtime_error("Water hit program failed to compile");
             storeShaderCore(waterKey,core);
         });
     }
-    const auto megaSurfaceKey=ShaderCoreKey{"MegaSurfaceHitShader.cu",ShaderMark::Mesh};
+    const auto megaSurfaceKey=shaderCoreKey("MegaSurfaceHitShader.cu",ShaderMark::Mesh);
     const bool requireMegaSurfaceShader=std::any_of(shaders.begin(),shaders.end(),[](const auto& shader){return shader->filename=="MegaSurfaceHitShader.cu";});
     if(requireMegaSurfaceShader && (refresh || !findShaderCore(megaSurfaceKey))) {
         OptixUtil::_compile_group.run([megaSurfaceKey] {
             auto core=std::make_shared<OptixUtil::OptixShaderCore>(sutil::lookupIncFile("MegaSurfaceHitShader.cu"),"__closesthit__radiance","__anyhit__shadow_cutout");
             core->materialOcclusionClosestHit=true;
-            if(!core->loadProgram(7,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}))
+            if(!core->loadProgram(7,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}, nullptr, std::get<2>(megaSurfaceKey)))
                 throw std::runtime_error("Mega surface hit program failed to compile");
             storeShaderCore(megaSurfaceKey,core);
         });
     }
-    if (requireTriangLight && (refresh || !findShaderCore(ShaderCoreKey{"Light.cu", ShaderMark::Mesh}))) {
+    if (requireTriangLight && (refresh || !findShaderCore(shaderCoreKey("Light.cu", ShaderMark::Mesh)))) {
         OptixUtil::_compile_group.run([&] () {
             auto shader_string = sutil::lookupIncFile("Light.cu");
             auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
-            shaderCore->loadProgram(2);
-            storeShaderCore(ShaderCoreKey{"Light.cu", ShaderMark::Mesh}, shaderCore);
+            shaderCore->loadProgram(2, {}, nullptr, std::get<2>(shaderCoreKey("Light.cu", ShaderMark::Mesh)));
+            storeShaderCore(shaderCoreKey("Light.cu", ShaderMark::Mesh), shaderCore);
         });
     }
 
-    if (requireSphereLight && (refresh || !findShaderCore(ShaderCoreKey{"Light.cu", ShaderMark::Sphere}))) {
+    if (requireSphereLight && (refresh || !findShaderCore(shaderCoreKey("Light.cu", ShaderMark::Sphere)))) {
         OptixUtil::_compile_group.run([&] () {
             auto shader_string = sutil::lookupIncFile("Light.cu");
             auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
             shaderCore->moduleIS = &OptixUtil::sphere_ism;
-            shaderCore->loadProgram(3);
-            storeShaderCore(ShaderCoreKey{"Light.cu", ShaderMark::Sphere}, shaderCore);
+            shaderCore->loadProgram(3, {}, nullptr, std::get<2>(shaderCoreKey("Light.cu", ShaderMark::Sphere)));
+            storeShaderCore(shaderCoreKey("Light.cu", ShaderMark::Sphere), shaderCore);
+        });
+    }
+
+    if (OptixUtil::pipeline_compile_options.allowClusteredGeometry &&
+        (refresh || !OptixUtil::cluster_texture_module.handle)) {
+        OptixUtil::_compile_group.run([] {
+            if (!OptixUtil::createModule(OptixUtil::cluster_texture_module.reset(), OptixUtil::context,
+                    sutil::lookupIncFile("ClusterTextureSampling.cu"), "$8MatShader.cu"))
+                throw std::runtime_error("Cluster texture library failed to compile");
+            OptixProgramGroupDesc desc{};
+            desc.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+            desc.raygen.module = OptixUtil::cluster_texture_module;
+            desc.raygen.entryFunctionName = "__raygen__clusterTextureLibrary";
+            OptixProgramGroupOptions options{};
+            char log[2048]{};size_t sizeof_log=sizeof(log);
+            OPTIX_CHECK_LOG(optixProgramGroupCreate(OptixUtil::context, &desc, 1, &options, log, &sizeof_log,
+                &OptixUtil::cluster_texture_library_group.reset()));
+            OptixUtil::markPipelineProgramGroupsDirty();
         });
     }
 
@@ -1937,17 +2008,13 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
 
     for (int i = 0; i < shaders.size(); i++) {
         const bool shader_source_dirty = shaders[i]->dirty;
-        if (!refresh && !shader_source_dirty) { continue; }
+        const auto shaderCore = findShaderCore(shaderCoreKey(shaders[i]->filename, shaders[i]->mark));
+        if (!refresh && !shader_source_dirty && OptixUtil::rtMaterialShaders[i].core == shaderCore) { continue; }
         shaders[i]->dirty = false;
 
-OptixUtil::_compile_group.run([&shaders, i, shader_source_dirty] () {
+OptixUtil::_compile_group.run([&shaders, i, shader_source_dirty, shaderCore] () {
 
         auto& callable_string = shaders[i]->callable;
-        
-        std::shared_ptr<OptixUtil::OptixShaderCore> shaderCore = nullptr;
-        auto key = std::tuple{shaders[i]->filename, shaders[i]->mark};
-
-        shaderCore = findShaderCore(key);
 
         auto& rtShader = OptixUtil::rtMaterialShaders[i];
 
@@ -1989,7 +2056,11 @@ OptixUtil::_compile_group.run([&shaders, i, shader_source_dirty] () {
             rtShader.density_vdb_referenced_slots != density_vdb_refs.referenced_slots;
         rtShader.vbds = vdbs; 
 
-        const bool program_changed = rtShader.core != shaderCore || rtShader.macros != macro || rtShader.callable_src != shaders[i]->callable;
+        const bool core_changed = rtShader.core != shaderCore;
+        // A cached variant still changes the linked program set. Its SBT
+        // headers cannot be used with a pipeline linked to the previous core.
+        if (core_changed) OptixUtil::markPipelineProgramGroupsDirty();
+        const bool program_changed = core_changed || rtShader.macros != macro || rtShader.callable_src != shaders[i]->callable;
             
         const bool density_inputs_changed = rtShader.density_signature != density_signature || density_vdb_refs_changed;
 
@@ -3691,6 +3762,8 @@ void optixDestroy() {
         std::cout << "OptixCleanupError: unknown exception" << std::endl;
     }
 
+    cluster_texture_module.handle=0;
+    cluster_texture_library_group.handle=0;
     context                  .handle=0;
     pipeline                 .handle=0;
     raygen_module            .handle=0;

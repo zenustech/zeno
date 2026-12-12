@@ -249,6 +249,7 @@ void optixupdatebegin();
 
 void prepareScene();
 void resetDlssHistory();
+bool shaderFeaturesNeedUpdate();
 void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders, 
                     bool requireTriangObj, bool requireTriangLight, 
                     bool requireSphereObj, bool requireSphereLight, 

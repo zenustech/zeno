@@ -12,16 +12,19 @@ namespace zeno_nvrtc_ipc {
 
 inline constexpr uint32_t RequestMagic = 0x52564e5au;
 inline constexpr uint32_t ResponseMagic = 0x52434e5au;
-inline constexpr uint32_t ProtocolVersion = 1u;
+inline constexpr uint32_t ProtocolVersion = 2u;
 
 struct Request {
     std::string source;
     std::string name;
     std::vector<std::string> options;
+    std::string headersFingerprint;
+    std::string compilerFingerprint;
 };
 
 struct Response {
     bool success = false;
+    bool retryInProcess = false;
     std::string data;
     std::string log;
 };
@@ -70,6 +73,8 @@ inline void writeRequest(std::ostream& os, const Request& request)
     for (const auto& option : request.options) {
         writeString(os, option);
     }
+    writeString(os, request.headersFingerprint);
+    writeString(os, request.compilerFingerprint);
 }
 
 inline void writeRequest(const std::string& path, const Request& request)
@@ -95,6 +100,8 @@ inline Request readRequest(std::istream& is)
     for (uint32_t i = 0; i < option_count; ++i) {
         request.options.push_back(readString(is));
     }
+    request.headersFingerprint = readString(is);
+    request.compilerFingerprint = readString(is);
     return request;
 }
 
@@ -112,6 +119,7 @@ inline void writeResponse(std::ostream& os, const Response& response)
     writeU32(os, ResponseMagic);
     writeU32(os, ProtocolVersion);
     writeU32(os, response.success ? 1u : 0u);
+    writeU32(os, response.retryInProcess ? 1u : 0u);
     writeString(os, response.data);
     writeString(os, response.log);
 }
@@ -133,6 +141,7 @@ inline Response readResponse(std::istream& is)
 
     Response response;
     response.success = readU32(is) != 0;
+    response.retryInProcess = readU32(is) != 0;
     response.data = readString(is);
     response.log = readString(is);
     return response;

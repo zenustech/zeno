@@ -1,6 +1,7 @@
 #include "NvrtcWorker.h"
 
 #include "NvrtcCompileProtocol.h"
+#include "NvrtcCache.h"
 
 #include <sutil/sutil.h>
 
@@ -49,6 +50,45 @@
 
 namespace zeno::nvrtc_worker {
 namespace {
+
+const std::string& embeddedHeadersFingerprint() {
+    static const auto value=nvrtc_cache::headersFingerprint(sutil::getIncPathTab(),sutil::getIncFileTab());
+    return value;
+}
+
+class CompiledCodeCache {
+    struct Entry {std::shared_ptr<const CompileResult> value;uint64_t used=0;};
+    std::mutex mutex;
+    std::unordered_map<std::string,Entry> entries;
+    uint64_t bytes=0,tick=0;
+    static constexpr uint64_t Limit=64ull<<20;
+    static uint64_t size(const CompileResult& value){return value.data.size()+value.log.size();}
+public:
+    bool get(const std::string& key,CompileResult& output) noexcept {
+        if(key.empty())return false;
+        try {
+            std::lock_guard<std::mutex> lock(mutex);const auto it=entries.find(key);
+            if(it==entries.end())return false;
+            auto copy=*it->second.value;
+            output=std::move(copy);it->second.used=++tick;return true;
+        } catch(...) {return false;}
+    }
+    void put(const std::string& key,const CompileResult& value) noexcept {
+        if(key.empty()||!value.success||size(value)>Limit)return;
+        try {
+            auto copy=std::make_shared<CompileResult>(value);std::lock_guard<std::mutex> lock(mutex);
+            auto it=entries.find(key);
+            if(it!=entries.end()){bytes-=size(*it->second.value);it->second={std::move(copy),++tick};}
+            else entries.emplace(key,Entry{std::move(copy),++tick});
+            bytes+=size(value);
+            while(bytes>Limit||entries.size()>4096) {
+                const auto oldest=std::min_element(entries.begin(),entries.end(),[](const auto& a,const auto& b){return a.second.used<b.second.used;});
+                bytes-=size(*oldest->second.value);entries.erase(oldest);
+            }
+        } catch(...) {}
+    }
+};
+CompiledCodeCache& compiledCodeCache(){static CompiledCodeCache cache;return cache;}
 
 void printNvrtcCompileFailure(const char* source, const char* log)
 {
@@ -483,6 +523,8 @@ bool compileShaderCudaInHelper(
         zeno_nvrtc_ipc::Request request;
         request.source = source != nullptr ? source : "";
         request.name = name != nullptr ? name : "";
+        request.headersFingerprint=embeddedHeadersFingerprint();
+        request.compilerFingerprint=nvrtc_cache::compilerFingerprint();
         request.options.reserve(options.size());
         for (const char* option : options) {
             request.options.emplace_back(option != nullptr ? option : "");
@@ -490,6 +532,11 @@ bool compileShaderCudaInHelper(
 
         zeno_nvrtc_ipc::Response response;
         if (!runNvrtcHelperProcess(helper, request, response)) {
+            return false;
+        }
+        if(response.retryInProcess) {
+            static std::once_flag warning;
+            std::call_once(warning,[&]{std::cerr<<response.log<<"; compiling with the editor's matching inputs instead\n";});
             return false;
         }
 
@@ -593,6 +640,13 @@ CompileResult compile(
     }
 
     CompileResult result;
+    const auto cacheKey=nvrtc_cache::key(source,name,effectiveCompilerOptions,embeddedHeadersFingerprint());
+    if(compiledCodeCache().get(cacheKey,result))return result;
+    if(nvrtc_cache::load(cacheKey,result.data,result.log)) {
+        result.success=true;
+        compiledCodeCache().put(cacheKey,result);
+        return result;
+    }
     const char* log = nullptr;
     result.success = compileShaderCuda(
         result.data,
@@ -606,6 +660,9 @@ CompileResult compile(
     }
     if (!result.success) {
         result.data.clear();
+    } else {
+        compiledCodeCache().put(cacheKey,result);
+        nvrtc_cache::store(cacheKey,result.data,result.log);
     }
     return result;
 }
