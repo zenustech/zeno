@@ -115,17 +115,17 @@ ZENO_API std::string Session::dumpDescriptors() const {
         Descriptor &desc = *cls->desc;
 
         strs.clear();
-        for (auto const &[type, name, defl, _] : desc.inputs) {
+        for (auto const &[type, name, defl, _, ui] : desc.inputs) {
             strs.push_back(type + "@" + (name) + "@" + defl);
         }
         res += "{" + join_str(strs, "%") + "}";
         strs.clear();
-        for (auto const &[type, name, defl, _] : desc.outputs) {
+        for (auto const &[type, name, defl, _, ui] : desc.outputs) {
             strs.push_back(type + "@" + (name) + "@" + defl);
         }
         res += "{" + join_str(strs, "%") + "}";
         strs.clear();
-        for (auto const &[type, name, defl, _] : desc.params) {
+        for (auto const &[type, name, defl, _, ui] : desc.params) {
             strs.push_back(type + "@" + (name) + "@" + defl);
         }
         res += "{" + join_str(strs, "%") + "}";
@@ -137,6 +137,12 @@ ZENO_API std::string Session::dumpDescriptors() const {
 }
 
 namespace {
+void appendUi(rapidjson::Value& array, const DescriptorUi& ui, rapidjson::Document& doc) {
+    if (ui.rules.empty()) return;
+    rapidjson::Document rules;
+    rules.Parse(ui.toJson().c_str());
+    array.PushBack(rapidjson::Value(rules, doc.GetAllocator()), doc.GetAllocator());
+}
 std::string dumpDescriptorToJson(const std::string &key, const Descriptor& descriptor) {
     using namespace rapidjson;
     Document doc;
@@ -150,6 +156,7 @@ std::string dumpDescriptorToJson(const std::string &key, const Descriptor& descr
         inputArray.PushBack(Value().SetString(input.name.c_str(), doc.GetAllocator()), doc.GetAllocator());
         inputArray.PushBack(Value().SetString(input.defl.c_str(), doc.GetAllocator()), doc.GetAllocator());
         inputArray.PushBack(Value().SetString(input.doc.c_str(), doc.GetAllocator()), doc.GetAllocator());
+        appendUi(inputArray, input.ui, doc);
         inputs.PushBack(inputArray, doc.GetAllocator());
     }
 
@@ -161,6 +168,7 @@ std::string dumpDescriptorToJson(const std::string &key, const Descriptor& descr
         outputArray.PushBack(Value().SetString(output.name.c_str(), doc.GetAllocator()), doc.GetAllocator());
         outputArray.PushBack(Value().SetString(output.defl.c_str(), doc.GetAllocator()), doc.GetAllocator());
         outputArray.PushBack(Value().SetString(output.doc.c_str(), doc.GetAllocator()), doc.GetAllocator());
+        appendUi(outputArray, output.ui, doc);
         outputs.PushBack(outputArray, doc.GetAllocator());
     }
 
@@ -172,6 +180,7 @@ std::string dumpDescriptorToJson(const std::string &key, const Descriptor& descr
         paramArray.PushBack(Value().SetString(param.name.c_str(), doc.GetAllocator()), doc.GetAllocator());
         paramArray.PushBack(Value().SetString(param.defl.c_str(), doc.GetAllocator()), doc.GetAllocator());
         paramArray.PushBack(Value().SetString(param.doc.c_str(), doc.GetAllocator()), doc.GetAllocator());
+        appendUi(paramArray, param.ui, doc);
         params.PushBack(paramArray, doc.GetAllocator());
     }
 

@@ -3,14 +3,14 @@
 namespace zeno {
 
 SocketDescriptor::SocketDescriptor(std::string const &type,
-	  std::string const &name, std::string const &defl, std::string const &doc)
-      : type(type), name(name), defl(defl), doc(doc) {}
+	  std::string const &name, std::string const &defl, std::string const &doc, DescriptorUi ui)
+      : type(type), name(name), defl(defl), doc(doc), ui(std::move(ui)) {}
 SocketDescriptor::~SocketDescriptor() = default;
 
 
 ParamDescriptor::ParamDescriptor(std::string const &type,
-	  std::string const &name, std::string const &defl, std::string const &doc)
-      : type(type), name(name), defl(defl), doc(doc) {}
+	  std::string const &name, std::string const &defl, std::string const &doc, DescriptorUi ui)
+      : type(type), name(name), defl(defl), doc(doc), ui(std::move(ui)) {}
 ParamDescriptor::~ParamDescriptor() = default;
 
 ZENO_API Descriptor::Descriptor() = default;

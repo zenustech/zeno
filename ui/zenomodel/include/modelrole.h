@@ -75,7 +75,9 @@ enum MODEL_ROLE
 
     ROLE_SUBGRAPH_TYPE,
     ROLE_MTLID,
-    ROLE_FORK_LOCKSTATUS
+    ROLE_FORK_LOCKSTATUS,
+    ROLE_PARAM_UI_STATE, // evaluated descriptor rules; transient, never an undoable edit
+    ROLE_PARAM_UI_RULES  // declarations owned by the parameter, separate from widget properties
 };
 
 enum LOG_ROLE

@@ -11,6 +11,7 @@
 #include <QUuid>
 #include "common_def.h"
 #include <zeno/funcs/ParseObjectFromUi.h>
+#include <zenomodel/include/parameterrules.h>
 
 const char* g_setKey = "setKey";
 
@@ -71,6 +72,7 @@ NODE_DESCS UiHelper::parseDescs(const rapidjson::Value &jsonDescs)
                 inputSocket.info.type = socketType;
                 inputSocket.info.control = ctrlInfo.control;
                 inputSocket.info.ctrlProps = ctrlInfo.controlProps.toMap();
+                if (input_triple.Size()>4) inputSocket.info.ctrlProps.insert(ParameterRules::metadataKey, JsonHelper::descriptorUi(inputs[i]));
                 inputSocket.info.defaultValue = parseStringByType(socketDefl, socketType);
                 desc.inputs.insert(socketName, inputSocket);
             } else {
@@ -89,6 +91,11 @@ NODE_DESCS UiHelper::parseDescs(const rapidjson::Value &jsonDescs)
                 paramInfo.bEnableConnect = false;
                 paramInfo.control = ctrlInfo.control;
                 paramInfo.controlProps = ctrlInfo.controlProps.toMap();
+                if (param_triple.Size()>4) {
+                    auto props=paramInfo.controlProps.toMap();
+                    props.insert(ParameterRules::metadataKey, JsonHelper::descriptorUi(params[i]));
+                    paramInfo.controlProps=props;
+                }
                 paramInfo.name = socketName;
                 paramInfo.typeDesc = socketType;
                 paramInfo.defaultValue = parseStringByType(socketDefl, socketType);
@@ -110,6 +117,7 @@ NODE_DESCS UiHelper::parseDescs(const rapidjson::Value &jsonDescs)
                 outputSocket.info = SOCKET_INFO("", socketName);
                 outputSocket.info.type = socketType;
                 outputSocket.info.control = ctrlType;
+                if (output_triple.Size()>4) outputSocket.info.ctrlProps.insert(ParameterRules::metadataKey, JsonHelper::descriptorUi(outputs[i]));
                 outputSocket.info.defaultValue = parseStringByType(socketDefl, socketType);
 
                 desc.outputs.insert(socketName, outputSocket);

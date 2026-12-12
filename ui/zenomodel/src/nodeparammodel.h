@@ -73,6 +73,14 @@ private:
     void exportDictkeys(DictKeyModel* pModel, DICTPANEL_INFO& panel);
     void checkExtractDict(QString &name);
     void markNodeChanged();
+    void installUiRules(const QModelIndex& index);
+    void notifyUiDependencies(const QModelIndex& first, const QModelIndex& last, const QVector<int>& roles);
+    QVariantMap evaluateUiRules(const QModelIndex& index, const QVariantList& rules) const;
+    void updateUiState(const QString& key);
+    QHash<QString, QVariantList> m_uiRules;
+    QHash<QString, QPersistentModelIndex> m_uiTargets;
+    QHash<QString, QSet<QString>> m_uiDependents;
+    QHash<QString, QVariantMap> m_uiStates;
 };
 
 #endif

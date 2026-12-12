@@ -60,6 +60,8 @@ namespace JsonHelper
 		);
 	bool AddVariant(const QVariant& var, const QString& type, RAPIDJSON_WRITER& writer);
 	void AddVariantToStringList(const QVariantList& list, RAPIDJSON_WRITER& writer);
+    void dumpDescriptorField(const QVariantList& fields, const QString& tooltip, const QVariantMap& props, RAPIDJSON_WRITER& writer);
+    QVariantList descriptorUi(const rapidjson::Value& fields);
 	void WriteVariant(const QVariant& var, RAPIDJSON_WRITER& writer);
 	void dumpControl(PARAM_CONTROL ctrl, const QVariant& props, RAPIDJSON_WRITER& writer);
     bool importControl(const rapidjson::Value& controlObj, PARAM_CONTROL& ctrl, QVariant& props);
