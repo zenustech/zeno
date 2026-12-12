@@ -1966,6 +1966,11 @@ void Runtime::setOpaqueShadowPolicy(const OpaqueSlotPolicy& policy) {
     for(const auto& geometry:policy.slots)for(auto slot:geometry){++total;opaque+=slot!=0;}
     std::cout<<"[CLAS shadow policy] opaque slots="<<opaque<<" total slots="<<total<<std::endl;
 }
+void Runtime::preparePermanentPages(OptixDeviceContext ctx, uint32_t sbt) {
+    if (impl->initialized) return;
+    StatsScope stats(impl->counters);
+    impl->initialize(ctx, sbt);
+}
 bool Runtime::update(OptixDeviceContext ctx, uint32_t sbt, const std::array<float, 3> &camera,
                      float projection, bool interactive, const ZoomView &zoom, LodControl control,const std::vector<LodCamera>& instanceViews) {
     TimelineRange timeline("CLAS: render update");

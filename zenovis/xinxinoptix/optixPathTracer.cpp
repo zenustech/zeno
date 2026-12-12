@@ -1803,6 +1803,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
 
     timer.tick();
     OptixUtil::resetPipelineProgramGroupsDirty(refresh);
+    OptixUtil::rtMaterialShaders.resize(shaders.size());
     int dirty_shader_count = 0;
     for (const auto& shader : shaders) {
         if (shader && shader->dirty) {
@@ -1816,6 +1817,9 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         OptixUtil::cluster_texture_library_group.reset();
         OptixUtil::cluster_texture_module.reset();
         clearShaderCoreLUT();
+        // Cached callable modules also belong to the previous pipeline compile
+        // options. The first finite light can add sphere support to a triangle scene.
+        OptixUtil::clearCallableProgramCache();
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
         OptixUtil::sharc_update_raygen_prog_group.reset();
         OptixUtil::sharc_update_raygen_module.reset();
@@ -1988,116 +1992,115 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         });
     }
 
-    OptixUtil::_compile_group.wait();
-
-    //OptixUtil::rtMaterialShaders.clear();
-    OptixUtil::rtMaterialShaders.resize(shaders.size());
-
-    for (int i = 0; i < shaders.size(); i++) {
+    // Incremental updates compare against the selected hit core. On a full
+    // refresh every material needs a binding, so compile its callable while
+    // the hit programs are still in flight and bind the core after the join.
+    if (!refresh) OptixUtil::_compile_group.wait();
+    const auto coreFor = [&](size_t i) {
+        const auto& shader = *shaders[i];
+        return findShaderCore(shaderCoreKey(shader.filename, shader.mark, shader.megaGeometry));
+    };
+    for (size_t i = 0; i < shaders.size(); ++i) {
         const bool shader_source_dirty = shaders[i]->dirty;
-        const auto shaderCore = findShaderCore(shaderCoreKey(shaders[i]->filename, shaders[i]->mark, shaders[i]->megaGeometry));
-        if (!refresh && !shader_source_dirty && OptixUtil::rtMaterialShaders[i].core == shaderCore) { continue; }
-        shaders[i]->dirty = false;
+        const auto shaderCore = refresh ? nullptr : coreFor(i);
+        const auto& current = OptixUtil::rtMaterialShaders[i];
+        if (!refresh && !current.dirty && !shader_source_dirty && current.core == shaderCore) continue;
+        OptixUtil::_compile_group.run([&shaders, i, shader_source_dirty, shaderCore, refresh] {
+            auto& callable_string = shaders[i]->callable;
 
-OptixUtil::_compile_group.run([&shaders, i, shader_source_dirty, shaderCore] () {
+            auto& rtShader = OptixUtil::rtMaterialShaders[i];
 
-        auto& callable_string = shaders[i]->callable;
-
-        auto& rtShader = OptixUtil::rtMaterialShaders[i];
-
-        nlohmann::json parameters = nlohmann::json::object();
-        if (shaders[i]->parameters != "") {
-            parameters = nlohmann::json::parse(shaders[i]->parameters);
-        }
-        std::string density_signature {};
-        if (parameters.contains("density_signature") &&
-            parameters["density_signature"].is_string()) {
-            density_signature = parameters["density_signature"].template get<std::string>();
-        } else if (ShaderMark::Volume == shaders[i]->mark) {
-            density_signature = shaders[i]->callable;
-        }
-        auto macro = globalShaderBufferGroup.code(callable_string);
-
-        if (ShaderMark::Volume == shaders[i]->mark) {
-            macro["_volu_"] = true;
-
-            if (parameters.contains("vol_depth")) {
-                auto vol_depth = parameters["vol_depth"];
-                macro["_homo_"] = vol_depth == 0;
+            nlohmann::json parameters = nlohmann::json::object();
+            if (shaders[i]->parameters != "") {
+                parameters = nlohmann::json::parse(shaders[i]->parameters);
             }
-        }
+            std::string density_signature {};
+            if (parameters.contains("density_signature") &&
+                parameters["density_signature"].is_string()) {
+                density_signature = parameters["density_signature"].template get<std::string>();
+            } else if (ShaderMark::Volume == shaders[i]->mark) {
+                density_signature = shaders[i]->callable;
+            }
+            auto macro = globalShaderBufferGroup.code(callable_string);
 
-        const auto& texs = shaders[i]->texs;
-        auto& _texs = rtShader.texs;
-        _texs.resize(texs.size(), {});
-        for(int j=0; j<texs.size(); j++) {
-            _texs[j] = (texs[j] == nullptr) ? 0llu : texs[j]->texture;
-        }
-        
-        const auto& vdbs = shaders[i]->vdb_keys;
-        const auto density_vdb_refs = ShaderMark::Volume == shaders[i]->mark
-            ? resolveDensityVDBSlots(vdbs, density_signature)
-            : DensityVDBSlotRefs {};
-        const bool density_vdb_refs_changed =
-            rtShader.density_vdb_primary_slot != density_vdb_refs.primary_slot ||
-            rtShader.density_vdb_referenced_slots != density_vdb_refs.referenced_slots;
-        rtShader.vbds = vdbs; 
+            if (ShaderMark::Volume == shaders[i]->mark) {
+                macro["_volu_"] = true;
 
-        const bool core_changed = rtShader.core != shaderCore;
-        // A cached variant still changes the linked program set. Its SBT
-        // headers cannot be used with a pipeline linked to the previous core.
-        if (core_changed) OptixUtil::markPipelineProgramGroupsDirty();
-        const bool program_changed = core_changed || rtShader.macros != macro || rtShader.callable_src != shaders[i]->callable;
-            
-        const bool density_inputs_changed = rtShader.density_signature != density_signature || density_vdb_refs_changed;
+                if (parameters.contains("vol_depth")) {
+                    auto vol_depth = parameters["vol_depth"];
+                    macro["_homo_"] = vol_depth == 0;
+                }
+            }
 
-        rtShader.core = shaderCore;
-        rtShader.callable_src = shaders[i]->callable;
-        rtShader.macros = std::move(macro);
-        rtShader.parameters = std::move(parameters);
-        rtShader.density_signature = std::move(density_signature);
-        rtShader.density_vdb_primary_slot = density_vdb_refs.primary_slot;
-        rtShader.density_vdb_referenced_slots = std::move(density_vdb_refs.referenced_slots);
+            const auto& texs = shaders[i]->texs;
+            auto& _texs = rtShader.texs;
+            _texs.resize(texs.size(), {});
+            for(int j=0; j<texs.size(); j++) {
+                _texs[j] = (texs[j] == nullptr) ? 0llu : texs[j]->texture;
+            }
 
-        rtShader.dirty = rtShader.dirty || shader_source_dirty || program_changed;
-        if (ShaderMark::Volume == shaders[i]->mark) {
-            rtShader.force_density_bake = rtShader.force_density_bake || density_inputs_changed;
-        } else {
-            rtShader.force_density_bake = false;
-        }
-}); //_compile_group
-    } //for
+            const auto& vdbs = shaders[i]->vdb_keys;
+            const auto density_vdb_refs = ShaderMark::Volume == shaders[i]->mark
+                ? resolveDensityVDBSlots(vdbs, density_signature)
+                : DensityVDBSlotRefs {};
+            const bool density_vdb_refs_changed =
+                rtShader.density_vdb_primary_slot != density_vdb_refs.primary_slot ||
+                rtShader.density_vdb_referenced_slots != density_vdb_refs.referenced_slots;
+            rtShader.vbds = vdbs;
 
-OptixUtil::_compile_group.wait();
-    
-    uint task_count = OptixUtil::rtMaterialShaders.size();
-    //std::vector<tbb::task_group> task_groups(task_count);
-    for(int i=0; i<task_count; ++i)
-    {
-        auto& shader_ref = OptixUtil::rtMaterialShaders[i];
-        if (!refresh && !shader_ref.dirty) continue;
-        shader_ref.dirty = false;
+            const bool core_changed = refresh || rtShader.core != shaderCore;
+            // A cached variant still changes the linked program set. Its SBT
+            // headers cannot be used with a pipeline linked to the previous core.
+            if (core_changed) OptixUtil::markPipelineProgramGroupsDirty();
+            const bool program_changed = core_changed || rtShader.macros != macro || rtShader.callable_src != shaders[i]->callable;
 
-        OptixUtil::_compile_group.run([&shaders, i] () {
+            const bool density_inputs_changed = rtShader.density_signature != density_signature || density_vdb_refs_changed;
 
-            auto fallback = shaders[i]->matid == "";
-            fallback |= shaders[i]->matid == "Light";
-            // Imported materials are evaluated inline by the CLAS hit program.
-            // Its unused callable slot shares the normal default callable.
-            fallback |= shaders[i]->matid == zeno::cluster::MaterialShaderName;
-            
-            //("now compiling %d'th shader \n", i);
-            if(OptixUtil::rtMaterialShaders[i].loadProgram(i, fallback)==false)
-            {
-                std::cout<<"shader compiling failed, using fallback shader instead"<<std::endl;
-                OptixUtil::rtMaterialShaders[i].loadProgram(i, true);
-                std::cout<<"shader restored to fallback\n";
+            if (!refresh) rtShader.core = shaderCore;
+            rtShader.callable_src = shaders[i]->callable;
+            rtShader.macros = std::move(macro);
+            rtShader.parameters = std::move(parameters);
+            rtShader.density_signature = std::move(density_signature);
+            rtShader.density_vdb_primary_slot = density_vdb_refs.primary_slot;
+            rtShader.density_vdb_referenced_slots = std::move(density_vdb_refs.referenced_slots);
+
+            rtShader.dirty = rtShader.dirty || shader_source_dirty || program_changed;
+            if (ShaderMark::Volume == shaders[i]->mark) {
+                rtShader.force_density_bake = rtShader.force_density_bake || density_inputs_changed;
+            } else {
+                rtShader.force_density_bake = false;
+            }
+
+            if (refresh || rtShader.dirty) {
+                const auto& id = shaders[i]->matid;
+                // CLAS evaluates imported materials inline and shares the default callable.
+                const bool fallback = id.empty() || id == "Light" || id == zeno::cluster::MaterialShaderName;
+                if (!rtShader.loadProgram(uint32_t(i), fallback)) {
+                    std::cout << "shader compiling failed, using fallback shader instead" << std::endl;
+                    if (!rtShader.loadProgram(uint32_t(i), true))
+                        throw std::runtime_error("Fallback material failed to compile");
+                }
+                rtShader.dirty = false;
             }
         });
     }
 
+    // The SBT indices are assigned before compilation. Keep CUDA setup on
+    // the render thread while the workers compile the hit and ray programs.
+    if (refresh && defaultScene.clusterAsset) {
+        try {
+            defaultScene.prepareClusterResidency();
+        } catch (...) {
+            // Tasks still reference this stack frame.
+            OptixUtil::_compile_group.wait();
+            throw;
+        }
+    }
     OptixUtil::_compile_group.wait();
-//    theTimer.tock("Done Optix Shader Compile:");
+    for (size_t i = 0; i < shaders.size(); ++i) {
+        if (refresh) OptixUtil::rtMaterialShaders[i].core = coreFor(i);
+        shaders[i]->dirty = false;
+    }
 
     if (OptixUtil::sky_tex.has_value() && OptixUtil::sky_tex_ptr!=nullptr) {
 

@@ -377,18 +377,30 @@ public:
         clusterObjectName.clear();placementsDirty=true;
         clusterRootDirty=true;clusterUnloadPending=false;
     }
+    void prepareClusterMaterials() {
+        if (!clusterSettings.materials || clusterMaterials) return;
+        auto materials = std::make_unique<zeno::cluster::Materials>(std::filesystem::u8path(clusterAssetManifest),
+                                                                   clusterSettings.textureMiB, clusterSettings.hostTextureMiB);
+        clusterAsset->setOpaqueShadowPolicy(materials->opaqueShadowPolicy());
+        clusterMaterials = std::move(materials);
+    }
+    uint32_t clusterShaderIndex() const {
+        const auto shader = shader_indice_table.find(std::make_tuple(std::string(zeno::cluster::MaterialShaderName), ShaderMark::Mesh));
+        return shader == shader_indice_table.end() ?
+            shader_indice_table.at(std::make_tuple(std::string(""), ShaderMark::Mesh)) : shader->second;
+    }
+    void prepareClusterResidency() {
+        if (!clusterAsset || clusterAsset->handle() || clusterScenePlacements().empty()) return;
+        prepareClusterMaterials();
+        clusterAsset->preparePermanentPages(OptixUtil::context, clusterShaderIndex());
+    }
     bool updateClusters(const Params& params,bool interactive,zeno::cluster::LodControl control = {}) {
         if(!clusterAsset)return false;
         resolveStreamPlacements();
         if(clusterPlacements.empty())return false;
-        if(clusterSettings.materials && !clusterMaterials) {
-            clusterMaterials=std::make_unique<zeno::cluster::Materials>(std::filesystem::u8path(clusterAssetManifest),clusterSettings.textureMiB,clusterSettings.hostTextureMiB);
-            clusterAsset->setOpaqueShadowPolicy(clusterMaterials->opaqueShadowPolicy());
-        }
+        prepareClusterMaterials();
         clusterAsset->setHostCacheFillAllowed(!clusterMaterials||!clusterMaterials->primaryDetailPending());
-        auto shader=shader_indice_table.find(std::make_tuple(std::string(zeno::cluster::MaterialShaderName),ShaderMark::Mesh));
-        const auto index=shader==shader_indice_table.end()?
-            shader_indice_table.at(std::make_tuple(std::string(""),ShaderMark::Mesh)):shader->second;
+        const auto index = clusterShaderIndex();
         const float projection=params.physical_camera_panorama_camera?float(params.height)/3.14159265358979323846f:
             float(params.height)*params.cam.focal_length/std::max(params.cam.height,0.001f);
         const float right[]{params.cam.right.x,params.cam.right.y,params.cam.right.z};

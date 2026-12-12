@@ -66,6 +66,8 @@ class Runtime {
     // Set once, before the first update/build; geometry can be shared by
     // differently bound material instances. Empty policy retains any-hit.
     void setOpaqueShadowPolicy(const OpaqueSlotPolicy& policy);
+    // Camera-independent startup only. update() still selects and publishes the first cut.
+    void preparePermanentPages(OptixDeviceContext context, uint32_t sbtIndex);
     // Interactive preparation owns the back scene on a context-bound worker
     // and a separate CUDA build stream. Only update() publishes a completed
     // version; last-use events protect front-scene storage during retirement.
