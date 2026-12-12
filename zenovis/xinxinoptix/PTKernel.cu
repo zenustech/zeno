@@ -87,6 +87,8 @@ static __forceinline__ __device__ void zenoApplySharcUpdateAfterTrace(
 }
 #endif
 
+// Only volume.cu can populate homo_matid for this lighting path.
+#ifndef ZENO_NO_VOLUME_PRIMITIVES
 void homoVolumeLight(const RadiancePRD& prd, float _tmax_, float3 ray_origin, float3 ray_dir, float3& result, float3& attenuation) {
     
     const auto& vol = prd.vol;
@@ -168,6 +170,7 @@ void homoVolumeLight(const RadiancePRD& prd, float _tmax_, float3 ray_origin, fl
     result = shadowPRD.radiance * fog_out.albedoAmp;
     attenuation = transmittance;
 };
+#endif
 
 
 #if DENOISE
@@ -567,6 +570,7 @@ extern "C" __global__ void __raygen__rg()
 #endif
         for(;;)
         {
+#ifndef ZENO_NO_VOLUME_PRIMITIVES
             if (prd.vol.homo_matid!=UINT_MAX && prd.vol.t1 > prd.vol.t0 && prd._tmax_ > prd.vol.t0) {
                 float3 vol_lighting;
                 float3 vol_attenuation;
@@ -576,6 +580,7 @@ extern "C" __global__ void __raygen__rg()
                 _attenuation *= vol_attenuation;
                 prd.attenuation *= vol_attenuation;
             }
+#endif
             
             prd.vol = {};
             prd._tmin_ = 0;

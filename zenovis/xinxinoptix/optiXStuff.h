@@ -90,7 +90,8 @@ namespace OptixUtil
 enum ShaderCompileFeature : unsigned int {
     ShaderFeatureSharc = 1u,
     ShaderFeatureCaustics = 2u,
-    ShaderFeaturesAll = ShaderFeatureSharc | ShaderFeatureCaustics
+    ShaderFeatureLocalLights = 4u,
+    ShaderFeaturesAll = ShaderFeatureSharc | ShaderFeatureCaustics | ShaderFeatureLocalLights
 };
 ////these are all material independent stuffs;
 inline raii<OptixDeviceContext>             context                  ;
@@ -734,8 +735,19 @@ inline bool createModule(
     }
 
     std::string flat_macros = "";
+    if (module_kind == CompileModuleKind::Raygen &&
+        !(pipeline_compile_options.usesPrimitiveTypeFlags & OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM)) {
+        const char* option = "--define-macro=ZENO_NO_VOLUME_PRIMITIVES=1";
+        compilerOptions.push_back(option);
+        flat_macros += std::string(option) + "\n";
+    }
     if (pipeline_compile_options.allowClusteredGeometry) {
         const char* option = "--define-macro=ZENO_CLUSTER_TEXTURE_LIBRARY=1";
+        compilerOptions.push_back(option);
+        flat_macros += std::string(option) + "\n";
+    }
+    if (!(features & ShaderFeatureLocalLights)) {
+        const char* option = "--define-macro=ZENO_NO_LOCAL_LIGHTS=1";
         compilerOptions.push_back(option);
         flat_macros += std::string(option) + "\n";
     }

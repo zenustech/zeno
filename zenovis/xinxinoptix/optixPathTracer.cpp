@@ -1789,11 +1789,20 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
 
     const bool sharcSupport = shaderSharcSupport();
     compiledShaderSharcSupport = sharcSupport;
+    // The first finite light (even a point) reserves Light.cu hit groups. Keep
+    // local sampling while those slots exist: RunLightCamera can refill an empty
+    // light tree without changing the shader set.
+    const bool localLights = !defaultScene.lightsWrapper.g_lights.empty() ||
+        std::any_of(shaders.begin(), shaders.end(), [](const auto& shader) {
+            return shader && shader->filename == "Light.cu";
+        });
     selectedShaderFeatures.clear();
     for (const auto& shader : shaders) {
         if (!shader) continue;
         auto& features = selectedShaderFeatures[ShaderCoreBaseKey{shader->filename, shader->mark, shader->megaGeometry}];
         if (sharcSupport) features |= OptixUtil::ShaderFeatureSharc;
+        if (localLights || shader->megaGeometry == MegaGeometryKind::None)
+            features |= OptixUtil::ShaderFeatureLocalLights;
         if (!shader->parameters.empty()) {
             const auto parameters = nlohmann::json::parse(shader->parameters);
             if (parameters.is_object() && parameters.value("causticReceiver", false))

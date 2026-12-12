@@ -253,6 +253,9 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
 
     if (selection.group == LightSelection::Group::Local) {
 
+#if defined(ZENO_NO_LOCAL_LIGHTS)
+        return;
+#else
         if (params.num_lights == 0u || params.lightTreeSampler == 0u) return;
 
         auto lightTree = reinterpret_cast<pbrt::LightTreeSampler*>(params.lightTreeSampler);
@@ -595,6 +598,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
                 prd->radiance += radianceNoShadow * light_attenuation; // with shadow
         } 
     
+#endif
     }
     else{
         auto dlights = reinterpret_cast<const DistantLightList*>(params.dlights_ptr);
