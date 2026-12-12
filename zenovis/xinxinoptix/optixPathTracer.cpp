@@ -1447,8 +1447,11 @@ void buildLightTree() {
 
             light.rect.isEllipse = (light.shape == zeno::LightShape::Ellipse);
 
-            if (dat.fluxFixed > 0) {
-                light.intensity = dat.fluxFixed / light.rect.Area(); 
+            if (dat.fluxFixed >= 0) {
+                const float area = light.rect.Area();
+                light.intensity = light.type == zeno::LightType::Diffuse
+                    ? LightEnergy::areaRadiance(dat.fluxFixed, area, dat.doubleside)
+                    : (area > 0 ? dat.fluxFixed / area : 0);
             }
 
         } else if (light.shape == zeno::LightShape::Sphere) {
@@ -1458,16 +1461,19 @@ void buildLightTree() {
             light.setSphereData(center, radius);       
             addLightSphere(center, radius);
 
-            if (dat.fluxFixed > 0) {
-                auto intensity = dat.fluxFixed / light.sphere.area;
-                light.intensity = intensity;
+            if (dat.fluxFixed >= 0) {
+                const float area = light.sphere.area;
+                // Fixed sphere flux is outward power. The optional inner
+                // emitting side must not dim the outside or change tree power.
+                light.intensity = light.type == zeno::LightType::Diffuse
+                    ? LightEnergy::areaRadiance(dat.fluxFixed, area)
+                    : (area > 0 ? dat.fluxFixed / area : 0);
             }
 
         } else if (light.shape == zeno::LightShape::Point) {
             light.point = {center, radius};
-            if (dat.fluxFixed > 0) {
-                auto intensity = dat.fluxFixed / (4 * M_PIf);
-                light.intensity = intensity;
+            if (dat.fluxFixed >= 0) {
+                light.intensity = LightEnergy::pointIntensity(dat.fluxFixed);
             }
 
         } else if (light.shape == zeno::LightShape::TriangleMesh) {
@@ -1475,6 +1481,8 @@ void buildLightTree() {
             firstTriangleLightIdx = min(idx, firstTriangleLightIdx);
             light.setTriangleData(v0, v1, v2, light.N, dat.coordsBufferOffset, dat.normalBufferOffset);
             addTriangleLightGeo(v0, v1, v2);
+            if (dat.fluxFixed >= 0 && light.type == zeno::LightType::Diffuse)
+                light.intensity = LightEnergy::areaRadiance(dat.fluxFixed, light.triangle.area, dat.doubleside);
         }
 
         if (light.type == zeno::LightType::Spot) {
@@ -1573,6 +1581,9 @@ void buildLightTree() {
                 ) );
 
     auto lsampler = pbrt::LightTreeSampler(lightsWrapper.g_lights);
+    // Keep light geometry, but disable sampling when all sources have zero power.
+    // BSDF-hit MIS must not walk an empty tree (including in SHARC update paths).
+    if (lsampler.empty()) return;
 
     raii<CUdeviceptr>& lightBitTrailsPtr = lightsWrapper.lightBitTrailsPtr;
     raii<CUdeviceptr>& lightTreeNodesPtr = lightsWrapper.lightTreeNodesPtr;

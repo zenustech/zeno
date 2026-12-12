@@ -58,7 +58,7 @@ struct TriangleShape {
         auto& nnn = reinterpret_cast<Vector3f&>(faceNormal);
         auto dc = pbrt::DirectionCone(nnn);
 
-        return pbrt::LightBounds(bounds(), nnn, phi * area, 
+        return pbrt::LightBounds(bounds(), nnn, phi * M_PIf * area * (doubleSided ? 2.0f : 1.0f),
                 dc.cosTheta, fmaxf(cosf(M_PIf / 2.0f), 0.0f), doubleSided, true);   
     }
 
@@ -771,8 +771,8 @@ struct RectShape {
         auto cosTheta_e = cosf(spread * M_PIf / 2.0f);
         cosTheta_e = clamp(cosTheta_e, 0.f, 1.f);
 
-        return pbrt::LightBounds(bounds(), nnn, phi * area, 
-                1, cosTheta_e, false, true);   
+        return pbrt::LightBounds(bounds(), nnn, phi * M_PIf * Area() * (doubleSided ? 2.0f : 1.0f),
+                1, cosTheta_e, doubleSided, true);
     }
 };
 
@@ -1021,7 +1021,8 @@ struct SphereShape {
 
         auto dc = pbrt::DirectionCone::EntireSphere();
 
-        return pbrt::LightBounds(bounds(), dc.w, phi * area, 
+        // A closed sphere's importance represents outward scene power.
+        return pbrt::LightBounds(bounds(), dc.w, phi * M_PIf * area,
             dc.cosTheta, fmaxf(cos(M_PIf / 2.0f), 0.0f), doubleSided, true);   
     }
 };

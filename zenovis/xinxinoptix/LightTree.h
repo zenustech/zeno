@@ -325,6 +325,8 @@ struct LightTreeSampler {
 
     LightTreeSampler(std::vector<GenericLight> &lights);
 
+    bool empty() const { return nodes.empty(); }
+
     inline void upload(CUdeviceptr &lightBitTrailsPtr, CUdeviceptr &lightTreeNodesPtr) 
     {
         {

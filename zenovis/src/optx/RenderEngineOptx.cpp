@@ -7,6 +7,7 @@
 #ifdef ZENO_ENABLE_OPTIX
 
 #include "Scene.h"
+#include "MeshLightUtils.h"
 #include <tsl/ordered_map.h>
 #include "xinxinoptixapi.h"
 #include "zeno/utils/vec.h"
@@ -1010,6 +1011,8 @@ struct GraphicsManager {
                 const auto shapeEnum = magic_enum::enum_cast<zeno::LightShape>(shape);
                 if (shapeEnum == zeno::LightShape::TriangleMesh) { // Triangle mesh Light
 
+                    const double meshArea = fluxFixed >= 0 ? meshLightArea(*prim_in) : 0;
+
                     for (size_t i=0; i<prim_in->tris->size(); ++i) {
                         auto _p0_ = prim_in->verts[prim_in->tris[i][0]];
                         auto _p1_ = prim_in->verts[prim_in->tris[i][1]];
@@ -1044,6 +1047,8 @@ struct GraphicsManager {
                         nor = faceCross / twiceArea;
                         clr = color ;//prim_in->verts.attr<zeno::vec3f>("clr")[ prim_in->tris[i][0] ];
                         extraStep();
+                        // fluxFixed belongs to the entire mesh, not to each triangle.
+                        if (fluxFixed >= 0) ld.fluxFixed = meshArea > 0 ? float(fluxFixed * (0.5 * twiceArea / meshArea)) : 0;
 
                         auto compound = key + ":triangle:" + std::to_string(i);
                         xinxinoptix::load_triangle_light(compound, ld, _p0_, _p1_, _p2_, pn0, pn1, pn2, uv0, uv1, uv2); 

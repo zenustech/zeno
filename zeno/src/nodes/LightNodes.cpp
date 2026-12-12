@@ -351,6 +351,8 @@ struct LightNode : INode {
         ud.set2("intensity", std::move(intensity));
 
         auto fluxFixed = get_input2<float>("fluxFixed");
+        // Fixed flux normalizes source size; exposure still scales its power.
+        if (fluxFixed >= 0) fluxFixed *= scaler;
         ud.set2("fluxFixed", std::move(fluxFixed));
         auto maxDistance = get_input2<float>("maxDistance");
         ud.set2("maxDistance", std::move(maxDistance));

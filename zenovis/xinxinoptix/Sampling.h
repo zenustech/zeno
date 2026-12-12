@@ -54,6 +54,15 @@ struct LightSampleRecord {
     bool isDelta = false;
 };
 
+namespace LightEnergy {
+// RGB radiant-power scale, before color and texture modulation. A Lambertian
+// surface integrates to pi*area*radiance per emitting side; a point to 4*pi*I.
+inline float areaRadiance(float flux, float area, bool twoSided=false) {
+    return area > 0 ? flux / (M_PIf * area * (twoSided ? 2.0f : 1.0f)) : 0.0f;
+}
+inline float pointIntensity(float flux) { return flux / (4.0f*M_PIf); }
+}
+
 namespace pbrt {
     
 template <typename T>
