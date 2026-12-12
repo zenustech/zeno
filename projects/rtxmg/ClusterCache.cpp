@@ -1,12 +1,17 @@
 #include "ClusterCache.h"
 #include "ClusterRtxmg.h"
 #include <meshoptimizer.h>
+#include <rapidjson/document.h>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <cmath>
 #include <cstring>
 #include <algorithm>
+#include <atomic>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <zstd.h>
 
 namespace zeno::cluster {
@@ -50,41 +55,115 @@ void writeJson(const std::filesystem::path& path, const nlohmann::json& value) {
     stream << value.dump() << '\n';
     if (!stream) throw std::runtime_error("Cannot write cluster metadata: " + path.string());
 }
+namespace {
+// A large scene contains millions of groups and tens of millions of refinement
+// indices. Use a per-mesh arena so the temporary JSON tree is freed in bulk.
+Geometry loadMeshMetadata(const std::filesystem::path& path, const std::filesystem::path& directory) {
+    std::ifstream stream(path, std::ios::binary | std::ios::ate);
+    if (!stream) throw std::runtime_error("Cannot open cluster metadata: " + path.string());
+    const std::streamoff size = stream.tellg();
+    if (size < 0 || uint64_t(size) > std::string().max_size())
+        throw std::runtime_error("Cannot size cluster metadata: " + path.string());
+    std::string text(static_cast<size_t>(size), '\0');
+    if (!stream.seekg(0).read(text.data(), size))
+        throw std::runtime_error("Cannot read cluster metadata: " + path.string());
+    rapidjson::Document mesh;
+    mesh.Parse<rapidjson::kParseFullPrecisionFlag | rapidjson::kParseValidateEncodingFlag |
+               rapidjson::kParseIterativeFlag>(text.data(), text.size());
+    if (mesh.HasParseError() || !mesh.IsObject() || text.find('\0') != std::string::npos)
+        throw std::runtime_error("Invalid cluster mesh metadata: " + path.string());
+    using Value = rapidjson::Value;
+    const auto field = [&](const Value& object, const char* key, auto type) -> const Value& {
+        if (object.IsObject()) {
+            const auto it = object.FindMember(key);
+            if (it != object.MemberEnd() && (it->value.*type)()) return it->value;
+        }
+        throw std::runtime_error("Invalid cluster mesh field " + std::string(key) + " in " + path.string());
+    };
+    if (field(mesh, "version", &Value::IsUint).GetUint() != CacheVersion)
+        throw std::runtime_error("Cluster mesh version mismatch");
+    Geometry geometry;
+    geometry.rtxmgShard = mesh.HasMember("format") && field(mesh, "format", &Value::IsString) == "rtxmg.shard.v19";
+    geometry.hasAttributes = geometry.rtxmgShard ||
+        (mesh.HasMember("attributes") && field(mesh, "attributes", &Value::IsBool).GetBool());
+    const auto& pages = field(mesh, "pages", &Value::IsString);
+    geometry.pages = directory / std::string(pages.GetString(), pages.GetStringLength());
+    if (geometry.rtxmgShard)
+        validateRtxmgShard(geometry.pages, field(mesh, "sourceHash", &Value::IsUint64).GetUint64(),
+                           field(mesh, "configHash", &Value::IsUint64).GetUint64());
+    const auto fileBytes = std::filesystem::file_size(geometry.pages);
+    if (geometry.rtxmgShard && field(mesh, "pageBytes", &Value::IsUint64).GetUint64() != fileBytes)
+        throw std::runtime_error("RTXMG shard size changed; regenerate the scene index");
+    const auto groups = field(mesh, "groups", &Value::IsArray).GetArray();
+    geometry.groups.reserve(groups.Size());
+    for (const auto& group : groups) {
+        Group g;
+        g.offset = field(group, "offset", &Value::IsUint64).GetUint64();
+        g.bytes = field(group, "bytes", &Value::IsUint64).GetUint64();
+        if (g.offset > fileBytes || g.bytes > fileBytes - g.offset || g.bytes < sizeof(PageHeader))
+            throw std::runtime_error("Cluster group file range is invalid");
+        g.vertices = field(group, "vertices", &Value::IsUint).GetUint();
+        g.triangles = field(group, "triangles", &Value::IsUint).GetUint();
+        g.depth = field(group, "depth", &Value::IsUint).GetUint();
+        const auto bounds = field(group, "bounds", &Value::IsArray).GetArray();
+        if (bounds.Size() != g.bounds.size()) throw std::runtime_error("Invalid cluster bounds");
+        for (unsigned i = 0; i < bounds.Size(); ++i) {
+            if (!bounds[i].IsNumber()) throw std::runtime_error("Invalid cluster bounds");
+            g.bounds[i] = static_cast<float>(bounds[i].GetDouble());
+            if (!std::isfinite(g.bounds[i])) throw std::runtime_error("Invalid cluster bounds");
+        }
+        const auto refined = field(group, "refined", &Value::IsArray).GetArray();
+        g.refined.reserve(refined.Size());
+        for (const auto& child : refined) {
+            if (!child.IsInt() || child.GetInt() < -1 || child.GetInt() >= int64_t(geometry.groups.size()))
+                throw std::runtime_error("Invalid or cyclic LOD refinement");
+            g.refined.push_back(child.GetInt());
+        }
+        geometry.groups.push_back(std::move(g));
+    }
+    for (const auto& root : field(mesh, "roots", &Value::IsArray).GetArray()) {
+        if (!root.IsUint() || root.GetUint() >= geometry.groups.size()) throw std::runtime_error("Invalid LOD root");
+        geometry.roots.push_back(root.GetUint());
+    }
+    return geometry;
+}
+}
 Asset loadAsset(const std::filesystem::path& manifest) {
     const auto meta = readJson(manifest);
     if (meta.value("schema", "") != "zeno.rtxmg.asset" || meta.value("version", 0u) != CacheVersion)
         throw std::runtime_error("Unsupported prebaked cluster asset schema");
     Asset asset; asset.manifest = std::filesystem::absolute(manifest);
-    for (const auto& entry : meta.at("meshes")) {
-        const auto mesh = readJson(asset.manifest.parent_path() / entry.at("metadata").get<std::string>());
-        if (mesh.at("version").get<uint32_t>() != CacheVersion) throw std::runtime_error("Cluster mesh version mismatch");
-        Geometry geometry;
-        geometry.rtxmgShard = mesh.value("format", "") == "rtxmg.shard.v19";
-        geometry.hasAttributes = geometry.rtxmgShard || mesh.value("attributes", false);
-        geometry.pages = asset.manifest.parent_path() / mesh.at("pages").get<std::string>();
-        if (geometry.rtxmgShard) validateRtxmgShard(geometry.pages, mesh.at("sourceHash").get<uint64_t>(), mesh.at("configHash").get<uint64_t>());
-        const auto fileBytes = std::filesystem::file_size(geometry.pages);
-        if (geometry.rtxmgShard && mesh.at("pageBytes").get<uint64_t>() != fileBytes)
-            throw std::runtime_error("RTXMG shard size changed; regenerate the scene index");
-        for (const auto& group : mesh.at("groups")) {
-            Group g;
-            g.offset = group.at("offset").get<uint64_t>(); g.bytes = group.at("bytes").get<uint64_t>();
-            g.vertices = group.at("vertices").get<uint32_t>(); g.triangles = group.at("triangles").get<uint32_t>();
-            g.depth = group.at("depth").get<uint32_t>();
-            g.bounds = group.at("bounds").get<std::array<float, 5>>();
-            g.refined = group.at("refined").get<std::vector<int32_t>>();
-            if (g.offset > fileBytes || g.bytes > fileBytes - g.offset || g.bytes < sizeof(PageHeader))
-                throw std::runtime_error("Cluster group file range is invalid");
-            for (float v : g.bounds) if (!std::isfinite(v)) throw std::runtime_error("Invalid cluster bounds");
-            geometry.groups.push_back(std::move(g));
+    const auto& meshes=meta.at("meshes");
+    if(!meshes.is_array())throw std::runtime_error("Cluster meshes must be an array");
+    asset.geometries.resize(meshes.size());
+    const auto directory = asset.manifest.parent_path();
+    const auto loadGeometry = [&](size_t index) {
+        const auto file = meshes.at(index).at("metadata").get<std::string>();
+        asset.geometries[index] = loadMeshMetadata(directory / file, directory);
+    };
+    // Mesh files are independent. Preserve their manifest order while parsing
+    // a bounded number concurrently; all original validation stays per mesh.
+    const auto workers=std::min<size_t>({meshes.size(),8,std::max(1u,std::thread::hardware_concurrency())});
+    std::atomic<size_t> next{0};std::atomic<bool> failed{false};
+    std::mutex errorMutex;std::exception_ptr error;
+    const auto read=[&] {
+        try {
+            while(!failed.load(std::memory_order_relaxed)) {
+                const auto index=next.fetch_add(1,std::memory_order_relaxed);
+                if(index>=meshes.size())break;
+                loadGeometry(index);
+            }
+        } catch(...) {
+            std::lock_guard<std::mutex> lock(errorMutex);
+            if(!error)error=std::current_exception();
+            failed.store(true,std::memory_order_relaxed);
         }
-        geometry.roots = mesh.at("roots").get<std::vector<uint32_t>>();
-        for (uint32_t root : geometry.roots) if (root >= geometry.groups.size()) throw std::runtime_error("Invalid LOD root");
-        for (size_t id = 0; id < geometry.groups.size(); ++id)
-            for (int32_t child : geometry.groups[id].refined)
-                if (child < -1 || child >= int32_t(id)) throw std::runtime_error("Invalid or cyclic LOD refinement");
-        asset.geometries.push_back(std::move(geometry));
+    };
+    std::vector<std::thread> threads;threads.reserve(workers?workers-1:0);
+    for(size_t i=1;i<workers;++i) {
+        try{threads.emplace_back(read);}catch(const std::system_error&){break;}
     }
+    read();for(auto& thread:threads)thread.join();if(error)std::rethrow_exception(error);
     for (const auto& node : meta.at("nodes")) {
         Placement p; p.geometry = node.at("mesh").get<uint32_t>(); p.sourceNode = node.at("sourceNode").get<uint32_t>();
         p.transform = node.at("matrix").get<std::array<float, 16>>();

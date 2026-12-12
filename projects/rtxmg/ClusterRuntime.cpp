@@ -14,7 +14,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fstream>
+#include <thread>
 #include <future>
 #include <glm/glm.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -664,6 +666,60 @@ struct Runtime::Impl {
         check(cudaMemcpyAsync(ptr<void>(buffer.p), data.data(), data.size() * sizeof(T),
                               cudaMemcpyHostToDevice, buildStream));
     }
+    // Keep decoding ahead of the GPU without buffering the entire permanent
+    // cut. Each reader owns its file and decoder. Consume results in original
+    // parent-first order so allocation and cluster IDs remain deterministic.
+    template <class Consume>
+    void readPermanentPages(const std::vector<bool>& permanent, Consume consume) const {
+        struct Request { uint32_t geometry, group; };
+        const auto decode = [this](const std::vector<Request>& requests) {
+            std::vector<Prepared> result;
+            result.reserve(requests.size());
+            PageReadWorkspace workspace;
+            std::ifstream input;
+            uint32_t current = gpu::Invalid;
+            for (const auto& request : requests) {
+                const auto& geometry = asset.geometries[request.geometry];
+                if (current != request.geometry) {
+                    current = request.geometry;
+                    input = std::ifstream(geometry.pages, std::ios::binary);
+                    if (!input)
+                        throw std::runtime_error("Cannot open permanent CLAS pages: " + geometry.pages.string());
+                }
+                result.push_back({geometryOffsets[current] + request.group, {}});
+                readPage(geometry, request.group, input, result.back().page, workspace);
+            }
+            return result;
+        };
+        const unsigned workers = std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+        std::deque<std::future<std::vector<Prepared>>> pending;
+        const auto drain = [&] {
+            auto pages = pending.front().get();
+            pending.pop_front();
+            for (auto& page : pages) consume(std::move(page));
+        };
+        std::vector<Request> requests;
+        uint64_t decodedBytes = 0;
+        for (uint32_t g = 0; g < asset.geometries.size(); ++g) {
+            const auto& groups = asset.geometries[g].groups;
+            for (uint32_t id = uint32_t(groups.size()); id-- > 0;) {
+                if (!permanent[geometryOffsets[g] + id]) continue;
+                const auto& group = groups[id];
+                requests.push_back({g, id});
+                decodedBytes += uint64_t(group.vertices) *
+                    (sizeof(Vertex) + sizeof(uint32_t) + sizeof(zeno_cluster_device::ShadingVertex)) +
+                    uint64_t(group.triangles) * (3 + sizeof(uint16_t)) + group.refined.size() * sizeof(Cluster);
+                if (requests.size() < ReadGroups && decodedBytes < (4u << 20)) continue;
+                pending.push_back(std::async(decode, std::move(requests)));
+                requests.clear();
+                decodedBytes = 0;
+                if (pending.size() == workers) drain();
+            }
+        }
+        while (!pending.empty()) drain();
+        if (!requests.empty())
+            for (auto& page : decode(requests)) consume(std::move(page));
+    }
     void initialize(OptixDeviceContext ctx, uint32_t material) {
         const auto start = Clock::now();
         sbt = material;
@@ -708,6 +764,16 @@ struct Runtime::Impl {
             scene.init(uint32_t(asset.placements.size()),slotCount);
         std::vector<gpu::Group> hostGroups;
         std::vector<int32_t> hostRefined;
+        size_t groupCount = 0, refinementCount = 0;
+        for (const auto& geometry : asset.geometries) {
+            groupCount += geometry.groups.size();
+            for (const auto& source : geometry.groups)
+                refinementCount += source.refined.size();
+        }
+        if (groupCount > INT32_MAX || refinementCount > UINT32_MAX)
+            throw std::runtime_error("Cluster hierarchy exceeds GPU index range");
+        hostGroups.reserve(groupCount);
+        hostRefined.reserve(refinementCount);
         geometryOffsets.push_back(0);
         geometryHost.resize(asset.geometries.size());
         for (uint32_t g = 0; g < asset.geometries.size(); ++g) {
@@ -734,25 +800,25 @@ struct Runtime::Impl {
         }
         totalGroups = uint32_t(hostGroups.size());
         parentOffsets.resize(totalGroups + 1);
-        std::vector<int32_t> children;
-        const auto forChildren = [&](uint32_t id, const auto &visit) {
-            children.clear();
-            const auto &g = hostGroups[id];
-            for (uint32_t c = 0; c < g.count; ++c)
-                if (hostRefined[g.refinedOffset + c] >= 0)
-                    children.push_back(hostRefined[g.refinedOffset + c]);
-            std::sort(children.begin(), children.end());
-            children.erase(std::unique(children.begin(), children.end()), children.end());
-            for (auto child : children)
-                visit(uint32_t(child));
+        // Several clusters can point to one child. Stamp each edge once
+        // per pass, preserving ascending parent order without sorting per group.
+        const auto forEachEdge = [&](const auto& visit) {
+            std::vector<uint32_t> seen(totalGroups, gpu::Invalid);
+            for (uint32_t id = 0; id < totalGroups; ++id) {
+                const auto& g = hostGroups[id];
+                for (uint32_t c = 0; c < g.count; ++c) {
+                    const auto child = hostRefined[g.refinedOffset + c];
+                    if (child < 0 || seen[child] == id) continue;
+                    seen[child] = id;
+                    visit(id, uint32_t(child));
+                }
+            }
         };
-        for (uint32_t id = 0; id < totalGroups; ++id)
-            forChildren(id, [&](uint32_t child) { ++parentOffsets[child + 1]; });
+        forEachEdge([&](uint32_t, uint32_t child) { ++parentOffsets[child + 1]; });
         std::partial_sum(parentOffsets.begin(), parentOffsets.end(), parentOffsets.begin());
         parentIDs.resize(parentOffsets.back());
         auto cursor = parentOffsets;
-        for (uint32_t id = 0; id < totalGroups; ++id)
-            forChildren(id, [&](uint32_t child) { parentIDs[cursor[child]++] = id; });
+        forEachEdge([&](uint32_t parent, uint32_t child) { parentIDs[cursor[child]++] = parent; });
         std::vector<std::vector<uint32_t>> byGeometry(asset.geometries.size());
         placementHost.resize(asset.placements.size());
         for (uint32_t p = 0; p < asset.placements.size(); ++p) {
@@ -804,6 +870,7 @@ struct Runtime::Impl {
                     permanent[parentIDs[p]] = true;
         // Startup is explicitly blocking: establish complete safe coverage.
         Batch batch;
+        uint64_t stagingBytes=0;
         const auto flush = [&] {
             upload.used = 0;
             std::vector<gpu::GroupPatch> patches;
@@ -822,15 +889,24 @@ struct Runtime::Impl {
             submitPages(ctx, job, patches);
             check(cudaStreamSynchronize(buildStream));
             checkClasStatus();
-            batch.pages.clear();
+            batch.pages.clear();stagingBytes=0;
         };
-        for (uint32_t g = 0; g < asset.geometries.size(); ++g)
-            for (uint32_t id = uint32_t(asset.geometries[g].groups.size()); id-- > 0;) {
-                if (!permanent[geometryOffsets[g] + id]) continue;
-                batch.pages.push_back({geometryOffsets[g] + id, readPage(asset.geometries[g], id)});
-                if (batch.pages.size() == 128)
-                    flush();
-            }
+        readPermanentPages(permanent, [&](Prepared&& prepared) {
+            const auto& page = prepared.page;
+            uint64_t vertices=0,triangles=0;
+            for(const auto& cluster:page.clusters){vertices+=cluster.vertexCount;triangles+=cluster.triangleCount;}
+            const auto shading=uint64_t(page.vertices.size())*zeno_cluster_device::normalStride(page.normalEncoding)+
+                page.indices.size()+(settings.materials?vertices*sizeof(zeno_cluster_device::ShadingVertex)+triangles*2+4:0);
+            // Conservative upper bound includes optional channels, every
+            // per-cluster material and all arena-alignment gaps. The 64
+            // MiB staging allocation stays unchanged.
+            const auto estimate=align(uint64_t(page.vertices.size())*12)+align(shading)+
+                page.clusters.size()*(sizeof(OptixClusterAccelBuildInputTrianglesArgs)+sizeof(gpu::DescriptorPatch))+
+                sizeof(gpu::PageBuild)+sizeof(gpu::GroupPatch)+1024;
+            if(!batch.pages.empty() && (batch.pages.size()>=512 || stagingBytes+estimate>upload.capacity/2))flush();
+            stagingBytes+=estimate;
+            batch.pages.push_back(std::move(prepared));
+        });
         if (!batch.pages.empty())
             flush();
         initialized = true;
@@ -864,6 +940,7 @@ struct Runtime::Impl {
                 continue;
             const auto &page = prepared.page;
             const auto [geometry, local] = key(id);
+            const auto& source = asset.geometries[geometry].groups[local];
             const ResidentShadingLayout shadingLayout(page,settings.materials);
             const auto bytes = shadingLayout.bytes;
             if (!permanent && !parentsResident(id))
@@ -921,11 +998,11 @@ struct Runtime::Impl {
                 const auto& packed=shadingLayout.clusters[c];
                 descriptorPatches.push_back({slot,
                                              {ptr<const void>(base+cluster.vertexOffset*zeno_cluster_device::normalStride(page.normalEncoding)),
-                                              ptr<const unsigned char>(a.indexBuffer), group(id).depth,
+                                              ptr<const unsigned char>(a.indexBuffer), source.depth,
                                               geometry, local, packed.info,
                                               packed.stride?ptr<const void>(base+packed.attributes):nullptr,
                                               settings.materials?ptr<const unsigned short>(base+packed.materials):nullptr},
-                                             group(id).refined[c]<0?-1:int32_t(geometryOffsets[geometry]+group(id).refined[c])});
+                                             source.refined[c]<0?-1:int32_t(geometryOffsets[geometry]+source.refined[c])});
                 slotOwners[slot] = {id, c};
                 job.triangles += cluster.triangleCount;
                 job.vertices += cluster.vertexCount;
