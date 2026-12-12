@@ -79,21 +79,62 @@ template<bool ClosestHit> __forceinline__ __device__ void stopShadowIntersection
     else optixTerminateRay();
 }
 
-// Radiance and shadow programs use the same compile-time geometry choice.
-// The generic mesh shader also supports indexed clusters in compatibility mode.
+// Structured surfaces share material and hit handling. The geometry adapters
+// retain their native data, including the full wave field at the water hit.
 #if (defined(ZENO_CLAS_ONLY) + defined(ZENO_WATER_ONLY) + defined(ZENO_MEGA_SURFACE_ONLY)) > 1
 #error Select only one Mega Geometry variant
 #endif
+#if defined(ZENO_WATER_ONLY) || defined(ZENO_MEGA_SURFACE_ONLY)
+constexpr bool structuredHit = true;
+#else
+constexpr bool structuredHit = false;
+#endif
+
+namespace structuredGeometry {
 #if defined(ZENO_WATER_ONLY)
-constexpr bool waterHit = true;
+namespace decoder = waterGeometry;
+constexpr bool water = true;
 #else
-constexpr bool waterHit = false;
+namespace decoder = megaSurfaceGeometry;
+constexpr bool water = false;
 #endif
-#if defined(ZENO_MEGA_SURFACE_ONLY)
-constexpr bool megaSurfaceHit = true;
-#else
-constexpr bool megaSurfaceHit = false;
-#endif
+
+using decoder::debug;
+using decoder::motionHit;
+
+__forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool shadow)
+{
+    decoder::attributes(attrs, uv);
+    // Character shadows use mesh winding. Water uses the wave normal to
+    // identify the incident medium for both shadow and radiance rays.
+    if ((!shadow || water) && dot(attrs.wldNorm, static_cast<float3>(attrs.N)) < 0.f) {
+        attrs.objNorm = -attrs.objNorm;
+        attrs.wldNorm = -attrs.wldNorm;
+    }
+}
+
+__forceinline__ __device__ void normals(const MatInput& attrs, float3& a, float3& b, float3& c)
+{
+    if constexpr (water) {
+        a = waterGeometry::normal(attrs.vertices[0]);
+        b = waterGeometry::normal(attrs.vertices[1]);
+        c = waterGeometry::normal(attrs.vertices[2]);
+    } else {
+        megaSurfaceGeometry::normals(a, b, c);
+    }
+}
+} // namespace structuredGeometry
+
+static __forceinline__ __device__ MatOutput surfaceMaterial(
+    HitGroupData* data, MatInput& attrs,
+    float coneWidth, float coneSpread, bool* missing = nullptr)
+{
+    if (structuredHit && !structuredGeometry::water && megaSurfaceGeometry::sourceMaterial()) {
+        return megaSurfaceGeometry::evaluate(attrs, coneWidth + optixGetRayTmax() * coneSpread, missing);
+    }
+    return optixDirectCall<MatOutput, cudaTextureObject_t[], MatInput&>(
+        data->dc_index, data->textures, attrs);
+}
 
 static __forceinline__ __device__ bool indexedClusterHit()
 {
@@ -106,10 +147,10 @@ static __forceinline__ __device__ bool indexedClusterHit()
 #endif
 }
 
-template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
+template<bool ClosestHit>
+__forceinline__ __device__ void evaluateShadowCutout()
 {
     auto rt_data = (HitGroupData*)optixGetSbtDataPointer();
-    auto dc_index = rt_data->dc_index;
 
     auto prd = getPRD<ShadowPRD>();
     prd->radiance = make_float3(0,0,0);
@@ -192,7 +233,7 @@ template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
     const float3& v0 = _vertices_[0];
     const float3& v1 = _vertices_[1];
     const float3& v2 = _vertices_[2];
-    if(waterHit || megaSurfaceHit)optixGetTriangleVertexData(_vertices_);
+    if (structuredHit) optixGetTriangleVertexData(_vertices_);
     else optixGetTriangleVertexData( gas, primIdx, sbtGASIndex, 0, _vertices_);
 
     float2 barys = optixGetTriangleBarycentrics();
@@ -204,13 +245,9 @@ template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
     wldNorm = normalize(wldNorm);
 
     attrs.barys2 = barys;
-    if(megaSurfaceHit) {
-        megaSurfaceGeometry::attributes(attrs,proceduralUVs);
-    } else if(waterHit) {
-        waterGeometry::attributes(attrs,proceduralUVs);
-        if(dot(attrs.wldNorm,static_cast<float3>(attrs.N))<0.f){attrs.objNorm=-attrs.objNorm;attrs.wldNorm=-attrs.wldNorm;}
-    }
-    else {
+    if constexpr (structuredHit) {
+        structuredGeometry::attributes(attrs, proceduralUVs, true);
+    } else {
         let gas_ptr = (void**)optixGetGASPointerFromHandle(gas);
         let idx_ptr = reinterpret_cast<uint3*>(  *(gas_ptr-1) );
         attrs.vertex_idx = idx_ptr[primIdx];
@@ -220,9 +257,7 @@ template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
 #endif
 
     attrs.isShadowRay = true;
-    MatOutput mats = megaSurfaceHit && megaSurfaceGeometry::sourceMaterial()?
-        megaSurfaceGeometry::evaluate(attrs,prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread):
-        optixDirectCall<MatOutput, cudaTextureObject_t[], MatInput&>( dc_index, rt_data->textures, attrs );
+    MatOutput mats = surfaceMaterial(rt_data, attrs, prd->textureConeWidth, prd->textureConeSpread);
     shadingNorm = mats.nrm;
     shadingNorm = faceforward( shadingNorm, -ray_dir, shadingNorm );
 
@@ -234,7 +269,7 @@ template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
     // Structured surface shadows use the bound material's transmission.
     // Refraction is handled by radiance rays.
     const float transmission=fminf(fmaxf(mats.specTrans,0.f),1.f)*(1.f-fminf(fmaxf(mats.metallic,0.f),1.f));
-    if((waterHit || megaSurfaceHit) && transmission>0.f) {
+    if(structuredHit && transmission>0.f) {
         const float ior=fmaxf(mats.ior,1.e-4f);
         const float directionNormal=dot(normalize(ray_dir),attrs.wldNorm);
         const float cosine=fminf(1.f,fabsf(dot(normalize(ray_dir),static_cast<float3>(mats.nrm))));
@@ -344,10 +379,9 @@ extern "C" __global__ void __closesthit__radiance()
 {
     const bool clusterHit = indexedClusterHit();
     RadiancePRD* prd = getPRD();
-    if constexpr (waterHit || megaSurfaceHit) {
+    if constexpr (structuredHit) {
         if (params.cluster_debug_view && !prd->test_distance) {
-            const auto c = waterHit ? waterGeometry::debug(params.cluster_debug_view)
-                                    : megaSurfaceGeometry::debug(params.cluster_debug_view);
+            const auto c = structuredGeometry::debug(params.cluster_debug_view);
             prd->radiance=c;prd->denoiser_albedo=denoiserPack3(c);prd->hit_type=DIFFUSE_HIT;prd->done=true;return;
         }
     }
@@ -531,7 +565,7 @@ extern "C" __global__ void __closesthit__radiance()
     const float3& v0 = _vertices_[0];
     const float3& v1 = _vertices_[1];
     const float3& v2 = _vertices_[2];
-    if(clusterHit || waterHit || megaSurfaceHit) optixGetTriangleVertexData(_vertices_);
+    if(clusterHit || structuredHit) optixGetTriangleVertexData(_vertices_);
     else optixGetTriangleVertexData(gas, primIdx, sbtGASIndex, 0, _vertices_);
 
     const float2 barys = optixGetTriangleBarycentrics();
@@ -572,10 +606,8 @@ extern "C" __global__ void __closesthit__radiance()
             attrs.N = -attrs.N;
         }
         attrs.T={};
-    } else if(waterHit || megaSurfaceHit) {
-        if constexpr (waterHit) waterGeometry::attributes(attrs,proceduralUVs);
-        else megaSurfaceGeometry::attributes(attrs,proceduralUVs);
-        if(dot(attrs.wldNorm,static_cast<float3>(attrs.N))<0.f){attrs.objNorm=-attrs.objNorm;attrs.wldNorm=-attrs.wldNorm;}
+    } else if (structuredHit) {
+        structuredGeometry::attributes(attrs, proceduralUVs, false);
     } else {
         let gas_ptr = (void**)optixGetGASPointerFromHandle(gas);
         let idx_ptr = reinterpret_cast<uint3*>(  *(gas_ptr-1) );
@@ -630,11 +662,9 @@ extern "C" __global__ void __closesthit__radiance()
         if(params.cluster_materials.materials)
             mats=clusterMaterial::evaluate(attrs,prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread,
                 prd->depth==0?&prd->primaryTextureMissing:nullptr,clusterNormalOrientation);
-    } else if(megaSurfaceHit && megaSurfaceGeometry::sourceMaterial()) {
-        mats=megaSurfaceGeometry::evaluate(attrs,prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread,
-            prd->depth==0?&prd->primaryTextureMissing:nullptr);
     } else {
-        mats=optixDirectCall<MatOutput, cudaTextureObject_t[], MatInput&>(rt_data->dc_index,rt_data->textures,attrs);
+        mats = surfaceMaterial(rt_data, attrs, prd->textureConeWidth, prd->textureConeSpread,
+                               prd->depth == 0 ? &prd->primaryTextureMissing : nullptr);
     }
 
     if(mats.shadowReceiver>0.0f && 1<=prd->depth)
@@ -702,10 +732,8 @@ extern "C" __global__ void __closesthit__radiance()
         auto barys3 = vec3(1-barys.x-barys.y, barys.x, barys.y);
         float c = geoNormalFlipped?-1.0f:1.0f;
         float3 n0,n1,n2;
-        if(megaSurfaceHit) {
-            megaSurfaceGeometry::normals(n0,n1,n2);
-        } else if(waterHit) {
-            n0=waterGeometry::normal(v0);n1=waterGeometry::normal(v1);n2=waterGeometry::normal(v2);
+        if constexpr (structuredHit) {
+            structuredGeometry::normals(attrs, n0, n1, n2);
         } else {
             let gas_ptr = (void**)optixGetGASPointerFromHandle(gas);
             let nrm_ptr = reinterpret_cast<ushort3*>(*(gas_ptr-4) );
@@ -743,12 +771,11 @@ extern "C" __global__ void __closesthit__radiance()
             if (params.dlss.historyValid) {
                 const auto *motion = dlssFindInstance(params.dlss.instances,params.dlss.instanceCount,
                                                        gas,optixGetInstanceId());
-                if(motion && (motion->flags&DlssMotionHistoryValid) && (clusterHit || waterHit || megaSurfaceHit)) {
-                    if(params.dlss.surfaceHits && (waterHit || megaSurfaceHit)) {
+                if(motion && (motion->flags&DlssMotionHistoryValid) && (clusterHit || structuredHit)) {
+                    if(params.dlss.surfaceHits && structuredHit) {
                         auto& hit=params.dlss.surfaceHits[guideIndex];
                         const unsigned transform=motion?unsigned(motion-params.dlss.instances):SurfaceMotionInvalid;
-                        if(waterHit)waterGeometry::motionHit(hit,objPos,transform);
-                        else megaSurfaceGeometry::motionHit(hit,objPos,transform);
+                        structuredGeometry::motionHit(hit, objPos, transform);
                     }
                     const auto previous=dlssPreviousPoint(*motion,objPos,params.dlss_previous_camera.eye);
                     params.dlss.motion[guideIndex]=make_float2(previous.x,previous.y);
@@ -845,7 +872,7 @@ extern "C" __global__ void __closesthit__radiance()
             if(motion->flags&DlssMotionHistoryValid){
                 float3 previous=objPos;valid=true;
 #if _P_TYPE_ == 0
-                if(!clusterHit && !waterHit && !megaSurfaceHit){
+                if(!clusterHit && !structuredHit){
                     const auto indices=attrs.vertex_idx;
                     valid=motion->vertices && indices.x<motion->vertexCount && indices.y<motion->vertexCount && indices.z<motion->vertexCount;
                     if(valid)previous=interp(attrs.barys2,motion->vertices[indices.x],motion->vertices[indices.y],motion->vertices[indices.z]);
@@ -988,7 +1015,7 @@ extern "C" __global__ void __closesthit__radiance()
     float3 B = attrs.B;
     float3 N = shadingNorm;
 
-    if(clusterHit || megaSurfaceHit) {
+    if(clusterHit || (structuredHit && !structuredGeometry::water)) {
         // Normal mapping and the grazing correction change N. Project the
         // authored tangent onto that final normal so world/local BSDF
         // transforms remain inverses, retaining mirrored UV handedness.
