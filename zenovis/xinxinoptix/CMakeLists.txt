@@ -348,10 +348,8 @@ set(FILE_LIST
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@MegaSurfaceSampling.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterSampling.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@WaterGeometry.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/@WaterHitShader.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/@MegaSurfaceGeometry.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@SurfaceMotion.h
-    ${CMAKE_CURRENT_SOURCE_DIR}/@MegaSurfaceHitShader.cu
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@ClusterDevice.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@ClusterMaterialDevice.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@TextureDelivery.h
@@ -362,7 +360,6 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureSampling.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureSamplingImpl.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureSampling.cu
-    ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterMatShader.cu
     ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureFallback.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@ClusterTextureHistory.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@SobolBurley.h

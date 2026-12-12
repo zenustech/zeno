@@ -1727,8 +1727,8 @@ void buildLightTree() {
 
 }
 
-using ShaderCoreBaseKey = std::tuple<std::string, ShaderMark>;
-using ShaderCoreKey = std::tuple<std::string, ShaderMark, unsigned int>;
+using ShaderCoreBaseKey = std::tuple<std::string, ShaderMark, MegaGeometryKind>;
+using ShaderCoreKey = std::pair<ShaderCoreBaseKey, unsigned int>;
 inline std::map<ShaderCoreBaseKey, unsigned int> selectedShaderFeatures;
 inline std::optional<bool> compiledShaderSharcSupport;
 
@@ -1746,11 +1746,13 @@ bool shaderFeaturesNeedUpdate()
     return compiledShaderSharcSupport && *compiledShaderSharcSupport != shaderSharcSupport();
 }
 
-static ShaderCoreKey shaderCoreKey(std::string filename, ShaderMark mark)
+static ShaderCoreKey shaderCoreKey(std::string filename, ShaderMark mark,
+                                   MegaGeometryKind kind = MegaGeometryKind::None)
 {
-    const auto it = selectedShaderFeatures.find(ShaderCoreBaseKey{filename, mark});
+    ShaderCoreBaseKey base{std::move(filename), mark, kind};
+    const auto it = selectedShaderFeatures.find(base);
     const auto features = it != selectedShaderFeatures.end() ? it->second : OptixUtil::ShaderFeaturesAll;
-    return {std::move(filename), mark, features};
+    return {std::move(base), features};
 }
 inline std::map<ShaderCoreKey, std::shared_ptr<OptixUtil::OptixShaderCore>> shaderCoreLUT {};
 inline std::mutex shaderCoreLUTMutex;
@@ -1790,7 +1792,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     selectedShaderFeatures.clear();
     for (const auto& shader : shaders) {
         if (!shader) continue;
-        auto& features = selectedShaderFeatures[ShaderCoreBaseKey{shader->filename, shader->mark}];
+        auto& features = selectedShaderFeatures[ShaderCoreBaseKey{shader->filename, shader->mark, shader->megaGeometry}];
         if (sharcSupport) features |= OptixUtil::ShaderFeatureSharc;
         if (!shader->parameters.empty()) {
             const auto parameters = nlohmann::json::parse(shader->parameters);
@@ -1872,7 +1874,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             shaderCore->moduleIS = &OptixUtil::sphere_ism;
 
             std::vector<std::string> macros = {"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=1"};
-            shaderCore->loadProgram(1, macros, nullptr, std::get<2>(shaderCoreKey("DeflMatShader.cu", ShaderMark::Sphere)));
+            shaderCore->loadProgram(1, macros, nullptr, shaderCoreKey("DeflMatShader.cu", ShaderMark::Sphere).second);
             storeShaderCore(shaderCoreKey("DeflMatShader.cu", ShaderMark::Sphere), shaderCore);
         });
     }
@@ -1883,7 +1885,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             auto shader_string = sutil::lookupIncFile("volume.cu");
             auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string,
                                                     "__closesthit__radiance_volume", "__anyhit__occlusion_volume", "__intersection__volume");
-            shaderCore->loadProgram(4, {}, nullptr, std::get<2>(shaderCoreKey("volume.cu", ShaderMark::Volume)));
+            shaderCore->loadProgram(4, {}, nullptr, shaderCoreKey("volume.cu", ShaderMark::Volume).second);
             storeShaderCore(shaderCoreKey("volume.cu", ShaderMark::Volume), shaderCore);
         });
     }
@@ -1913,62 +1915,47 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
                 auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
                 shaderCore->moduleIS = module_ptr;
 
-                shaderCore->loadProgram(10, macros, nullptr, std::get<2>(shaderCoreKey("DeflMatShader.cu", mark)));
+                shaderCore->loadProgram(10, macros, nullptr, shaderCoreKey("DeflMatShader.cu", mark).second);
                 storeShaderCore(shaderCoreKey("DeflMatShader.cu", mark), shaderCore);
             }
         });
     } // usesCurveTypeFlags
 
-    const auto triangleKey=shaderCoreKey("DeflMatShader.cu",ShaderMark::Mesh);
-    const bool requireTriangleShader=requireTriangObj && std::any_of(shaders.begin(),shaders.end(),[](const auto& shader) {
-        return shader->filename=="DeflMatShader.cu" && shader->mark==ShaderMark::Mesh;
-    });
-    if(requireTriangleShader && (refresh || !findShaderCore(triangleKey))) {
-        OptixUtil::_compile_group.run([triangleKey] {
-            auto core=std::make_shared<OptixUtil::OptixShaderCore>(sutil::lookupIncFile("DeflMatShader.cu"),"__closesthit__radiance","__anyhit__shadow_cutout");
-            if(!core->loadProgram(0,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}, nullptr, std::get<2>(triangleKey)))
-                throw std::runtime_error("Triangle hit program failed to compile");
-            storeShaderCore(triangleKey,core);
-        });
-    }
-
-    const auto clusterKey=shaderCoreKey("ClusterMatShader.cu",ShaderMark::Mesh);
-    const bool requireClusterShader=std::any_of(shaders.begin(),shaders.end(),[](const auto& shader){return shader->filename=="ClusterMatShader.cu";});
-    if(requireClusterShader && (refresh || !findShaderCore(clusterKey))) {
-        OptixUtil::_compile_group.run([clusterKey,opaqueShadowProgram] {
-            auto core=std::make_shared<OptixUtil::OptixShaderCore>(sutil::lookupIncFile("ClusterMatShader.cu"),"__closesthit__radiance","__anyhit__shadow_cutout");
-            core->opaqueOcclusionClosestHit=opaqueShadowProgram;
-            if (!core->loadProgram(5,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}, nullptr, std::get<2>(clusterKey)))
-                throw std::runtime_error("Cluster hit program failed to compile");
-            storeShaderCore(clusterKey,core);
-        });
-    }
-    const auto waterKey=shaderCoreKey("WaterHitShader.cu",ShaderMark::Mesh);
-    const bool requireWaterShader=std::any_of(shaders.begin(),shaders.end(),[](const auto& shader){return shader->filename=="WaterHitShader.cu";});
-    if(requireWaterShader && (refresh || !findShaderCore(waterKey))) {
-        OptixUtil::_compile_group.run([waterKey] {
-            auto core=std::make_shared<OptixUtil::OptixShaderCore>(sutil::lookupIncFile("WaterHitShader.cu"),"__closesthit__radiance","__anyhit__shadow_cutout");
-            if(!core->loadProgram(6,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}, nullptr, std::get<2>(waterKey)))
-                throw std::runtime_error("Water hit program failed to compile");
-            storeShaderCore(waterKey,core);
-        });
-    }
-    const auto megaSurfaceKey=shaderCoreKey("MegaSurfaceHitShader.cu",ShaderMark::Mesh);
-    const bool requireMegaSurfaceShader=std::any_of(shaders.begin(),shaders.end(),[](const auto& shader){return shader->filename=="MegaSurfaceHitShader.cu";});
-    if(requireMegaSurfaceShader && (refresh || !findShaderCore(megaSurfaceKey))) {
-        OptixUtil::_compile_group.run([megaSurfaceKey] {
-            auto core=std::make_shared<OptixUtil::OptixShaderCore>(sutil::lookupIncFile("MegaSurfaceHitShader.cu"),"__closesthit__radiance","__anyhit__shadow_cutout");
-            core->materialOcclusionClosestHit=true;
-            if(!core->loadProgram(7,{"--undefine-macro=_P_TYPE_","--define-macro=_P_TYPE_=0"}, nullptr, std::get<2>(megaSurfaceKey)))
-                throw std::runtime_error("Mega surface hit program failed to compile");
-            storeShaderCore(megaSurfaceKey,core);
+    // Compile only the requested triangle decoders. Each job can eliminate
+    // unrelated geometry paths while sharing the same lighting source.
+    struct TriangleVariant {
+        MegaGeometryKind kind;
+        unsigned int moduleIndex;
+        const char* define;
+    };
+    static constexpr TriangleVariant variants[] = {
+        {MegaGeometryKind::None,    0, nullptr},
+        {MegaGeometryKind::Indexed, 5, "--define-macro=ZENO_CLAS_ONLY=1"},
+        {MegaGeometryKind::Water,   6, "--define-macro=ZENO_WATER_ONLY=1"},
+        {MegaGeometryKind::Surface, 7, "--define-macro=ZENO_MEGA_SURFACE_ONLY=1"},
+    };
+    for (const auto variant : variants) {
+        if (variant.kind == MegaGeometryKind::None && !requireTriangObj) continue;
+        const auto key = shaderCoreKey("DeflMatShader.cu", ShaderMark::Mesh, variant.kind);
+        if (!selectedShaderFeatures.count(key.first) || (!refresh && findShaderCore(key))) continue;
+        OptixUtil::_compile_group.run([key, variant, opaqueShadowProgram] {
+            auto core = std::make_shared<OptixUtil::OptixShaderCore>(
+                sutil::lookupIncFile("DeflMatShader.cu"), "__closesthit__radiance", "__anyhit__shadow_cutout");
+            core->opaqueOcclusionClosestHit = variant.kind == MegaGeometryKind::Indexed && opaqueShadowProgram;
+            core->materialOcclusionClosestHit = variant.kind == MegaGeometryKind::Surface;
+            std::vector<std::string> macros{"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=0"};
+            if (variant.define) macros.emplace_back(variant.define);
+            if (!core->loadProgram(variant.moduleIndex, macros, nullptr, key.second))
+                throw std::runtime_error("Triangle hit program failed to compile for module " +
+                                         std::to_string(variant.moduleIndex));
+            storeShaderCore(key, core);
         });
     }
     if (requireTriangLight && (refresh || !findShaderCore(shaderCoreKey("Light.cu", ShaderMark::Mesh)))) {
         OptixUtil::_compile_group.run([&] () {
             auto shader_string = sutil::lookupIncFile("Light.cu");
             auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
-            shaderCore->loadProgram(2, {}, nullptr, std::get<2>(shaderCoreKey("Light.cu", ShaderMark::Mesh)));
+            shaderCore->loadProgram(2, {}, nullptr, shaderCoreKey("Light.cu", ShaderMark::Mesh).second);
             storeShaderCore(shaderCoreKey("Light.cu", ShaderMark::Mesh), shaderCore);
         });
     }
@@ -1978,7 +1965,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             auto shader_string = sutil::lookupIncFile("Light.cu");
             auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
             shaderCore->moduleIS = &OptixUtil::sphere_ism;
-            shaderCore->loadProgram(3, {}, nullptr, std::get<2>(shaderCoreKey("Light.cu", ShaderMark::Sphere)));
+            shaderCore->loadProgram(3, {}, nullptr, shaderCoreKey("Light.cu", ShaderMark::Sphere).second);
             storeShaderCore(shaderCoreKey("Light.cu", ShaderMark::Sphere), shaderCore);
         });
     }
@@ -2008,7 +1995,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
 
     for (int i = 0; i < shaders.size(); i++) {
         const bool shader_source_dirty = shaders[i]->dirty;
-        const auto shaderCore = findShaderCore(shaderCoreKey(shaders[i]->filename, shaders[i]->mark));
+        const auto shaderCore = findShaderCore(shaderCoreKey(shaders[i]->filename, shaders[i]->mark, shaders[i]->megaGeometry));
         if (!refresh && !shader_source_dirty && OptixUtil::rtMaterialShaders[i].core == shaderCore) { continue; }
         shaders[i]->dirty = false;
 

@@ -78,6 +78,34 @@ template<bool ClosestHit> __forceinline__ __device__ void stopShadowIntersection
     if constexpr(ClosestHit)prd->resumeShadowT=-1.f;
     else optixTerminateRay();
 }
+
+// Radiance and shadow programs use the same compile-time geometry choice.
+// The generic mesh shader also supports indexed clusters in compatibility mode.
+#if (defined(ZENO_CLAS_ONLY) + defined(ZENO_WATER_ONLY) + defined(ZENO_MEGA_SURFACE_ONLY)) > 1
+#error Select only one Mega Geometry variant
+#endif
+#if defined(ZENO_WATER_ONLY)
+constexpr bool waterHit = true;
+#else
+constexpr bool waterHit = false;
+#endif
+#if defined(ZENO_MEGA_SURFACE_ONLY)
+constexpr bool megaSurfaceHit = true;
+#else
+constexpr bool megaSurfaceHit = false;
+#endif
+
+static __forceinline__ __device__ bool indexedClusterHit()
+{
+#if defined(ZENO_CLAS_ONLY)
+    return true;
+#elif defined(ZENO_WATER_ONLY) || defined(ZENO_MEGA_SURFACE_ONLY)
+    return false;
+#else
+    return params.cluster_data && optixGetClusterId() != OPTIX_CLUSTER_ID_INVALID;
+#endif
+}
+
 template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
 {
     auto rt_data = (HitGroupData*)optixGetSbtDataPointer();
@@ -85,23 +113,7 @@ template<bool ClosestHit> __forceinline__ __device__ void evaluateShadowCutout()
 
     auto prd = getPRD<ShadowPRD>();
     prd->radiance = make_float3(0,0,0);
-#if defined(ZENO_WATER_ONLY)
-    constexpr bool waterHit=true;
-#else
-    constexpr bool waterHit=false;
-#endif
-#if defined(ZENO_MEGA_SURFACE_ONLY)
-    constexpr bool megaSurfaceHit=true;
-#else
-    constexpr bool megaSurfaceHit=false;
-#endif
-#if defined(ZENO_WATER_ONLY) || defined(ZENO_MEGA_SURFACE_ONLY)
-    if(false) {
-#elif defined(ZENO_CLAS_ONLY)
-    if(true) {
-#else
-    if(params.cluster_data && optixGetClusterId()!=OPTIX_CLUSTER_ID_INVALID) {
-#endif
+    if (indexedClusterHit()) {
         if(params.cluster_materials.materials) {
             const float footprint=prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread;
             const float coverage=clusterMaterial::shadowCoverage(footprint);
@@ -330,32 +342,15 @@ vec3 FMA(vec3 a, vec3 b, vec3 c) {
 
 extern "C" __global__ void __closesthit__radiance()
 {
-#if defined(ZENO_WATER_ONLY) || defined(ZENO_MEGA_SURFACE_ONLY)
-    constexpr bool clusterHit=false;
-#elif defined(ZENO_CLAS_ONLY)
-    constexpr bool clusterHit=true;
-#else
-    const bool clusterHit=params.cluster_data && optixGetClusterId()!=OPTIX_CLUSTER_ID_INVALID;
-#endif
+    const bool clusterHit = indexedClusterHit();
     RadiancePRD* prd = getPRD();
-#if defined(ZENO_WATER_ONLY)
-    constexpr bool waterHit=true;
-    if(params.cluster_debug_view && !prd->test_distance) {
-        const auto c=waterGeometry::debug(params.cluster_debug_view);
-        prd->radiance=c;prd->denoiser_albedo=denoiserPack3(c);prd->hit_type=DIFFUSE_HIT;prd->done=true;return;
+    if constexpr (waterHit || megaSurfaceHit) {
+        if (params.cluster_debug_view && !prd->test_distance) {
+            const auto c = waterHit ? waterGeometry::debug(params.cluster_debug_view)
+                                    : megaSurfaceGeometry::debug(params.cluster_debug_view);
+            prd->radiance=c;prd->denoiser_albedo=denoiserPack3(c);prd->hit_type=DIFFUSE_HIT;prd->done=true;return;
+        }
     }
-#else
-    constexpr bool waterHit=false;
-#endif
-#if defined(ZENO_MEGA_SURFACE_ONLY)
-    constexpr bool megaSurfaceHit=true;
-    if(params.cluster_debug_view && !prd->test_distance) {
-        const auto c=megaSurfaceGeometry::debug(params.cluster_debug_view);
-        prd->radiance=c;prd->denoiser_albedo=denoiserPack3(c);prd->hit_type=DIFFUSE_HIT;prd->done=true;return;
-    }
-#else
-    constexpr bool megaSurfaceHit=false;
-#endif
     float clusterNormalOrientation=1.f;
     const auto feedback=params.cluster_feedback;
     if(clusterHit && prd->depth==0 && !prd->test_distance && feedback.requested) {
@@ -577,11 +572,9 @@ extern "C" __global__ void __closesthit__radiance()
             attrs.N = -attrs.N;
         }
         attrs.T={};
-    } else if(megaSurfaceHit) {
-        megaSurfaceGeometry::attributes(attrs,proceduralUVs);
-        if(dot(attrs.wldNorm,static_cast<float3>(attrs.N))<0.f){attrs.objNorm=-attrs.objNorm;attrs.wldNorm=-attrs.wldNorm;}
-    } else if(waterHit) {
-        waterGeometry::attributes(attrs,proceduralUVs);
+    } else if(waterHit || megaSurfaceHit) {
+        if constexpr (waterHit) waterGeometry::attributes(attrs,proceduralUVs);
+        else megaSurfaceGeometry::attributes(attrs,proceduralUVs);
         if(dot(attrs.wldNorm,static_cast<float3>(attrs.N))<0.f){attrs.objNorm=-attrs.objNorm;attrs.wldNorm=-attrs.wldNorm;}
     } else {
         let gas_ptr = (void**)optixGetGASPointerFromHandle(gas);

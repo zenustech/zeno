@@ -2990,14 +2990,14 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 if(!cached_shaders.count(key)) {
                     auto shader=make_default_shader(ShaderMark::Mesh);
                     shader->matid=zeno::cluster::MaterialShaderName;
-                    shader->filename="ClusterMatShader.cu";
+                    shader->megaGeometry=MegaGeometryKind::Indexed;
                     cached_shaders[key]=std::move(shader);
                     ShaderDirty=true;
                 }
                 requireTriangObj=true;
             }
 
-            auto prepareStructuredShaders=[&](const auto& bindings,auto shaderKey,const char* filename) {
+            auto prepareStructuredShaders=[&](const auto& bindings,auto shaderKey,MegaGeometryKind kind) {
             std::set<shader_key_t,ByShaderKey> variants;
             for(const auto& [_,material]:bindings) {
                 const auto key=std::make_tuple(shaderKey(material),ShaderMark::Mesh);
@@ -3007,33 +3007,33 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 // Water shadows need the bound closure even at constant alpha:
                 // transmission is a material property, not geometric opacity.
                 parameters["opacity"]=2.f;
-                parameters["shadowClosestHit"]=std::string(filename)=="MegaSurfaceHitShader.cu";
+                parameters["shadowClosestHit"]=kind==MegaGeometryKind::Surface;
                 // MNEE's manifold decoder requires ordinary mesh GAS metadata;
                 // structured grids are traced by the normal path integrator.
                 parameters["causticCaster"]=false;
-                const auto waterParameters=parameters.dump();
+                const auto variantParameters=parameters.dump();
                 const auto previous=cached_shaders.find(key);
                 const bool changed=previous==cached_shaders.end() || source->dirty ||
-                    previous->second->callable!=source->callable || previous->second->parameters!=waterParameters ||
+                    previous->second->callable!=source->callable || previous->second->parameters!=variantParameters ||
                     previous->second->texs!=source->texs || previous->second->vdb_keys!=source->vdb_keys;
                 if(changed) {
                     auto shader=std::make_shared<ShaderPrepared>(*source);
-                    shader->parameters=waterParameters;
-                    shader->filename=filename;shader->dirty=true;
+                    shader->parameters=variantParameters;
+                    shader->megaGeometry=kind;shader->dirty=true;
                     cached_shaders[key]=std::move(shader);ShaderDirty=true;
                 }
             }
-            // Water materials use the normal callable, with only the geometry
-            // decoding core changed. Remove variants no longer bound by a node.
+            // One material can have both water and animated bindings.
+            // Retire only the variants owned by this pass.
             for(auto it=cached_shaders.begin();it!=cached_shaders.end();) {
-                if(it->second->filename==filename && !variants.count(it->first)) {
+                if(it->second->megaGeometry==kind && !variants.count(it->first)) {
                     it=cached_shaders.erase(it);ShaderDirty=true;
                 } else ++it;
             }
             requireTriangObj|=!variants.empty();
             };
-            prepareStructuredShaders(defaultScene.waterMaterialNames,zeno::water::shaderKey,"WaterHitShader.cu");
-            prepareStructuredShaders(defaultScene.megaSurfaceMaterials,zeno::mega::surfaceShaderKey,"MegaSurfaceHitShader.cu");
+            prepareStructuredShaders(defaultScene.waterMaterialNames,zeno::water::shaderKey,MegaGeometryKind::Water);
+            prepareStructuredShaders(defaultScene.megaSurfaceMaterials,zeno::mega::surfaceShaderKey,MegaGeometryKind::Surface);
             ShaderDirty |= cached_shaders.size() != shaderCount;
 
             std::vector<std::shared_ptr<ShaderPrepared>> allShaders{};
@@ -3046,6 +3046,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 const bool ordinaryConsumer = required_geometry_shaders.count(key) ||
                     (genericCluster && key==std::make_tuple(std::string{},ShaderMark::Mesh));
                 if (structuredScene && shader->mark==ShaderMark::Mesh &&
+                    shader->megaGeometry==MegaGeometryKind::None &&
                     shader->filename==_default_shader_template.name && !ordinaryConsumer) {
                     shader->dirty=false;
                     continue;

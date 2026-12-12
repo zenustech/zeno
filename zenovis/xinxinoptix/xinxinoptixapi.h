@@ -83,10 +83,15 @@ static const std::map<zeno::CurveType, ShaderMark> CURVE_SHADER_MARK {
     { zeno::CurveType::CATROM,    ShaderMark::CURVE_CATROM    },
 };
 
+// Host-side choice of decoder. Every variant still binds as a mesh and
+// uses the same SBT layout.
+enum class MegaGeometryKind { None, Indexed, Water, Surface };
+
 struct ShaderPrepared {
     bool dirty = true;
 
     ShaderMark mark;
+    MegaGeometryKind megaGeometry = MegaGeometryKind::None;
     std::string matid;
     std::string filename;
 
