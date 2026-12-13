@@ -531,7 +531,7 @@ __device__ inline bool SpreadClampRect(float3& v,
                     const float3& axisX, float& lenX, 
                     const float3& axisY, float& lenY,
                     const float3& normal, const float3& shadingP, 
-                    float spread, float2& uvScale, float2& uvOffset, bool isEllipse=false) {
+                    float spread, float2& uvScale, float2& uvOffset) {
 
     if (spread >= 1.0f) {
         uvScale  = {1.0f, 1.0f};
@@ -571,208 +571,81 @@ __device__ inline bool SpreadClampRect(float3& v,
 
     v = v + minU * axisX + minV *axisY;
 
-    if (isEllipse) {
-
-        float2 uvCenter {0.5f, 0.5f};
-
-        float2 subCenter {
-            uvOffset.x + uvScale.x * 0.5f,
-            uvOffset.y + uvScale.y * 0.5f };
-
-        auto delta1 = uvCenter - subCenter;
-
-        auto reX1 = copysignf(1.0f, delta1.x);
-        auto reY1 = copysignf(1.0f, delta1.y);
-
-        float2 subCorner {
-            subCenter.x + reX1 * uvScale.x * 0.5f,
-            subCenter.y + reY1 * uvScale.x * 0.5f };
-
-        auto delta2 = uvCenter - subCorner;
-
-        auto reX2 = copysignf(1.0f, delta2.x);
-        auto reY2 = copysignf(1.0f, delta2.y);
-        
-        if (reX2 == reX1 && reY2 == reY1) { // signbit()
-
-            auto lengthUV = length(subCorner - uvCenter);
-            if (lengthUV > 0.5f) { return false; }
-        }
-    }
-    
     lenX = lenU;
     lenY = lenV;
 
     return true;
 }
 
+// Rectangle algorithms view the decoded frame; no shape tag or geometry is copied.
 struct RectShape {
-    float3 v; bool isEllipse:1;
-    float3 axisX; float lenX;
-    float3 axisY; float lenY;
+    const PlanarLightFrame& frame;
 
-    float3 normal;
-    float  area;
+    float Area() const { return frame.Area(); }
+    float PDF() const { return 1.0f/Area(); }
+    float3 center() const { return frame.center(); }
 
-    float Area() {
-        if (isEllipse)
-            return 0.25 * M_PIf * lenX * lenY;
-        else 
-            return lenX * lenY;
-    }
-
-    inline float PDF() {
-        return 1.0f / Area();
-    }
-
-    float3 center() const {
-        return v + axisX * 0.5f * lenX + axisY * 0.5f * lenY;
-    }
-
-    EllipseShape ellipse() const {
-        return {v, axisX, lenX, axisY, lenY, normal};
-    }
-
-    inline bool EvalAfterHit(LightSampleRecord* lsr, const float3& dir, const float& dist, const float3& shadingP) {
-
-        float lightNoL = dot(-dir, normal);
-        float lightPDF = dist * dist * PDF() / lightNoL;
-        
-        lsr->p = shadingP + dir * dist;
-        lsr->n = normal;
-        lsr->dir = dir;
-        lsr->dist = dist;
-
-        auto delta = lsr->p - v;
-        delta -= dot(delta, normal) * normal;
-            
-        lsr->uv = { dot(delta, axisX) / lenX,
-                    dot(delta, axisY) / lenY };
-
-        if (isEllipse) {
-            auto uvd = lsr->uv - 0.5f;
-            if (length(uvd) > 0.5f) { return false; }
-        }
-
-        lsr->PDF = isEllipse ? ellipse().PdfAsLight(shadingP, dist) : lightPDF;
-        lsr->NoL = lightNoL;
-
-        return true;
-    }  
-
-    inline void SampleAsLight(LightSampleRecord* lsr, const float2& uu, const float3& shadingP) {  
-
-        if (isEllipse) {
-            ellipse().SampleAsLight(lsr, uu, shadingP);
-            return;
-        }
-
-        auto uv = uu;
-        auto solidAngle = 0.0f;
-
+    float SpreadPdfAsLight(const float3& shadingP, const float2& uv, float dist, float spread) const {
+        if (!(dist>0 && frame.lenX>0 && frame.lenY>0 && spread>0) ||
+            !(fabsf(dot(frame.geometry.corner-shadingP,frame.normal))>0)) return 0;
+        float3 v=frame.geometry.corner;
+        float lenX=frame.lenX, lenY=frame.lenY;
+        float2 scale, offset;
+        if (!SpreadClampRect(v,frame.axisX,lenX,frame.axisY,lenY,frame.normal,shadingP,spread,scale,offset)) return 0;
+        if (!(scale.x>0 && scale.y>0)) return 0;
+        const float2 local=(uv-offset)/scale;
+        if (local.x<0 || local.y<0 || local.x>1 || local.y>1) return 0;
+        const float cosine=fabsf(dot(frame.normal,(frame.geometry.point(uv)-shadingP)/dist));
+        if (!(cosine>__FLT_EPSILON__)) return 0;
         SphericalRect squad;
-        SphericalRectInit(squad, shadingP, v, axisX, lenX, axisY, lenY);
-        bool SphericalSample = isfinite(squad.S) && squad.S > MinSphericalSampleArea;
-
-        if (SphericalSample) {
-            solidAngle = squad.S;
-            uv = SphericalRectSample(squad, uu.x, uu.y);
-        }
-        
-        lsr->n = normalize(normal);
-        lsr->p = v + axisX * lenX * uv.x + axisY * lenY * uv.y;
-
-        lsr->uv = uv;
-
-        lsr->dir = lsr->p - shadingP;
-        auto lensqr = dot(lsr->dir, lsr->dir);
-        lsr->dist = sqrtf(lensqr);
-        lsr->dir = lsr->dir / lsr->dist;
-        lsr->NoL = dot(-lsr->dir, lsr->n);
-
-        if (!SphericalSample) {
-            solidAngle = fabsf(lsr->NoL) * Area() / lensqr;
-        }
-        
-        if (solidAngle > __FLT_EPSILON__ && fabsf(lsr->NoL) > __FLT_EPSILON__) 
-            lsr->PDF = 1.0f / solidAngle;
-        else
-            lsr->PDF = 0.0f;
+        SphericalRectInit(squad,shadingP,v,frame.axisX,lenX,frame.axisY,lenY);
+        if (isfinite(squad.S) && squad.S>MinSphericalSampleArea) return 1.0f/squad.S;
+        const float solidAngle=cosine*(lenX*lenY)/(dist*dist);
+        return solidAngle>__FLT_EPSILON__ ? 1.0f/solidAngle : 0;
     }
 
-    inline bool hitAsLight(LightSampleRecord* lsr, const float3& ray_orig, const float3& ray_dir) {
-
-        // assuming normal and ray_dir are normalized
-        float denom = dot(normal, -ray_dir);
-        if (denom <= __FLT_DENORM_MIN__) {return false;}
-        
-        float3 vector = ray_orig - v;
-        float t = dot(normal, vector) / denom;
-
-        if (t <= 0) { return false; }
-
-        auto P = ray_orig + ray_dir * t;
-        auto delta = P - v;
-
-        P -= normal * dot(normal, delta);
-        delta = P - v; 
-        
-        auto q1 = dot(delta, axisX);
-        if (q1<0.0f || q1>lenX) {return false;}
-       
-        auto q2 = dot(delta, axisY);
-        if (q2<0.0f || q2>lenY) {return false;}
-
-        lsr->uv = float2{q1, q2} / float2{lenX, lenY};
-
-        if (isEllipse) {
-            auto uvd = lsr->uv - 0.5f;
-            if (length(uvd) > 0.5f) { return false; }
-        }
-
-        lsr->p = P;
-        lsr->PDF = 1.0f;
-        lsr->n = normal;
-        lsr->NoL = denom;
-
-        lsr->dir = ray_dir;
-        lsr->dist = length(lsr->p - ray_orig);
-
+    bool EvalAfterHit(LightSampleRecord* lsr, const float3& dir, const float& dist, const float3& shadingP) const {
+        lsr->p=shadingP+dir*dist;
+        lsr->n=frame.normal; lsr->dir=dir; lsr->dist=dist;
+        float3 delta=lsr->p-frame.geometry.corner;
+        delta-=dot(delta,frame.normal)*frame.normal;
+        lsr->uv=make_float2(dot(delta,frame.axisX)/frame.lenX,dot(delta,frame.axisY)/frame.lenY);
+        lsr->PDF=SpreadPdfAsLight(shadingP,lsr->uv,dist,1.0f);
+        lsr->NoL=dot(-dir,frame.normal);
         return true;
     }
 
-    pbrt::Bounds3f bounds() {
-
-        auto pmax = v;
-        auto pmin = v;
-
-        auto v0 = v;
-        auto v1 = axisX * lenX;
-        auto v2 = axisY * lenY;
-
-        float3 tmp[3] = {v0+v1, v0+v2, v0+v1+v2};
-
-        for (int i=0; i<3; i++) {
-            pmax = fmaxf(pmax, tmp[i]);
-            pmin = fminf(pmin, tmp[i]);
-        }
-
-        pbrt::Bounds3f result;
-        result.pMax = reinterpret_cast<Vector3f&>(pmax);
-        result.pMin = reinterpret_cast<Vector3f&>(pmin);
-
-        return result;
+    void SampleWithSpread(LightSampleRecord* lsr, const float2& u, const float3& shadingP, float spread) const {
+        lsr->PDF=0.0f;
+        if (!(frame.lenX>0 && frame.lenY>0 && spread>0)) return;
+        float3 v=frame.geometry.corner;
+        float lenX=frame.lenX, lenY=frame.lenY;
+        float2 scale, offset;
+        if (!SpreadClampRect(v,frame.axisX,lenX,frame.axisY,lenY,frame.normal,shadingP,spread,scale,offset) ||
+            !(lenX>0 && lenY>0)) return;
+        SphericalRect squad;
+        SphericalRectInit(squad,shadingP,v,frame.axisX,lenX,frame.axisY,lenY);
+        const bool spherical=isfinite(squad.S) && squad.S>MinSphericalSampleArea;
+        const float2 local=spherical ? SphericalRectSample(squad,u.x,u.y) : u;
+        lsr->uv=offset+local*scale;
+        lsr->p=frame.geometry.point(lsr->uv);
+        lsr->n=normalize(frame.normal);
+        lsr->dir=lsr->p-shadingP;
+        const float dist2=dot(lsr->dir,lsr->dir);
+        lsr->dist=sqrtf(dist2);
+        if (!(lsr->dist>0)) return;
+        lsr->dir/=lsr->dist;
+        lsr->NoL=dot(-lsr->dir,lsr->n);
+        const float solidAngle=spherical ? squad.S : fabsf(lsr->NoL)*(lenX*lenY)/dist2;
+        if (solidAngle>__FLT_EPSILON__ && fabsf(lsr->NoL)>__FLT_EPSILON__) lsr->PDF=1.0f/solidAngle;
     }
 
-    pbrt::LightBounds BoundAsLight(float phi, float spread, bool doubleSided) {
+    void SampleAsLight(LightSampleRecord* lsr, const float2& u, const float3& shadingP) const {
+        SampleWithSpread(lsr,u,shadingP,1.0f);
+    }
 
-        auto& nnn = reinterpret_cast<Vector3f&>(normal);
-        auto dc = pbrt::DirectionCone(nnn);
-        auto cosTheta_e = cosf(spread * M_PIf / 2.0f);
-        cosTheta_e = clamp(cosTheta_e, 0.f, 1.f);
-
-        return pbrt::LightBounds(bounds(), nnn, phi * M_PIf * Area() * (doubleSided ? 2.0f : 1.0f),
-                1, cosTheta_e, doubleSided, true);
+    bool hitAsLight(LightSampleRecord* lsr, const float3& origin, const float3& direction) const {
+        return frame.hitAsLight(lsr,origin,direction);
     }
 };
 

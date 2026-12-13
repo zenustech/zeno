@@ -1442,13 +1442,12 @@ void buildLightTree() {
 
             firstRectLightIdx = min(idx, firstRectLightIdx);
 
-            light.setRectData(v0, v1, v2, light.N);
-            addLightPlane(v0, v1, v2, light.N);
-
-            light.rect.isEllipse = (light.shape == zeno::LightShape::Ellipse);
+            light.setPlanarData(v0, v1, v2);
+            addLightPlane(light.planar.corner, light.planar.edgeX, light.planar.edgeY, light.N);
 
             if (dat.fluxFixed >= 0) {
-                const float area = light.rect.Area();
+                const auto frame = light.planar.frame(light.N);
+                const float area = frame.Area() * (light.shape == zeno::LightShape::Ellipse ? 0.25f*M_PIf : 1.0f);
                 light.intensity = light.type == zeno::LightType::Diffuse
                     ? LightEnergy::areaRadiance(dat.fluxFixed, area, dat.doubleside)
                     : (area > 0 ? dat.fluxFixed / area : 0);

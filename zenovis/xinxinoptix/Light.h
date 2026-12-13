@@ -319,17 +319,17 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             }
             else if (zeno::LightShape::Plane == light.shape || zeno::LightShape::Ellipse == light.shape) 
             {
-                const auto& rect = light.rect;
+                const auto rect = light.planar.frame(light.N);
                 
                 if (light.spreadMajor < 1.0f) {
                     auto angle = light.spreadMajor * 0.5f * M_PIf;
-                    Interval I = intersectFrustum(shadowPRD.origin, ray_dir, rect.v-params.cam.eye, rect.axisX, rect.lenX, rect.axisY, rect.lenY, angle, angle);
+                    Interval I = intersectFrustum(shadowPRD.origin, ray_dir, rect.geometry.corner-params.cam.eye, rect.axisX, rect.lenX, rect.axisY, rect.lenY, angle, angle);
                     if (!I.hit) return;
 
                     t0 = fmaxf(I.t_in, 0.0f);
                     t1 = fminf(I.t_out, shadowPRD.fog_tmax);
                 } else {
-                    auto diff = shadowPRD.origin - (rect.v-params.cam.eye);
+                    auto diff = shadowPRD.origin - (rect.geometry.corner-params.cam.eye);
                     auto vlen = dot(diff, rect.normal);
                     auto step = dot(ray_dir, rect.normal);
                     auto tt = fabs(vlen / step);
@@ -377,7 +377,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
 
                 auto scale = fmaxf(lenX, lenY) * 0.5f;
                 lightPos = mix(p0, p1, prd->rndf());
-                lightPos -= light.rect.normal * scale;
+                lightPos -= rect.normal * scale;
             } 
             else if (zeno::LightShape::TriangleMesh == light.shape) {
                 lightPos = light.triangle.center() - params.cam.eye;
@@ -464,7 +464,11 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             switch (light.shape) {
                 case zeno::LightShape::Plane:
                 case zeno::LightShape::Ellipse: {
-                    valid = light.rect.hitAsLight(&lsr, shadingP, -light.N); break;
+                    const auto frame=light.planar.frame(light.N);
+                    valid = light.shape==zeno::LightShape::Ellipse ?
+                        EllipseShape{frame}.hitAsLight(&lsr,shadingP,-light.N) :
+                        RectShape{frame}.hitAsLight(&lsr,shadingP,-light.N);
+                    break;
                 }
                 case zeno::LightShape::Sphere: {
                     auto dir = normalize(light.sphere.center - shadingP);
@@ -491,19 +495,13 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             switch (light.shape) {
                 case zeno::LightShape::Plane: {
 
-                    auto rect = light.rect; 
-                    float2 uvScale, uvOffset;
-                    bool valid = SpreadClampRect(rect.v, rect.axisX, rect.lenX, rect.axisY, rect.lenY, 
-                                                rect.normal, shadingP, 
-                                                light.spreadMajor, uvScale, uvOffset);
-                    if (!valid) return;
-
-                    rect.SampleAsLight(&lsr, uu, shadingP);
-                    lsr.uv = uvOffset + lsr.uv * uvScale;
+                    const auto frame=light.planar.frame(light.N);
+                    RectShape{frame}.SampleWithSpread(&lsr,uu,shadingP,light.spreadMajor);
                     break;
                 }
                 case zeno::LightShape::Ellipse: { 
-                    light.rect.ellipse().SampleWithSpread(&lsr, uu, shadingP, light.spreadMajor);
+                    const auto frame=light.planar.frame(light.N);
+                    EllipseShape{frame}.SampleWithSpread(&lsr, uu, shadingP, light.spreadMajor);
                     if (!(lsr.PDF > 0.0f)) return;
                     break;
                 }   

@@ -161,18 +161,12 @@ extern "C" __global__ void __closesthit__radiance()
 
 		if (prd->depth > 0) {
 
+            const auto frame=light.planar.frame(light.N);
             if (lightShape == zeno::LightShape::Ellipse) {
-                lsr.PDF = light.rect.ellipse().SpreadPdfAsLight(shadingP, lsr.uv, lightDistance, light.spreadMajor);
+                lsr.PDF = EllipseShape{frame}.SpreadPdfAsLight(shadingP, lsr.uv, lightDistance, light.spreadMajor);
             } else {
-                auto rect = light.rect;
-                float2 uvScale, uvOffset;
-                SpreadClampRect(rect.v, rect.axisX, rect.lenX, rect.axisY, rect.lenY,
-                                rect.normal, shadingP, light.spreadMajor, uvScale, uvOffset);
-                SphericalRect squad;
-                SphericalRectInit(squad, shadingP, rect.v, rect.axisX, rect.lenX, rect.axisY, rect.lenY);
-                lsr.PDF = 1.0f / squad.S;
+                lsr.PDF = RectShape{frame}.SpreadPdfAsLight(shadingP, lsr.uv, lightDistance, light.spreadMajor);
                 if (!isfinite(lsr.PDF)) return;
-                lsr.uv = uvOffset + lsr.uv * uvScale;
             }
 		}
 
@@ -334,10 +328,11 @@ extern "C" __global__ void __anyhit__shadow_cutout()
 
     bool visible = (light.config & zeno::LightConfigVisible);
 
-    if (zeno::LightShape::Ellipse == light.shape && light.rect.isEllipse) {
+    if (zeno::LightShape::Ellipse == light.shape) {
         LightSampleRecord lsr;
         auto rayorig = ray_orig + params.cam.eye;
-        visible &= light.rect.hitAsLight(&lsr, rayorig, ray_dir);
+        const auto frame=light.planar.frame(light.N);
+        visible &= EllipseShape{frame}.hitAsLight(&lsr, rayorig, ray_dir);
     }
 
     if (visible) {

@@ -378,8 +378,11 @@ static __forceinline__ __device__ bool mnee_path_contribution(
                 // direction and its footprint. Moving the last caster vertex
                 // can move the light endpoint outside the original shape.
                 LightSampleRecord endpoint;
-                if (!light.rect.hitAsLight(
-                        &endpoint, lastVertex.p + params.cam.eye, lightDirection))
+                const auto frame=light.planar.frame(light.N);
+                const bool valid=light.shape==zeno::LightShape::Ellipse ?
+                    EllipseShape{frame}.hitAsLight(&endpoint,lastVertex.p+params.cam.eye,lightDirection) :
+                    RectShape{frame}.hitAsLight(&endpoint,lastVertex.p+params.cam.eye,lightDirection);
+                if (!valid)
                 {
                     illumination = {};
                     return true;

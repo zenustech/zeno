@@ -54,7 +54,7 @@ struct GenericLight
     cudaTextureObject_t tex{};
     float texGamma = 1.0f;
     union {
-        RectShape rect;
+        PlanarLightGeometry planar;
         SphereShape sphere;
 
         ConeShape cone;
@@ -85,7 +85,11 @@ struct GenericLight
         switch (this->shape) {
         case zeno::LightShape::Plane:
         case zeno::LightShape::Ellipse:
-            return this->rect.BoundAsLight(Phi, spreadMajor, doubleSided);
+        {
+            const auto frame=planar.frame(N);
+            const float area=frame.Area()*(shape==zeno::LightShape::Ellipse ? 0.25f*M_PIf : 1.0f);
+            return frame.BoundAsLight(Phi,area,spreadMajor,doubleSided);
+        }
         case zeno::LightShape::Sphere:
             return this->sphere.BoundAsLight(Phi, false);
         case zeno::LightShape::Point:
@@ -110,18 +114,8 @@ struct GenericLight
         this->cone.cosFalloffEnd = cosf(spreadAngle);
     }
 
-    void setRectData(const float3& v0, const float3& v1, const float3& v2, const float3& normal) {
-
-        rect.v = v0;
-        rect.lenX = length(v1);
-        rect.axisX = v1 / rect.lenX;
-        
-        rect.lenY = length(v2);
-        rect.axisY = v2 / rect.lenY;
-
-        rect.normal = normal;
-         //length( cross(v1, v2) );
-        rect.area = rect.lenX * rect.lenY; 
+    void setPlanarData(const float3& corner, const float3& edgeX, const float3& edgeY) {
+        planar={corner,edgeX,edgeY};
     }
 
     void setSphereData(const float3& center, float radius) {
