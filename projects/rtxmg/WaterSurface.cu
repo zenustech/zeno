@@ -171,17 +171,30 @@ __global__ void templateSizeArguments(const CUdeviceptr* handle,OptixClusterAcce
 __global__ void gasArguments(const TessellationStats* stats,CUdeviceptr handles,OptixClusterAccelBuildInputClustersArgs* args) {
     if(!threadIdx.x)*args={stats->clusters,0,handles};
 }
-__global__ void resolveWaterMotion(SurfaceMotionInput input,const zeno_water_device::Surface* current,
-                                  const zeno_water_device::Surface* previous,unsigned count,
-                                  unsigned previousCount,unsigned object) {
-    const unsigned pixel=blockIdx.x*blockDim.x+threadIdx.x;
-    if(pixel>=input.width*input.height)return;
-    const auto hit=input.hits[pixel];
-    if(hit.object!=(SurfaceMotionWater|object))return;
-    if(hit.face>=count || hit.face>=previousCount || hit.transform==SurfaceMotionInvalid) {
+struct MotionDirectory {
+    struct Entry {
+        const zeno_water_device::Surface *current, *previous;
+        unsigned count, previousCount;
+    } slots[zeno_water_device::MaxSceneSurfaces];
+};
+static_assert(sizeof(MotionDirectory) + sizeof(SurfaceMotionInput) <= 4096);
+__global__ void resolveWaterMotion(SurfaceMotionInput input,
+                                   const __grid_constant__ MotionDirectory directory) {
+    const unsigned pixel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (pixel >= input.width * input.height)
+        return;
+    const unsigned slot = input.hits[pixel].object ^ SurfaceMotionWater;
+    if (slot >= zeno_water_device::MaxSceneSurfaces)
+        return;
+    const auto& entry = directory.slots[slot];
+    if (!entry.current)
+        return;
+    const auto hit = input.hits[pixel];
+    if (hit.face >= entry.count || hit.face >= entry.previousCount || hit.transform == SurfaceMotionInvalid) {
         input.output[pixel]=make_float2(1.e9f,1.e9f);return;
     }
-    const auto& a=current[hit.face];const auto& b=previous[hit.face];
+    const auto& a = entry.current[hit.face];
+    const auto& b = entry.previous[hit.face];
     const auto point=a.transformed?zeno_water_device::transformPoint(a.geometryToObject,hit.point):hit.point;
     const float x=b.center[0]+hit.uv.x*b.size[0],z=b.center[2]+hit.uv.y*b.size[1];
     const float residual=point.y-a.center[1]-zeno_water_device::sample(a,point.x,point.z).height;
@@ -488,17 +501,29 @@ void Runtime::rendered(cudaStream_t stream,bool auxiliary) {
     if(auxiliary){b.auxiliary.record(stream);b.wasAuxiliary=true;}else{b.read.record(stream);b.wasRead=true;}
 }
 OptixTraversableHandle Runtime::handle() const {return impl->active<0?0:impl->banks[impl->active].result.data[0];}
-void Runtime::resolveMotion(const SurfaceMotionInput& input) {
-    auto& p=*impl;if(p.active<0 || !input.hits)return;
-    p.motionActive=p.active;const auto& bank=p.banks[p.active];
-    if(input.historyValid) {
-        const unsigned object=bank.settings.front().clusterIdBase/zeno_water_device::ObjectClusterSpan;
-        resolveWaterMotion<<<(input.width*input.height+127)/128,128,0,0>>>(input,
-            ptr<const zeno_water_device::Surface>(bank.surfaces.p),ptr<const zeno_water_device::Surface>(p.motionSurfaces.p),
-            unsigned(bank.settings.size()),p.motionCount,object);
+void Runtime::resolveMotion(const SurfaceMotionInput& input, Runtime* const* sources, size_t count) {
+    if (!input.hits || !count)
+        return;
+    MotionDirectory directory{};
+    for (size_t i = 0; i < count; ++i) {
+        auto& p = *sources[i]->impl;
+        if (p.active < 0)
+            continue;
+        p.motionActive = p.active;
+        const auto& bank = p.banks[p.active];
+        const unsigned slot = bank.settings.front().clusterIdBase / zeno_water_device::ObjectClusterSpan;
+        directory.slots[slot] = {ptr<const zeno_water_device::Surface>(bank.surfaces.p),
+                                 ptr<const zeno_water_device::Surface>(p.motionSurfaces.p),
+                                 unsigned(bank.settings.size()), p.motionCount};
+    }
+    if (input.historyValid) {
+        resolveWaterMotion<<<(input.width * input.height + 127) / 128, 128>>>(input, directory);
         check(cudaGetLastError());
     }
-    rendered(0,true);
+    // All pools use a single screen pass. Keep each bank alive through it.
+    for (size_t i = 0; i < count; ++i)
+        if (sources[i]->impl->active >= 0)
+            sources[i]->rendered(0, true);
 }
 void Runtime::commitMotion() {
     auto& p=*impl;if(p.motionActive<0)return;

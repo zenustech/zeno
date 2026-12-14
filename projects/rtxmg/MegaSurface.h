@@ -59,7 +59,8 @@ public:
   void prepare(OptixDeviceContext, unsigned maxSbt, const SurfaceSettings &,
                 water::View);
   void rendered(cudaStream_t, bool auxiliary = false);
-  void resolveMotion(const SurfaceMotionInput&);
+  static void resolveMotion(const SurfaceMotionInput&, SurfaceRuntime* const* sources,
+                            size_t count);
   void commitMotion();
   void clearMotion();
   OptixTraversableHandle handle() const;

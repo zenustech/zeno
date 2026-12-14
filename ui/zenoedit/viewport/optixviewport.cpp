@@ -22,6 +22,7 @@
 #include <QFileInfo>
 #include <QDir>
 #include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <QtMath>
 
@@ -247,6 +248,28 @@ OptixWorker::OptixWorker(QObject* parent)
     initializeOptixRenderSettings(m_zenoVis);
 }
 
+bool OptixWorker::copyViewportImage(const void *data, int w, int h)
+{
+    if (!data || w <= 0 || h <= 0)
+        return false;
+    // The mailbox and Qt can retain earlier frames. Reuse a buffer only
+    // after its last reader has released it, without detaching a shared image.
+    if (!m_viewportSpare.isDetached() || m_viewportSpare.size() != QSize(w, h) ||
+        m_viewportSpare.format() != QImage::Format_RGBA8888)
+        m_viewportSpare = QImage(w, h, QImage::Format_RGBA8888);
+    if (m_viewportSpare.isNull())
+        return false;
+
+    const size_t rowBytes = size_t(w) * 4;
+    const size_t stride = m_viewportSpare.bytesPerLine();
+    auto *dst = m_viewportSpare.bits();
+    const auto *src = static_cast<const uchar *>(data);
+    for (int y = 0; y < h; ++y)
+        std::memcpy(dst + size_t(h - 1 - y) * stride, src + size_t(y) * rowBytes, rowBytes);
+    m_renderImg.swap(m_viewportSpare);
+    return true;
+}
+
 void OptixWorker::updateFrame()
 {
     //avoid conflict.
@@ -271,11 +294,7 @@ void OptixWorker::updateFrame()
     int w = 0, h = 0;
     void *data = m_zenoVis->getSession()->get_scene()->getOptixImg(w, h);
     const double readbackEndMs=profile?frameTimer.nsecsElapsed()/1.e6:0;
-    if (!data || w <= 0 || h <= 0) return;
-    // mirrored() owns the pixels before the renderer reuses its host buffer.
-    // Presentation scales preview pixels to the viewport without a CPU resize.
-    const QImage source(static_cast<const uchar*>(data),w,h,QImage::Format_RGBA8888);
-    m_renderImg=source.mirrored(false,true);
+    if (!copyViewportImage(data, w, h)) return;
     const double imageEndMs=cameraRecord?frameTimer.nsecsElapsed()/1.e6:0;
 
     if(capture) {
@@ -802,14 +821,10 @@ bool OptixWorker::recordFrame_impl(VideoRecInfo recInfo, int frame)
     //todo: emit some signal to main thread(ui)
     emit sig_frameRecordFinished(frame);
 
-    if (1) {
-        //update ui.
-        int w = 0, h = 0;
-        void *data = m_zenoVis->getSession()->get_scene()->getOptixImg(w, h);
-        m_renderImg = QImage((uchar *)data, w, h, QImage::Format_RGBA8888);
-        m_renderImg = m_renderImg.mirrored(false, true);
+    int w = 0, h = 0;
+    const void *data = m_zenoVis->getSession()->get_scene()->getOptixImg(w, h);
+    if (copyViewportImage(data, w, h))
         publishViewportImage(QSize(w, h), true);
-    }
     return true;
 }
 

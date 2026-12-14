@@ -8,7 +8,7 @@
 #include "../../zenovis/xinxinoptix/SurfaceMotion.h"
 #include <algorithm>
 #include <chrono>
-#include <cub/cub.cuh>
+#include <cub/block/block_scan.cuh>
 #include <map>
 #include <mutex>
 #include <optix_stubs.h>
@@ -33,6 +33,8 @@ bool SurfaceSettings::operator==(const SurfaceSettings &b) const {
 namespace {
 using Clock = std::chrono::steady_clock;
 enum CountFlags : unsigned { RateCapped = 1u, RatesChanged = 2u };
+// Keep template sizing and instantiation in sync for per-pose grid builds.
+constexpr auto GridBuildFlags = OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_BUILD;
 struct Counts {
   uint64_t clusters = 0, vertices = 0, triangles = 0, clasBytes = 0;
   unsigned maxRate = 0, flags = 0, changedFaces = 0;
@@ -56,10 +58,23 @@ struct StencilGPU {
     weights.upload(s.weights, stream);
   }
 };
+// The minimum rate is a property of the cage. Read the large face
+// records once per topology instead of once per instance on each frame.
+__global__ void initMinimumRates(const Face *faces, size_t count, unsigned char *rates) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= count)
+    return;
+  const auto &f = faces[i];
+  unsigned rate = 1;
+  for (unsigned edge = 0; edge < 4; ++edge)
+    if (f.edgeCounts[edge] > 1)
+      rate = 2;
+  rates[i] = f.hole ? 0 : rate;
+}
 struct MeshGPU {
   std::shared_ptr<const MeshSource> mesh;
   SurfaceTopology topology;
-  Buffer frames, faces, patches, nodes, indices, materials;
+  Buffer frames, faces, minimumRates, patches, nodes, indices, materials;
   StencilGPU quadrangulation, refinement;
   bool linear = false, haveMaterials = false;
   std::vector<Material> materialSource;
@@ -76,6 +91,13 @@ struct MeshGPU {
                             mesh->frames[f].data(), bytes,
                             cudaMemcpyHostToDevice, stream));
     faces.upload(topology.faces, stream);
+    if (!linear) {
+      const size_t count = topology.faces.size();
+      minimumRates.reserve(count, stream);
+      initMinimumRates<<<(count + 127) / 128, 128, 0, stream>>>(
+          ptr<Face>(faces.p), count, ptr<unsigned char>(minimumRates.p));
+      check(cudaGetLastError());
+    }
     patches.upload(topology.patches, stream);
     nodes.upload(topology.nodes, stream);
     indices.upload(topology.patchIndices, stream);
@@ -104,6 +126,24 @@ __device__ float3 project(const float *m, float3 p) {
                      m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
                      m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11]);
 }
+// Keep the common regular and Gregory basis sizes visible to the compiler.
+// OpenSubdiv still computes the weights, including all boundary corrections.
+template <int Type, int Count>
+__device__ __forceinline__ void accumulatePatch(const Evaluation& e, const Patch& p,
+                                               float2 uv, float3& position,
+                                               float3& du, float3& dv) {
+  const auto param = OsdPatchParamInit(p.field0, p.field1, 0);
+  float w[20], wu[20], wv[20], wuu[20], wuv[20], wvv[20];
+  const int n = OsdEvaluatePatchBasis(Count ? Type : int(p.type), param, uv.x, uv.y,
+                                      w, wu, wv, wuu, wuv, wvv);
+  for (int k = 0; k < (Count ? Count : n); ++k) {
+    const auto q = e.points[e.indices[p.offset + k]];
+    position += w[k] * q;
+    du += wu[k] * q;
+    dv += wv[k] * q;
+  }
+}
+
 __device__ void evaluate(Evaluation e, unsigned face, float2 uv,
                          float3 &position, float3 &normal) {
   const auto f = e.faces[face];
@@ -137,16 +177,12 @@ __device__ void evaluate(Evaluation e, unsigned face, float2 uv,
       v = v * 2.f - floorf(v * 2.f);
     }
     const auto p = e.patches[e.nodes[n].patch];
-    const auto param = OsdPatchParamInit(p.field0, p.field1, 0);
-    float w[20], wu[20], wv[20], wuu[20], wuv[20], wvv[20];
-    const int count = OsdEvaluatePatchBasis(p.type, param, uv.x, uv.y, w, wu,
-                                            wv, wuu, wuv, wvv);
-    for (int k = 0; k < count; ++k) {
-      const auto q = e.points[e.indices[p.offset + k]];
-      position += w[k] * q;
-      du += wu[k] * q;
-      dv += wv[k] * q;
-    }
+    if (p.type == OSD_PATCH_DESCRIPTOR_REGULAR)
+      accumulatePatch<OSD_PATCH_DESCRIPTOR_REGULAR, 16>(e, p, uv, position, du, dv);
+    else if (p.type == OSD_PATCH_DESCRIPTOR_GREGORY_BASIS)
+      accumulatePatch<OSD_PATCH_DESCRIPTOR_GREGORY_BASIS, 20>(e, p, uv, position, du, dv);
+    else
+      accumulatePatch<0, 0>(e, p, uv, position, du, dv);
     const auto nrm = cross(du, dv);
     normal = dot(nrm, nrm) > 1.e-20f ? normalize(nrm) : make_float3(0, 1, 0);
   }
@@ -200,23 +236,11 @@ __global__ void stencils(unsigned count, const int *offsets, const int *indices,
     value += weights[k] * source[indices[k]];
   target[i] = value;
 }
-__global__ void selectRates(Evaluation e, unsigned count,
-                            const CornerSample *corners,
-                            const float *transforms, unsigned placements,
-                            float3 eye, float projection, float pixels,
-                            unsigned *rates) {
-  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count)
-    return;
-  if (e.faces[i].hole) {
-    rates[i] = 0;
-    return;
-  }
-  if (e.linear) {
-    rates[i] = 1;
-    return;
-  }
-  const auto f = e.faces[i];
+__device__ __forceinline__ unsigned selectRate(unsigned i, unsigned rate,
+    const CornerSample *corners, const float *transforms, unsigned placements,
+    float3 eye, float projection, float pixels) {
+  if (!rate)
+    return 0;
   float3 center{};
   float radius = 0, edge = 0;
   float3 p[4];
@@ -238,37 +262,82 @@ __global__ void selectRates(Evaluation e, unsigned count,
     const float distance = fmaxf(length(world - eye) - radius * scale, 1.e-4f);
     demand = fmaxf(demand, projection * edge * scale / (distance * pixels));
   }
-  unsigned rate = 1;
-  for (unsigned edge = 0; edge < 4; ++edge)
-    if (f.edgeCounts[edge] > 1)
-      rate = 2;
   while (float(rate) < demand && rate < MaxSegmentRate)
     rate *= 2;
-  rates[i] = rate | (demand > MaxSegmentRate ? 0x80000000u : 0u);
+  return rate | (demand > MaxSegmentRate ? 0x80000000u : 0u);
 }
-__global__ void countFaces(const unsigned *rates, const unsigned *templateSizes,
-                           unsigned count, Counts *counts,
-                           const unsigned *previousRates) {
-  const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= count)
-    return;
-  const auto n = rates[i] & 0x7fffffffu;
-  const unsigned changed = previousRates && rates[i] != previousRates[i]
+// Descriptors need only three offsets per face. Keep the full 64-bit
+// budget and change statistics per block, including for rejected cuts.
+constexpr unsigned ScanFaces = 128;
+struct FaceOffset {
+  unsigned clusters, vertices;
+  uint64_t clasBytes;
+};
+static_assert(uint64_t(ScanFaces) * ((MaxSegmentRate + 7) / 8) *
+              ((MaxSegmentRate + 7) / 8) * 81 <= 0xffffffffu);
+__device__ __forceinline__ Counts faceCounts(unsigned rate,
+    const unsigned *templateSizes, unsigned i, const unsigned *previousRates) {
+  const auto n = rate & 0x7fffffffu;
+  const unsigned changed = previousRates && rate != previousRates[i]
                                ? RatesChanged : 0u;
-  if (!n) {
-    counts[i] = {};
-    counts[i].flags = changed;
-    counts[i].changedFaces = changed != 0;
-    return;
-  }
+  if (!n)
+    return {0, 0, 0, 0, 0, changed, changed != 0};
   const auto side = (n + 7) / 8, segments = min(n, 8u), clusters = side * side;
-  counts[i] = {
+  return {
       clusters,  clusters * (segments + 1) * (segments + 1),
       n * n * 2, uint64_t(clusters) * templateSizes[__ffs(int(segments)) - 1],
-      n,         (rates[i] >> 31) | changed, changed != 0};
+      n,         (rate >> 31) | changed, changed != 0};
+}
+__global__ void selectFaces(const unsigned char *minimumRates, const CornerSample *corners,
+    const float *transforms, unsigned placements, float3 eye, float projection,
+    float pixels, unsigned *rates, const unsigned *templateSizes, unsigned count,
+    FaceOffset *offsets, Counts *blocks, const unsigned *previousRates) {
+  using Scan = cub::BlockScan<Counts, ScanFaces>;
+  __shared__ Scan::TempStorage temp;
+  const unsigned i = blockIdx.x * ScanFaces + threadIdx.x;
+  Counts item{};
+  if (i < count) {
+    const unsigned rate = selectRate(i, minimumRates[i], corners, transforms, placements,
+                                     eye, projection, pixels);
+    rates[i] = rate;
+    item = faceCounts(rate, templateSizes, i, previousRates);
+  }
+  Counts before, total;
+  Scan(temp).ExclusiveSum(item, before, total);
+  if (i < count)
+    offsets[i] = {unsigned(before.clusters), unsigned(before.vertices), before.clasBytes};
+  if (threadIdx.x == 0)
+    blocks[blockIdx.x] = total;
+}
+struct SelectionReceipt {
+  Counts *prefix;
+  unsigned blocks;
+  Counts total;
+};
+// A block owns one model's block totals. This lets the whole scene share
+// one GPU scan launch and one readback, including on budget retries.
+__global__ void scanModels(SelectionReceipt *receipts) {
+  using Scan = cub::BlockScan<Counts, ScanFaces>;
+  __shared__ Scan::TempStorage temp;
+  auto &model = receipts[blockIdx.x];
+  if (!model.blocks)
+    return; // Reused poses and raw triangles already have CPU totals.
+  Counts carry{};
+  for (unsigned start = 0; start < model.blocks; start += ScanFaces) {
+    const unsigned i = start + threadIdx.x;
+    const Counts input = i < model.blocks ? model.prefix[i] : Counts{};
+    Counts prefix, total;
+    Scan(temp).InclusiveSum(input, prefix, total);
+    if (i < model.blocks)
+      model.prefix[i] = carry + prefix;
+    carry = carry + total;
+    __syncthreads();
+  }
+  if (threadIdx.x == 0)
+    model.total = carry;
 }
 __global__ void describeClusters(unsigned faceCount, const unsigned *rates,
-                                 const Counts *prefix,
+                                 const FaceOffset *offsets, const Counts *prefix,
                                  const CUdeviceptr *templates, unsigned idBase,
                                  unsigned sbt, float3 *positions,
                                  Cluster *clusters,
@@ -281,7 +350,12 @@ __global__ void describeClusters(unsigned faceCount, const unsigned *rates,
   const auto rate = rates[face] & 0x7fffffffu;
   if (!rate)
     return;
-  const auto begin = face ? prefix[face - 1] : Counts{};
+  const auto block = face / ScanFaces;
+  const auto baseOffset = block ? prefix[block - 1] : Counts{};
+  const auto local = offsets[face];
+  const FaceOffset begin{unsigned(baseOffset.clusters) + local.clusters,
+                         unsigned(baseOffset.vertices) + local.vertices,
+                         baseOffset.clasBytes + local.clasBytes};
   const unsigned width = min(rate, 8u), side = (rate + 7) / 8,
                  vertices = (width + 1) * (width + 1);
   for (unsigned tile = 0; tile < side * side; ++tile) {
@@ -352,7 +426,24 @@ __global__ void fillClusterPoints(Evaluation e, unsigned count,
                  width = cluster.segments, rate = cluster.rate,
                  side = (rate + 7) / 8, vertices = (width + 1) * (width + 1),
                  tile = cluster.tile;
-  const auto f = e.faces[face];
+  const auto& f = e.faces[face];
+  // A one-segment grid has only endpoints (split edges require rate >= 2).
+  // Use the stitch owner's position and this face's normal, just as below.
+  // An owner at a non-corner UV still needs the general patch evaluator.
+  if (rate == 1 && corners) {
+    static_assert(Lanes >= 4);
+    const unsigned v = threadIdx.x;
+    if (v >= 4)
+      return;
+    const unsigned corner = v < 2 ? v : 5 - v;
+    const unsigned owner = f.cornerFace[corner];
+    const int k = cornerIndex(f.cornerUV[corner]);
+    if (k >= 0 && !e.faces[owner].hole) {
+      positions[base + v] = corners[size_t(owner) * 4 + unsigned(k)].position;
+      attributes[base + v] = {corners[size_t(face) * 4 + corner].normal};
+      return;
+    }
+  }
   for (unsigned v = threadIdx.x; v < vertices; v += Lanes) {
     const auto x = (tile % side) * 8 + v % (width + 1),
                y = (tile / side) * 8 + v / (width + 1);
@@ -457,13 +548,22 @@ struct MotionDescriptor {
   Evaluation current,previous;
   unsigned valid;
 };
-__global__ void resolveSurfaceMotion(SurfaceMotionInput input,const MotionDescriptor* objects,
-                                    unsigned first,unsigned count) {
-  const auto pixel=blockIdx.x*blockDim.x+threadIdx.x;
-  if(pixel>=input.width*input.height)return;
-  const auto hit=input.hits[pixel];
-  if(hit.object<first || hit.object-first>=count)return;
-  const auto& object=objects[hit.object-first];
+// Index the existing GPU descriptors by the same scene slots used by hits.
+// Passing this small table by value avoids a per-frame allocation and upload.
+struct MotionDirectory {
+  const MotionDescriptor* objects[MaxObjects];
+};
+static_assert(sizeof(MotionDirectory) + sizeof(SurfaceMotionInput) <= 4096);
+__global__ void resolveSurfaceMotion(SurfaceMotionInput input,
+                                     const __grid_constant__ MotionDirectory directory) {
+  const auto pixel = blockIdx.x * blockDim.x + threadIdx.x;
+  if (pixel >= input.width * input.height)
+    return;
+  const unsigned slot = input.hits[pixel].object;
+  if (slot >= MaxObjects || !directory.objects[slot])
+    return;
+  const auto hit = input.hits[pixel];
+  const auto& object = *directory.objects[slot];
   if(!object.valid || hit.transform==SurfaceMotionInvalid) {
     input.output[pixel]=make_float2(1.e9f);return;
   }
@@ -516,7 +616,7 @@ struct SurfaceRuntime::Impl {
     std::unique_ptr<MotionPose> motion;
   };
   struct ModelBank {
-    Buffer control, quad, refined, rates, counts, prefix, scan, transforms, storage;
+    Buffer control, quad, refined, rates, offsets, prefix, transforms, storage;
     struct Span {
       CUdeviceptr p = 0;
       size_t bytes = 0;
@@ -588,7 +688,8 @@ struct SurfaceRuntime::Impl {
     AccelBatch clasBuild, triangleBuild, gasBuild;
     std::vector<CUdeviceptr> handleSourceUpload;
     OptixTraversableHandle handle = 0;
-    Pinned<Counts> totals;
+    Pinned<SelectionReceipt> receipts;
+    Buffer deviceReceipts;
     Pinned<CUdeviceptr> singleHandle;
     Event deferredEvaluateBegin{true}, deferredEvaluateEnd{true};
     bool deferredEvaluation = false;
@@ -655,6 +756,7 @@ struct SurfaceRuntime::Impl {
   CornerSample *cornerSamples(size_t) const;
   void evaluatePose(Bank &, size_t, const SurfaceSettings &, bool);
   void queueSelection();
+  void prepareMotion(MotionDirectory&);
   void finishSelection(OptixDeviceContext, bool wait = true);
   explicit Impl(const std::string &path, bool subdivision, unsigned slot,
                 const std::vector<InstancePlacement> &instances,
@@ -746,7 +848,7 @@ struct SurfaceRuntime::Impl {
                           cudaMemcpyHostToDevice, stream));
     OptixClusterAccelBuildInput input{};
     input.type = OPTIX_CLUSTER_ACCEL_BUILD_TYPE_TEMPLATES_FROM_GRIDS;
-    input.grids.flags = OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
+    input.grids.flags = GridBuildFlags;
     input.grids.maxArgCount = 4;
     input.grids.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
     input.grids.maxWidth = input.grids.maxHeight = 8;
@@ -762,7 +864,7 @@ struct SurfaceRuntime::Impl {
         ptr<OptixClusterAccelBuildInputTemplatesArgs>(templateSizeArgs.p));
     input = {};
     input.type = OPTIX_CLUSTER_ACCEL_BUILD_TYPE_CLUSTERS_FROM_TEMPLATES;
-    input.triangles.flags = OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
+    input.triangles.flags = GridBuildFlags;
     input.triangles.maxArgCount = 4;
     input.triangles.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
     input.triangles.maxSbtIndexValue = sbt;
@@ -956,39 +1058,44 @@ void SurfaceRuntime::Impl::queueSelection() {
   const auto view = p.selection.view;
   const float effective = p.selection.effective;
   b.selectBegin.record(p.stream);
+  bool needsScan = false;
   for (size_t i = 0; i < p.models.size(); ++i) {
-    if (b.reused[i])
+    auto &receipt = b.receipts.data[i];
+    receipt = {};
+    if (b.reused[i]) {
+      receipt.total = b.models[i]->total;
       continue;
+    }
     auto &m = *b.models[i];
     const auto count = unsigned(p.models[i].mesh->topology.faces.size());
     if (p.models[i].mesh->linear) {
       // Raw topology is camera independent and identical for every pose. No
       // face-rate array, scan or GPU-to-host selection receipt is necessary.
       const uint64_t clusters = (uint64_t(count) + RawClusterTriangles - 1) / RawClusterTriangles;
-      b.totals.data[i] = {clusters, uint64_t(count) * 3, count,
-                          clusters * p.rawClusterBytes, 1, 0, 0};
+      receipt.total = {clusters, uint64_t(count) * 3, count,
+                       clusters * p.rawClusterBytes, 1, 0, 0};
       continue;
     }
-    selectRates<<<(count + 127) / 128, 128, 0, p.stream>>>(
-        p.evaluation(b, i, settings.sourceMaterials), count, p.cornerSamples(i),
+    const unsigned blocks = (count + ScanFaces - 1) / ScanFaces;
+    auto *prefix = ptr<Counts>(m.prefix.p);
+    selectFaces<<<blocks, ScanFaces, 0, p.stream>>>(
+        ptr<unsigned char>(p.models[i].mesh->minimumRates.p), p.cornerSamples(i),
         ptr<float>(m.transforms.p), m.placementCount,
         make_float3(view.eye[0], view.eye[1], view.eye[2]), view.projection,
-        effective, ptr<unsigned>(m.rates.p));
-    countFaces<<<(count + 127) / 128, 128, 0, p.stream>>>(
-        ptr<unsigned>(m.rates.p), ptr<unsigned>(p.templateSizes.p), count,
-        ptr<Counts>(m.counts.p), p.active >= 0
+        effective, ptr<unsigned>(m.rates.p), ptr<unsigned>(p.templateSizes.p), count,
+        ptr<FaceOffset>(m.offsets.p), prefix, p.active >= 0
             ? ptr<unsigned>(p.banks[p.active].models[i]->rates.p) : nullptr);
-    size_t bytes = 0;
-    check(cub::DeviceScan::InclusiveSum(
-        nullptr, bytes, ptr<Counts>(m.counts.p), ptr<Counts>(m.prefix.p),
-        count, p.stream));
-    m.scan.reserve(bytes, p.stream, &p.buildPool);
-    check(cub::DeviceScan::InclusiveSum(
-        ptr<void>(m.scan.p), bytes, ptr<Counts>(m.counts.p),
-        ptr<Counts>(m.prefix.p), count, p.stream));
-    check(cudaMemcpyAsync(b.totals.data + i,
-                          ptr<Counts>(m.prefix.p) + count - 1, sizeof(Counts),
-                          cudaMemcpyDeviceToHost, p.stream));
+    receipt.prefix = prefix;
+    receipt.blocks = blocks;
+    needsScan = true;
+  }
+  if (needsScan) {
+    const size_t bytes = p.models.size() * sizeof(SelectionReceipt);
+    b.deviceReceipts.reserve(bytes, p.stream);
+    auto *device = ptr<SelectionReceipt>(b.deviceReceipts.p);
+    check(cudaMemcpyAsync(device, b.receipts.data, bytes, cudaMemcpyHostToDevice, p.stream));
+    scanModels<<<unsigned(p.models.size()), ScanFaces, 0, p.stream>>>(device);
+    check(cudaMemcpyAsync(b.receipts.data, device, bytes, cudaMemcpyDeviceToHost, p.stream));
   }
   b.selected.record(p.stream);
 }
@@ -1028,7 +1135,7 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
     uint64_t estimated = 0;
     bool minimum = true;
     for (size_t i = 0; i < p.models.size(); ++i) {
-      const auto count = b.totals.data[i];
+      const auto count = b.receipts.data[i].total;
       // GET_SIZES accounts for the selected grid template as well as raw
       // triangles. Dense grids can require several times the old 704-byte
       // per-cluster estimate, so use the receipt's actual CLAS storage.
@@ -1055,10 +1162,10 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
   for (size_t i = 0; i < p.models.size(); ++i) {
     if (!b.reused[i] && p.active >= 0) {
       p.comparedFaces += p.models[i].mesh->topology.faces.size();
-      p.changedFaces += b.totals.data[i].changedFaces;
+      p.changedFaces += b.receipts.data[i].total.changedFaces;
     }
     if (b.reused[i] || !b.compareRates[i] ||
-        (b.totals.data[i].flags & RatesChanged))
+        (b.receipts.data[i].total.flags & RatesChanged))
       continue;
     // A camera move need not change the quantized grid. With the same pose
     // and every face rate unchanged, its CLAS, normals and stitched UVs are
@@ -1067,9 +1174,8 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
     m.control.release(p.stream);
     m.quad.release(p.stream);
     m.refined.release(p.stream);
-    m.counts.release(p.stream);
+    m.offsets.release(p.stream);
     m.prefix.release(p.stream);
-    m.scan.release(p.stream);
     m.transforms.release(p.stream);
     // Selection has completed after this bank's reader fences. Reusing the
     // front must not pin an oversized inactive bank left by a close-up.
@@ -1087,7 +1193,7 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
   unsigned buildModels = 0, maxModelClusters = 0;
   for (size_t i = 0; i < p.models.size(); ++i) {
     auto &m = *b.models[i];
-    m.total = b.totals.data[i];
+    m.total = b.receipts.data[i].total;
     if (!m.total.clusters || m.total.clusters >= ObjectSpan ||
         m.total.vertices > UINT32_MAX || m.total.triangles > UINT32_MAX)
       throw std::runtime_error(
@@ -1196,7 +1302,7 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
             p.evaluation(b, i, settings.sourceMaterials), faceCount, ptr<float3>(positions), ptr<Vertex>(m.attributes.p));
       } else {
         describeClusters<<<(faceCount + 127) / 128, 128, 0, p.stream>>>(
-            faceCount, ptr<unsigned>(m.rates.p), ptr<Counts>(m.prefix.p),
+            faceCount, ptr<unsigned>(m.rates.p), ptr<FaceOffset>(m.offsets.p), ptr<Counts>(m.prefix.p),
             ptr<CUdeviceptr>(p.templateHandles.p),
             (p.firstSlot + unsigned(i)) * ObjectSpan, settings.sbt,
             ptr<float3>(positions), ptr<Cluster>(m.clusters.p),
@@ -1217,9 +1323,8 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
       m.control.release(p.stream);
       m.quad.release(p.stream);
       if(!p.retainMotionPoints || mesh.mesh->frames.size()<2)m.refined.release(p.stream);
-      m.counts.release(p.stream);
+      m.offsets.release(p.stream);
       m.prefix.release(p.stream);
-      m.scan.release(p.stream);
       m.transforms.release(p.stream);
       batch.copyUpload.push_back(
           {batch.destinations.p +
@@ -1245,7 +1350,7 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
   if (gridTotals.clusters) {
     OptixClusterAccelBuildInput input{};
     input.type = OPTIX_CLUSTER_ACCEL_BUILD_TYPE_CLUSTERS_FROM_TEMPLATES;
-    input.triangles.flags = OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
+    input.triangles.flags = GridBuildFlags;
     input.triangles.maxArgCount = unsigned(gridTotals.clusters);
     input.triangles.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
     input.triangles.maxSbtIndexValue = maxSbt;
@@ -1371,7 +1476,12 @@ bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
   }
   if (p.pending >= 0) {
     auto status = cudaEventQuery(p.banks[p.pending].done.event);
-    if (status == cudaErrorNotReady && !blocking)
+    // A camera-only cut can wait. During playback publish the preceding
+    // pose before starting the next one, so independent characters cannot
+    // silently skip a time step when one build finishes later than another.
+    const bool advancing = newPose && p.active >= 0 &&
+        p.banks[p.pending].poseGeneration != p.banks[p.active].poseGeneration;
+    if (status == cudaErrorNotReady && !blocking && !advancing)
       return false;
     if (status == cudaErrorNotReady)
       check(cudaEventSynchronize(p.banks[p.pending].done.event));
@@ -1490,17 +1600,15 @@ bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
     p.plannedView = view;
     return changed;
   }
-  b.totals.reserve(p.models.size());
+  b.receipts.reserve(p.models.size());
   b.gasHandles.reserve(p.models.size() * sizeof(CUdeviceptr), p.stream);
   for (size_t i = 0; i < p.models.size(); ++i) {
     auto &model = p.models[i];
     auto &mesh = *model.mesh;
     auto &m = *b.models[i];
     const auto &t = mesh.topology;
-    if (b.reused[i]) {
-      b.totals.data[i] = m.total;
+    if (b.reused[i])
       continue;
-    }
     if (settings.sourceMaterials && !mesh.haveMaterials) {
       mesh.materialSource = p.textures.load(mesh.mesh->materialTable);
       mesh.materials.upload(mesh.materialSource, p.stream);
@@ -1522,8 +1630,8 @@ bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
       continue;
     const auto faces = unsigned(t.faces.size());
     m.rates.reserve(faces * sizeof(unsigned), p.stream);
-    m.counts.reserve(faces * sizeof(Counts), p.stream, &p.buildPool);
-    m.prefix.reserve(faces * sizeof(Counts), p.stream, &p.buildPool);
+    m.offsets.reserve(faces * sizeof(FaceOffset), p.stream, &p.buildPool);
+    m.prefix.reserve(((faces + ScanFaces - 1) / ScanFaces) * sizeof(Counts), p.stream, &p.buildPool);
     auto &transforms = m.transformUpload;
     transforms.clear();
     for (const auto &world : settings.placements)
@@ -1620,8 +1728,8 @@ void SurfaceRuntime::setFirstSlot(unsigned slot) {
     throw std::runtime_error("Invalid Mega surface directory reassignment");
   impl->firstSlot = slot;
 }
-void SurfaceRuntime::resolveMotion(const SurfaceMotionInput& input) {
-  auto& p=*impl;if(p.active<0 || !input.hits)return;
+void SurfaceRuntime::Impl::prepareMotion(MotionDirectory& directory) {
+  auto& p = *this;
   p.motionActive=p.active;p.retainMotionPoints=true;
   const auto& bank=p.banks[p.active];
   p.motionSourceMaterials=bank.objects.front().sourceMaterials!=0;
@@ -1666,10 +1774,26 @@ void SurfaceRuntime::resolveMotion(const SurfaceMotionInput& input) {
   p.motionDescriptors.reserve(bytes,0);
   check(cudaMemcpyAsync(ptr<void>(p.motionDescriptors.p),p.motionUpload.data,bytes,cudaMemcpyHostToDevice,0));
   p.motionCopied.record(0);p.haveMotionCopy=true;
-  if(input.historyValid)resolveSurfaceMotion<<<(input.width*input.height+127)/128,128,0,0>>>(
-      input,ptr<MotionDescriptor>(p.motionDescriptors.p),p.firstSlot,unsigned(p.models.size()));
-  check(cudaGetLastError());
-  rendered(0,true);
+  for (size_t i = 0; i < p.models.size(); ++i)
+    directory.objects[p.firstSlot + i] = ptr<MotionDescriptor>(p.motionDescriptors.p) + i;
+}
+
+void SurfaceRuntime::resolveMotion(const SurfaceMotionInput& input,
+                                   SurfaceRuntime* const* sources, size_t count) {
+  if (!input.hits || !count)
+    return;
+  MotionDirectory directory{};
+  for (size_t i = 0; i < count; ++i)
+    if (sources[i]->impl->active >= 0)
+      sources[i]->impl->prepareMotion(directory);
+  if (input.historyValid) {
+    resolveSurfaceMotion<<<(input.width * input.height + 127) / 128, 128>>>(input, directory);
+    check(cudaGetLastError());
+  }
+  // The shared pass must precede every participating bank's reuse fence.
+  for (size_t i = 0; i < count; ++i)
+    if (sources[i]->impl->active >= 0)
+      sources[i]->rendered(0, true);
 }
 void SurfaceRuntime::commitMotion() {
   auto& p=*impl;if(p.motionActive<0)return;
@@ -1718,7 +1842,7 @@ SurfaceStats SurfaceRuntime::statistics() const {
   s.bytes+=p.motionDescriptors.bytes;
   for (const auto &b : p.banks)
     s.bytes += b.gasHandles.bytes + b.handleSources.bytes + b.instances.bytes +
-               b.instanceModels.bytes + b.ias.bytes + b.temp.bytes +
+               b.instanceModels.bytes + b.ias.bytes + b.temp.bytes + b.deviceReceipts.bytes +
                b.clasBuild.bytes() + b.triangleBuild.bytes() + b.gasBuild.bytes();
   std::set<const MeshGPU *> seen;
   for (const auto &model : p.models) {
@@ -1728,7 +1852,8 @@ SurfaceStats SurfaceRuntime::statistics() const {
         model.motion->control.bytes+model.motion->quad.bytes;
     const auto &mesh = *model.mesh;
     if (seen.insert(&mesh).second)
-      s.bytes += mesh.frames.bytes + mesh.faces.bytes + mesh.patches.bytes +
+      s.bytes += mesh.frames.bytes + mesh.faces.bytes + mesh.minimumRates.bytes +
+                 mesh.patches.bytes +
                  mesh.nodes.bytes + mesh.indices.bytes + mesh.materials.bytes +
                  mesh.quadrangulation.offsets.bytes +
                  mesh.quadrangulation.indices.bytes +
@@ -1738,8 +1863,8 @@ SurfaceStats SurfaceRuntime::statistics() const {
     for (const auto &m : model.snapshots)
       if (m)
         s.bytes += m->control.bytes + m->quad.bytes + m->refined.bytes +
-                   m->rates.bytes + m->counts.bytes + m->prefix.bytes +
-                   m->scan.bytes + m->transforms.bytes +
+                   m->rates.bytes + m->offsets.bytes + m->prefix.bytes +
+                   m->transforms.bytes +
                    m->storage.bytes + m->gasHandle.bytes;
   }
   return s;

@@ -107,11 +107,11 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
     work.push_back({&input, cost});
   }
   if (measured) {
-    // Each source reads back selection counts before queuing tessellation.
-    // Submit the largest build last so later, tiny selections do not wait
-    // behind its GPU work. Keep authored initialization/slot order intact.
-    std::stable_sort(work.begin(), work.end(),
-                     [](const Work &a, const Work &b) { return a.cost < b.cost; });
+    // Deferred animation can start the longest selection while the CPU
+    // queues the smaller sources. Blocking builds finish small jobs first.
+    std::stable_sort(work.begin(), work.end(), [&](const Work &a, const Work &b) {
+      return p.deferred ? a.cost > b.cost : a.cost < b.cost;
+    });
   }
   for (const auto &item : work) {
     const auto &input = *item.input;
@@ -237,7 +237,7 @@ void SurfaceScene::prepare(OptixDeviceContext context) {
   std::stable_sort(work.begin(), work.end(), [&](const auto *a, const auto *b) {
     const auto left = p.sources.at(a->key).runtime->statistics();
     const auto right = p.sources.at(b->key).runtime->statistics();
-    return uint64_t(left.triangles) + left.clusters <
+    return uint64_t(left.triangles) + left.clusters >
            uint64_t(right.triangles) + right.clusters;
   });
   for (const auto *input : work)
@@ -269,7 +269,12 @@ void SurfaceScene::rendered(cudaStream_t stream, bool auxiliary) {
   }
 }
 void SurfaceScene::resolveMotion(const SurfaceMotionInput& input) {
-  for(auto& item:impl->sources)if(item.second.visible && item.second.runtime)item.second.runtime->resolveMotion(input);
+  std::array<SurfaceRuntime*, zeno_mega_surface::MaxObjects> sources;
+  size_t count = 0;
+  for (auto& [_, source] : impl->sources)
+    if (source.visible && source.runtime)
+      sources[count++] = source.runtime.get();
+  SurfaceRuntime::resolveMotion(input, sources.data(), count);
 }
 void SurfaceScene::commitMotion() {
   for(auto& item:impl->sources)if(item.second.visible && item.second.runtime)item.second.runtime->commitMotion();

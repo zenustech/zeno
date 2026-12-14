@@ -113,7 +113,12 @@ void SceneRuntime::rendered(cudaStream_t stream,bool auxiliary) {
 }
 zeno_water_device::SceneLaunch SceneRuntime::launch() const {return {impl->deviceDirectory,unsigned(impl->directory.size())};}
 void SceneRuntime::resolveMotion(const SurfaceMotionInput& input) {
-    for(auto& [_,source]:impl->sources)if(source.visible && source.runtime)source.runtime->resolveMotion(input);
+    std::array<Runtime*, zeno_water_device::MaxSceneSurfaces> sources;
+    size_t count = 0;
+    for (auto& [_, source] : impl->sources)
+        if (source.visible && source.runtime)
+            sources[count++] = source.runtime.get();
+    Runtime::resolveMotion(input, sources.data(), count);
 }
 void SceneRuntime::commitMotion() {
     for(auto& [_,source]:impl->sources)if(source.visible && source.runtime)source.runtime->commitMotion();

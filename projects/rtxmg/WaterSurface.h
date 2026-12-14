@@ -59,7 +59,8 @@ public:
     // previous complete surface while its replacement builds on another stream.
     bool update(OptixDeviceContext context,uint32_t maxSbt,const std::vector<Settings>& surfaces,View view,bool interactive);
     void rendered(cudaStream_t stream,bool auxiliary=false);
-    void resolveMotion(const SurfaceMotionInput&);
+    static void resolveMotion(const SurfaceMotionInput&, Runtime* const* sources,
+                              size_t count);
     void commitMotion();
     void clearMotion();
     OptixTraversableHandle handle() const;

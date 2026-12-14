@@ -3266,6 +3266,11 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
             state.denoiserDisplay->display(reinterpret_cast<float3*>(state.denoised_buffer.handle),
                 result_buffer_data,w,h,exposure,state.params.physical_camera_aces,
                 state.params.frame_time,up2x?2u:1u);
+            // Native RR writes this buffer on stream 0 after the ray fence.
+            // Queue its pinned copy before the next pose's CLAS/GAS work.
+            // finishHostReadback still waits for the complete display image.
+            if(useDlss && interactive && defaultScene.clusterAsset)
+                queuedViewportReadback=output_buffer_o->enqueueHostReadback();
         }
     }
     // NGX may drain the context before inference. Submit the next pose after

@@ -107,10 +107,12 @@ public slots:
     void onSetData(float, float, float, int, bool, bool, bool, bool, float);
 
 private:
+    bool copyViewportImage(const void *data, int w, int h);
     void publishViewportImage(QSize renderResolution, bool recording = false);
     std::shared_ptr<ViewportFrameMailbox> m_frameMailbox;
     Zenovis *m_zenoVis;
     QImage m_renderImg;
+    QImage m_viewportSpare;
     QTimer* m_pTimer;           //optix sample timer
     bool m_bRecording;
     double m_captureCameraInputMs=0;
