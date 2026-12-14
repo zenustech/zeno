@@ -22,6 +22,9 @@ ZENO_UPLOAD_API PendingStatus snapshotPendingTiles(void* owner,demandLoading::Ti
 // Exported from DemandLoading so renderer admission and OTK workers share one
 // queue even when the SDK is a DLL. No CUDA host callback holds SDK locks.
 ZENO_UPLOAD_API void enqueueTextureUpload(CUstream stream, void* owner, unsigned int page, std::function<void()> publish, bool tile);
+// Internal to the prepared worker and the completion queue in DemandLoading.
+// All listed tiles were copied on one stream and share its trailing event.
+void enqueueTextureBatch(CUstream stream, void* owner, std::vector<unsigned int> pages, std::function<void()> publish);
 ZENO_UPLOAD_API void enqueueTextureRelease(CUstream stream,void* owner,std::function<void()> release);
 ZENO_UPLOAD_API bool beginTexturePageUnmap(void* owner,unsigned int page);
 ZENO_UPLOAD_API void endTexturePageUnmap(void* owner,unsigned int page);
@@ -65,6 +68,7 @@ ZENO_UPLOAD_API bool usePreparedTextureUploads(void* owner);
 ZENO_UPLOAD_API bool executingPreparedTextureUpload(void* owner, unsigned int page);
 ZENO_UPLOAD_API unsigned int preparedTextureReclaimPages(void* owner);
 ZENO_UPLOAD_API bool preparedTextureUploadPending(void* owner, unsigned int page);
+bool preparedTextureRetirementBusy(void* owner,unsigned int page);
 ZENO_UPLOAD_API bool enqueuePreparedTextureUpload(void* owner, unsigned int page, std::vector<char> data, std::function<void(CUstream)> upload,uint64_t resourceGroup=~uint64_t(0));
 ZENO_UPLOAD_API bool copyPreparedTextureData(void* owner, unsigned int page, char* destination, size_t capacity);
 ZENO_UPLOAD_API void updatePreparedTexturePriorities(void* owner,const uint64_t* keys,size_t count);

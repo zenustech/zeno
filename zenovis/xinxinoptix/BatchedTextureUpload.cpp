@@ -232,6 +232,25 @@ void endPreparedTextureBatch() {
         maps.insert(maps.end(),job->maps.begin(),job->maps.end());
     }
     OTK_ERROR_CHECK(submitMaps(maps.data(),unsigned(maps.size()),batch->stream));
+    if(recycleCompletedTextureTransfers() && batch->jobs.size()>1) {
+        // One event after all copies covers this same-stream batch. Keep
+        // individual pending markers and account for each tile separately.
+        std::vector<unsigned int> pages;
+        pages.reserve(batch->jobs.size());
+        for(const auto& job:batch->jobs) {
+            for(const auto& copy:job->copies)OTK_ERROR_CHECK(cuMemcpy2DAsync(&copy,batch->stream));
+            pages.push_back(job->page);
+        }
+        auto transfers=std::make_shared<std::vector<std::unique_ptr<Transfer>>>();
+        transfers->swap(batch->jobs);
+        enqueueTextureBatch(batch->stream,batch->owner,std::move(pages),[transfers,pool=preparedTransfers]() {
+            for(auto& job:*transfers) {
+                for(auto& action:job->after)action();
+                pool->release(std::move(job));
+            }
+        });
+        return;
+    }
     for(auto& job:batch->jobs) {
         for(const auto& copy:job->copies)OTK_ERROR_CHECK(cuMemcpy2DAsync(&copy,batch->stream));
         if(recycleCompletedTextureTransfers()) {
@@ -260,7 +279,13 @@ CUresult copyTextureTile(const CUDA_MEMCPY2D* copy,CUstream stream){
     if(capture){if(capture->stream!=stream)return CUDA_ERROR_INVALID_VALUE;capture->copies.push_back(*copy);return CUDA_SUCCESS;}
     return cuMemcpy2DAsync(copy,stream);
 }
-bool batchedTextureTransferPending(void* owner,unsigned int page){return enabled()&&transfers().contains(owner,page);}
+bool batchedTextureTransferPending(void* owner,unsigned int page) {
+    // Earlier jobs in this same inline batch can already own new storage
+    // while their stream commands and completion event are still unsubmitted.
+    if(preparedBatch && preparedBatch->owner==owner)
+        for(const auto& job:preparedBatch->jobs)if(job->page==page)return true;
+    return enabled()&&transfers().contains(owner,page);
+}
 PendingStatus appendTransferTiles(void* owner,PendingTileSnapshot& out) {
     return enabled()?transfers().appendIds(owner,out):PendingStatus::Exact;
 }

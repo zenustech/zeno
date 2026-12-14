@@ -53,6 +53,22 @@ ZENO_FOOTPRINT_INLINE TextureAxisTiles textureAxisTiles(float center,float radiu
     }
     return out;
 }
+// Most footprints fit within one tile. Compare the same rounded endpoint
+// pixels used by textureAxisTiles and skip its span arrays and nested loops
+// only if no wrap seam, mirror turn, border or tile boundary is involved.
+ZENO_FOOTPRINT_INLINE bool textureSingleTile(float center,float radius,unsigned int mode,
+                                             unsigned int pixels,unsigned int logTile,unsigned int& tile) {
+    float lo=center-radius,hi=center+radius;
+    if(mode==CU_TR_ADDRESS_MODE_WRAP) {
+        const float cell=floorf(lo);
+        lo-=cell;hi-=cell;
+    } else if(mode==CU_TR_ADDRESS_MODE_MIRROR) {
+        return false;
+    }
+    if(!(lo>=0.f && hi>=lo && hi<1.f))return false;
+    tile=static_cast<unsigned int>(lo*pixels)>>logTile;
+    return tile==(static_cast<unsigned int>(hi*pixels)>>logTile);
+}
 #if defined(__CUDACC__)
 // Enumerate the complete rectangular filter support in both sampled levels.
 // The callback can request, check residency, or attach an importance score.
@@ -66,9 +82,15 @@ template<class Visit> __device__ __forceinline__ bool visitTextureRect(
             return visit(s.startPage)&&result;
         }
         const auto width=s.width>>mip,height=s.height>>mip;
+        const auto sizes=s.mipLevelSizes[mip];
+        unsigned int xTile,yTile;
+        if(textureSingleTile(u,dx,s.desc.wrapMode0,width?width:1u,s.desc.logTileWidth,xTile) &&
+           textureSingleTile(v,dy,s.desc.wrapMode1,height?height:1u,s.desc.logTileHeight,yTile)) {
+            result=visit(s.startPage+sizes.mipLevelStart+yTile*sizes.levelWidthInTiles+xTile)&&result;
+            continue;
+        }
         const auto xs=textureAxisTiles(u,dx,s.desc.wrapMode0,width?width:1u,1u<<s.desc.logTileWidth);
         const auto ys=textureAxisTiles(v,dy,s.desc.wrapMode1,height?height:1u,1u<<s.desc.logTileHeight);
-        const auto sizes=s.mipLevelSizes[mip];
         for(unsigned int yi=0;yi<ys.count;++yi)for(unsigned int xi=0;xi<xs.count;++xi)
             for(unsigned int y=ys.spans[yi].first;y<=ys.spans[yi].last;++y)
                 for(unsigned int x=xs.spans[xi].first;x<=xs.spans[xi].last;++x)

@@ -35,6 +35,21 @@ __forceinline__ __device__ void recordTextureImportance(unsigned int page,unsign
     }
 }
 
+// A trilinear sample may require both levels. Only promote an adjacent
+// page already requested by primary shading and still missing. Reading
+// the live reference word atomically preserves every concurrent request.
+__forceinline__ __device__ void recordRequestedCompanion(const demandLoading::TextureSampler& sampler,
+    float2 uv,unsigned int level,unsigned int weight) {
+    auto* primary=params.cluster_materials.primaryReferences;
+    if(!primary || !sampler.desc.isSparseTexture || level>=sampler.mipTailFirstLevel ||
+       level+1>=sampler.desc.numMipLevels)return;
+    const auto page=textureCenterPage(sampler,uv.x,uv.y,level+1);
+    const auto& ctx=params.cluster_materials.textures;
+    if(page>=ctx.maxNumPages || demandLoading::checkBitSet(page,ctx.residenceBits))return;
+    if(atomicOr(primary+(page>>5),0u)&(1u<<(page&31u)))
+        recordTextureImportance(page,weight,false);
+}
+
 #if defined(ZENO_CLUSTER_TEXTURE_LIBRARY)
 extern "C" __device__ float4 __optix_enabled__clusterTextureSample(const Surface& s,const TextureBinding& b,TextureSlot slot)
 #else
@@ -72,9 +87,16 @@ __forceinline__ __device__ float4 sample(const Surface& s,const TextureBinding& 
     auto context=params.cluster_materials.textures;
     if(s.textureMissing && params.cluster_materials.primaryReferences)
         context.referenceBits=params.cluster_materials.primaryReferences;
+    const demandLoading::TextureSampler* sampler=nullptr;
+#if defined(ZENO_OTK_RESOLVED_GRADIENT_SAMPLER)
+    if(!b.sampling)value=demandLoading::tex2DGrad<float4>(context,unsigned(b.id),uv.x,uv.y,dx,dy,&resident,make_float2(0.f),&sampler);
+#else
     if(!b.sampling)value=demandLoading::tex2DGrad<float4>(context,unsigned(b.id),uv.x,uv.y,dx,dy,&resident);
-    bool samplerResident=false;
-    const auto* sampler=reinterpret_cast<const demandLoading::TextureSampler*>(demandLoading::pagingMapOrRequest(context,unsigned(b.id),&samplerResident));
+#endif
+    // A non-null OTK sampler implies a published page-table entry. Custom
+    // filters, missing samplers and early base-color returns still map here.
+    bool samplerResident=sampler!=nullptr;
+    if(!sampler)sampler=reinterpret_cast<const demandLoading::TextureSampler*>(demandLoading::pagingMapOrRequest(context,unsigned(b.id),&samplerResident));
     if(b.sampling&&samplerResident&&sampler)value=sampleAuthoredFilter(*sampler,context,uv,dx,dy,b.sampling,resident);
 #if defined(ZENO_CLAS_TEXTURE_LOOKAHEAD)
     if(s.ahead&&samplerResident&&sampler&&sampler->desc.isSparseTexture) {
@@ -107,6 +129,8 @@ __forceinline__ __device__ float4 sample(const Surface& s,const TextureBinding& 
                     const unsigned int set=params.cluster_materials.materialSets && s.material && unsigned(slot)<3?s.material->feedbackSet[slot]:0u;
                     const unsigned int weight=set?4u:slot==BaseColor?4u:slot==Normal||slot==MetallicRoughness?2u:1u;
                     recordTextureImportance(textureCenterPage(*sampler,uv.x,uv.y,level),weight,false);
+                    if(!b.sampling || textureSampleLevels(b.sampling,desired,sampler->desc.numMipLevels-1u).blend>0.f)
+                        recordRequestedCompanion(*sampler,uv,level,weight);
                     if(level+2<sampler->mipTailFirstLevel)
                         recordTextureImportance(textureCenterPage(*sampler,uv.x,uv.y,level+2),weight,true);
                     // Share coverage priority only across imported, proven
@@ -120,6 +144,8 @@ __forceinline__ __device__ float4 sample(const Surface& s,const TextureBinding& 
                         if(b.sampling){bool ready;sampleAuthoredFilter(*other,context,uv,dx,dy,b.sampling,ready);}
                         else demandLoading::requestTexFootprint2DGrad(*other,context.referenceBits,context.residenceBits,uv.x,uv.y,dx.x,dx.y,dy.x,dy.y,0.f,0.f);
                         recordTextureImportance(textureCenterPage(*other,uv.x,uv.y,level),weight,false);
+                        if(!b.sampling || textureSampleLevels(b.sampling,desired,other->desc.numMipLevels-1u).blend>0.f)
+                            recordRequestedCompanion(*other,uv,level,weight);
                         if(level+2<other->mipTailFirstLevel)
                             recordTextureImportance(textureCenterPage(*other,uv.x,uv.y,level+2),weight,true);
                     }
@@ -158,6 +184,7 @@ __forceinline__ __device__ float4 sample(const Surface& s,const TextureBinding& 
         if(!coarse)return slot==Normal?make_float4(.5f,.5f,1.f,1.f):slot==Emissive?make_float4(0.f):make_float4(1.f);
     }
     }
+    if(b.swizzle==0x03020100u)return value;
     const float components[6]={value.x,value.y,value.z,value.w,0.f,1.f};
     return make_float4(components[b.swizzle&255],components[(b.swizzle>>8)&255],components[(b.swizzle>>16)&255],components[b.swizzle>>24]);
 }

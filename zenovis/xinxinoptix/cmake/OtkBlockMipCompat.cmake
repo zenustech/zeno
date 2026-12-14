@@ -144,7 +144,7 @@ function(zeno_otk_request_dispatch_compat)
         message(FATAL_ERROR "OTK tile reclamation changed; review map batching")
     endif()
     string(REPLACE "${_old}" "${_old}\n    zeno::cluster::ScopedTextureUnmaps batchedUnmaps(this,stream);" _text "${_text}")
-    string(REPLACE "            getDeviceMemoryManager()->freeTileBlock( mapping.page );" "            zeno::cluster::afterTextureUnmaps([this,mapping]{getDeviceMemoryManager()->freeTileBlock(mapping.page);});" _text "${_text}")
+    string(REPLACE "            getDeviceMemoryManager()->freeTileBlock( mapping.page );" "            zeno::cluster::afterTextureUnmaps(this,stream,[this,mapping]{getDeviceMemoryManager()->freeTileBlock(mapping.page);});" _text "${_text}")
     set(_old "void DemandLoaderImpl::freeTransferBuffer( const TransferBufferDesc& transferBuffer, CUstream stream )\n{")
     string(FIND "${_text}" "${_old}" _found)
     if(_found EQUAL -1)
@@ -496,6 +496,20 @@ function(zeno_otk_nvrtc_headers output)
         elseif(_name STREQUAL "TileIndexing.h")
             string(REPLACE "        x = x - floorf( x );" "        x = x - floorf( x );\n    else if( addressMode == CU_TR_ADDRESS_MODE_MIRROR ) {\n        x -= 2.0f * floorf( x * 0.5f );\n        x = x <= 1.0f ? x : 2.0f - x;\n    }" _text "${_text}")
         elseif(_name STREQUAL "Texture2D.h")
+            # The material sampler also needs the resolved pointer for tail
+            # references and fallback. Return it from the existing lookup.
+            # Other OTK calls use the unmodified default behavior.
+            set(_grad_signature "tex2DGrad( const DeviceContext& context, unsigned int textureId, float x, float y, float2 ddx, float2 ddy, bool* isResident, float2 texelJitter )")
+            set(_grad_lookup [=[    const TextureSampler* sampler =
+        reinterpret_cast<const TextureSampler*>( pagingMapOrRequest( context, textureId, isResident ) );]=])
+            string(FIND "${_text}" "${_grad_signature}" _grad_begin)
+            string(FIND "${_text}" "${_grad_lookup}\n    if( !sampler )" _lookup_begin)
+            if(_grad_begin EQUAL -1 OR _lookup_begin LESS _grad_begin)
+                message(FATAL_ERROR "OTK gradient sampler changed; review sampler reuse")
+            endif()
+            string(REPLACE "${_grad_signature}" "tex2DGrad( const DeviceContext& context, unsigned int textureId, float x, float y, float2 ddx, float2 ddy, bool* isResident, float2 texelJitter, const TextureSampler** resolvedSampler = nullptr )" _text "${_text}")
+            string(REPLACE "${_grad_lookup}\n    if( !sampler )" "${_grad_lookup}\n    if( resolvedSampler ) *resolvedSampler = sampler;\n    if( !sampler )" _text "${_text}")
+            string(PREPEND _text "#define ZENO_OTK_RESOLVED_GRADIENT_SAMPLER 1\n")
             # A null reference vector provides a read-only residency probe for
             # coarse fallbacks, without requesting all intermediate mip levels.
             string(REPLACE "pagingRequest( referenceBits," "if( referenceBits ) pagingRequest( referenceBits," _text "${_text}")

@@ -1,4 +1,5 @@
 #pragma once
+#include "AllocatorBudget.h"
 #include <algorithm>
 #include <cstdint>
 
@@ -19,6 +20,15 @@ struct TextureBudgetPolicy {
         pressured=free<keep;
         limit=std::clamp(free>keep?(free-keep)/quantum*quantum:floor(),floor(),ceiling);
         return limit;
+    }
+    // Bound new sparse arenas before the shared headroom policy has to
+    // coarsen geometry. Existing tiles are never a credit for new backing.
+    // update() owns emergency retirement and the paced recovery hysteresis.
+    void limitGrowth(uint64_t free,uint64_t total,uint64_t buildGrowth,uint64_t backing) {
+        const auto keep=zeno::gpu_memory::cacheHeadroom(total)+std::min(buildGrowth,uint64_t(2)<<30);
+        const auto current=std::min(backing,ceiling);
+        const auto extra=std::min(free>keep?free-keep:0,ceiling-current);
+        limit=std::min(limit,std::max(floor(),current+extra/quantum*quantum));
     }
     // One decision per fresh memory sample, never one per rendered frame.
     uint64_t update(uint64_t free,uint64_t total,uint64_t buildGrowth,uint64_t backing=0) {

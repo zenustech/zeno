@@ -1161,9 +1161,14 @@ void Materials::frameComplete(double milliseconds,bool geometryBusy,uint64_t bui
             p.memorySequence=memory.sequence;
             p.budgetSampleFree=memory.free;p.budgetSampleTotal=memory.total;
             const auto before=p.textureBudget.limit;
-            p.textureBudget.update(memory.free,memory.total,buildGrowth,textureRetirementStats(p.loader.get()).backing);
-            if(p.textureBudget.limit<before) {
-                const auto backing=textureRetirementStats(p.loader.get()).backing;
+            const auto backing=textureTileBackingBytes(p.loader.get());
+            if(p.stagedUploads && !p.textureBudget.pressured && backing>before)
+                p.textureBudget.limit=std::min(backing,p.textureBudget.ceiling);
+            p.textureBudget.update(memory.free,memory.total,buildGrowth,backing);
+            const bool growthOnly=p.stagedUploads && !p.textureBudget.pressured;
+            if(growthOnly) {
+                p.textureBudget.limitGrowth(memory.free,memory.total,buildGrowth,backing);
+            } else if(p.textureBudget.limit<before) {
                 if(backing) {
                     const auto next=backing>p.textureBudget.quantum?backing-p.textureBudget.quantum:0;
                     p.textureBudget.limit=std::max(p.textureBudget.floor(),std::min(p.textureBudget.limit,next));
@@ -1173,7 +1178,8 @@ void Materials::frameComplete(double milliseconds,bool geometryBusy,uint64_t bui
                 ++p.budgetChanges;p.loaderOptions.maxTexMemPerDevice=p.textureBudget.limit;
                 p.hints.poolPages=uint32_t(p.textureBudget.limit/(64u<<10));
             }
-            requestTextureMemoryBudget(p.loader.get(),p.textureBudget.limit,p.requestStream);
+            if(growthOnly)requestTextureGrowthLimit(p.loader.get(),p.textureBudget.limit,p.requestStream);
+            else requestTextureMemoryBudget(p.loader.get(),p.textureBudget.limit,p.requestStream);
         } else if(p.textureBudget.pressured) {
             requestTextureMemoryBudget(p.loader.get(),p.textureBudget.limit,p.requestStream);
         }

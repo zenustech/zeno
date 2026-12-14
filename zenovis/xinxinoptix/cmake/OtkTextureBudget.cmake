@@ -29,7 +29,7 @@ function(zeno_otk_texture_budget_compat)
     _zeno_otk_budget_replace(_text "        return m_tilePool->getAllocationHandle( blockDesc.arenaId );" "        std::lock_guard<std::mutex> lock(m_textureMemoryMutex);\n        return m_tilePool->getAllocationHandle(blockDesc.arenaId);")
     _zeno_otk_budget_replace(_text "        if( !m_tilePool || m_tilePool->trackedSize() < m_tilePool->maxSize() )" "        std::lock_guard<std::mutex> lock(m_textureMemoryMutex);\n        if(textureMemoryOverTarget())return true;\n        if( !m_tilePool || m_tilePool->trackedSize() < m_tilePool->maxSize() )")
     _zeno_otk_budget_replace(_text "    void setMaxTextureTileMemory( size_t maxMemory );" [=[    void setMaxTextureTileMemory( size_t maxMemory );
-    void setTextureMemoryTarget(size_t bytes);
+    size_t setTextureMemoryTarget(size_t bytes,bool growthOnly);
     size_t trimEmptyTextureArenas();
     bool textureMemoryOverTarget() const {return m_textureBacking.load(std::memory_order_relaxed)>m_textureTarget.load(std::memory_order_relaxed);}
     size_t textureMemoryTarget() const {return m_textureTarget.load(std::memory_order_relaxed);}
@@ -70,9 +70,45 @@ function(zeno_otk_texture_budget_compat)
     /// Reduce the size of the pool by about rsize, releasing the memory to the OS]=])
     _zeno_otk_write_changed("${_path}" "${_text}")
 
+    set(_path "${_root}/src/Util/MutexArray.h")
+    file(READ "${_path}" _text)
+    _zeno_otk_budget_replace(_text [=[    /// Unlock the item represented by the specified index.]=] [=[    // Retirement is opportunistic. A tile reader must never hold up an
+    // entire prepared submission window while it waits for host data.
+    bool tryLock(unsigned int index) {
+        std::unique_lock<std::mutex> lock(m_mutex,std::try_to_lock);
+        if(!lock || index>=m_excluded.size() || m_excluded[index])return false;
+        m_excluded[index]=true;
+        return true;
+    }
+
+    /// Unlock the item represented by the specified index.]=])
+    _zeno_otk_write_changed("${_path}" "${_text}")
+    foreach(_header IN ITEMS DemandLoaderImpl.h Textures/TextureRequestHandler.h)
+        set(_path "${_root}/src/${_header}")
+        file(READ "${_path}" _text)
+        _zeno_otk_budget_replace(_text "    void unmapTileResource( CUstream stream, unsigned int pageId );"
+            "    bool unmapTileResource(CUstream stream,const struct TextureRetirement& token);")
+        _zeno_otk_write_changed("${_path}" "${_text}")
+    endforeach()
+
+
     set(_path "${_root}/src/PagingSystem.h")
     file(READ "${_path}" _text)
     string(PREPEND _text "#include <atomic>\n")
+    _zeno_otk_budget_replace(_text [=[class PagingSystem
+{]=] [=[struct TextureRetirement {
+    PageMapping mapping{};
+    uint64_t generation=0,observed=0;
+    bool unmap() const {return generation==observed;}
+};
+
+class PagingSystem
+{]=])
+    _zeno_otk_budget_replace(_text [=[    /// Free a staged page for reuse (thread safe). Return the page mapping in m so resources
+    /// it holds can also be freed.
+    bool freeStagedPage( PageMapping* m );]=] [=[    bool peekTextureRetirement(TextureRetirement& token);
+    bool claimTextureRetirement(const TextureRetirement& token);]=])
+
     _zeno_otk_budget_replace(_text "    bool evictionIsActive() { return m_evictionActive; }" [=[    bool evictionIsActive() { return m_evictionActive; }
     bool hasMapping(unsigned int page) {std::unique_lock<std::mutex> lock(m_mutex);return m_pageTable.count(page)!=0;}]=])
     string(REGEX REPLACE "bool([ \t]+)m_evictionActive" "std::atomic<bool>\\1m_evictionActive" _text "${_text}")
@@ -101,14 +137,15 @@ function(zeno_otk_texture_budget_compat)
         else ++i;
     }
     m_pageMappingsContext->filledPages[m_pageMappingsContext->numFilledPages++] = PageMapping{pageId,lruVal,entry};]=])
-    _zeno_otk_budget_replace(_text "        *m = m_stagedPages[0].mappings.front();" "        const auto generation=m_stagedPages[0].mappings.front().generation;\n        *m = m_stagedPages[0].mappings.front();")
-    _zeno_otk_budget_replace(_text "        p->second.inStagedList = false;" [=[        // An old staged entry can outlive restore/refill and a later staging
-        // of the same page ID. Never apply its old fence to the new mapping.
-        if(p->second.generation!=generation) {
-            if(p->second.entry!=m->page) {m->lruVal=~0u;return true;}
-            continue; // The restored mapping still owns this same block.
-        }
-        p->second.inStagedList = false;]=])
+    # Peek/claim live in TextureMemoryRetirement.cpp alongside the budget scan.
+    string(FIND "${_text}" "bool PagingSystem::freeStagedPage( PageMapping* m )" _pop)
+    string(FIND "${_text}" "void PagingSystem::initPageMappingsContext()" _end)
+    if(_pop EQUAL -1 OR _end LESS_EQUAL _pop)
+        message(FATAL_ERROR "OTK staged-page ownership changed")
+    endif()
+    string(SUBSTRING "${_text}" 0 ${_pop} _prefix)
+    string(SUBSTRING "${_text}" ${_end} -1 _rest)
+    set(_text "${_prefix}${_rest}")
     _zeno_otk_budget_replace(_text "    updateLruThreshold( numStalePages, pinnedRequestContext->maxStalePages, medianLruVal );" [=[    // Prefer the SDK's cold-page list. Sustained pressure may require some
     // active detail to fall back too: otherwise one hot tile can pin an arena
     // forever. Keep that work bounded and behind the same invalidation fence.
@@ -125,7 +162,29 @@ function(zeno_otk_texture_budget_compat)
     set(_path "${CMAKE_CURRENT_BINARY_DIR}/otk_callbacks/DemandLoaderImpl.cpp")
     file(READ "${_path}" _text)
     string(PREPEND _text "#include \"TextureMemoryRetirement.h\"\n")
-    _zeno_otk_budget_replace(_text "            unmapTileResource( stream, mapping.id );" "            if(mapping.lruVal!=~0u)unmapTileResource(stream,mapping.id);")
+    _zeno_otk_budget_replace(_text [=[void DemandLoaderImpl::unmapTileResource( CUstream stream, unsigned int pageId )
+{]=] [=[bool DemandLoaderImpl::unmapTileResource(CUstream stream,const TextureRetirement& token)
+{
+    const auto pageId=token.mapping.id;]=])
+    _zeno_otk_budget_replace(_text [=[        textureRequestHandler->unmapTileResource( stream, pageId );]=] [=[        if(!textureRequestHandler->unmapTileResource(stream,token))return false;]=])
+    _zeno_otk_budget_replace(_text [=[            std::chrono::steady_clock::now() - evictionSubmitStart ).count() );
+    }]=] [=[            std::chrono::steady_clock::now() - evictionSubmitStart ).count() );
+        return true;
+    }
+    return false;]=])
+    _zeno_otk_budget_replace(_text [=[    PageMapping   mapping;]=] [=[    TextureRetirement token;]=])
+    _zeno_otk_budget_replace(_text [=[        if( pagingSystem->freeStagedPage( &mapping ) )
+        {
+            unmapTileResource( stream, mapping.id );
+            zeno::cluster::afterTextureUnmaps(this,stream,[this,mapping]{getDeviceMemoryManager()->freeTileBlock(mapping.page);});
+        }]=] [=[        if(pagingSystem->peekTextureRetirement(token) && unmapTileResource(stream,token))
+        {
+            // The old block and page exclusion live through the same GPU event.
+            zeno::cluster::afterTextureUnmaps(this,stream,[this,mapping=token.mapping]{
+                getDeviceMemoryManager()->freeTileBlock(mapping.page);
+                zeno::cluster::endTexturePageUnmap(this,mapping.id);
+            });
+        }]=])
     _zeno_otk_budget_replace(_text "    zeno::cluster::releasePreparedTextureUploads(this);" "    zeno::cluster::releaseTextureMemoryRetirement(this);\n    zeno::cluster::releasePreparedTextureUploads(this);")
     _zeno_otk_write_changed("${_path}" "${_text}")
     target_sources(DemandLoading PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/TextureMemoryRetirement.cpp")
@@ -133,10 +192,30 @@ function(zeno_otk_texture_budget_compat)
     set(_path "${CMAKE_CURRENT_BINARY_DIR}/otk_callbacks/TextureRequestHandler.cpp")
     file(READ "${_path}" _text)
     _zeno_otk_budget_replace(_text "m_loader->setMaxTextureMemory( deviceMemoryManager->getTextureTileMemory() );" "if(!deviceMemoryManager->textureMemoryOverTarget())\n                m_loader->setMaxTextureMemory(deviceMemoryManager->getTextureTileMemory());")
-    _zeno_otk_budget_replace(_text "    if( pagingSystem->isResident( pageId ) )\n        return;" [=[    if(pagingSystem->hasMapping(pageId) || zeno::cluster::textureUploadPending(m_loader,pageId))return;
-    // Keep the per-page exclusion after MutexArrayLock is released: batched
-    // unmaps have not been submitted yet, and direct unmaps are still on GPU.
-    if(!zeno::cluster::beginTexturePageUnmap(m_loader,pageId))return;
-    zeno::cluster::afterTextureUnmaps(m_loader,stream,[owner=m_loader,pageId]{zeno::cluster::endTexturePageUnmap(owner,pageId);});]=])
+    _zeno_otk_budget_replace(_text [=[    bool resident =  m_loader->getPagingSystem()->isResident( pageId, &pageEntry );
+    if( resident && !reloadIfResident )]=] [=[    bool resident = reloadIfResident && m_loader->getPagingSystem()->isResident(pageId,&pageEntry);
+    // A delayed CPU job must not reload a staged page. The next request can
+    // restore it or retry after its pending unmap has completed.
+    if(!resident && m_loader->getPagingSystem()->hasMapping(pageId))]=])
+    _zeno_otk_budget_replace(_text [=[void TextureRequestHandler::unmapTileResource( CUstream stream, unsigned int pageId )
+{]=] [=[bool TextureRequestHandler::unmapTileResource(CUstream stream,const TextureRetirement& token)
+{
+    const auto pageId=token.mapping.id;]=])
+    _zeno_otk_budget_replace(_text [=[    MutexArrayLock lock( m_mutex.get(), tileIndex );]=] [=[    if(!m_mutex->tryLock(tileIndex))return false;
+    struct Unlock {
+        MutexArray* mutex;unsigned int index;
+        ~Unlock(){mutex->unlock(index);}
+    } lock{m_mutex.get(),tileIndex};]=])
+    _zeno_otk_budget_replace(_text [=[    if( pagingSystem->isResident( pageId ) )
+        return;]=] [=[    if(!zeno::cluster::beginTexturePageUnmap(m_loader,pageId))return false;
+    if(!pagingSystem->claimTextureRetirement(token)) {
+        zeno::cluster::endTexturePageUnmap(m_loader,pageId);
+        return false;
+    }
+    if(!token.unmap())return true; // A completed refill owns a different block.]=])
+    _zeno_otk_budget_replace(_text [=[        texture->unmapTile( stream, mipLevel, tileX, tileY );
+    }]=] [=[        texture->unmapTile( stream, mipLevel, tileX, tileY );
+    }
+    return true;]=])
     _zeno_otk_write_changed("${_path}" "${_text}")
 endfunction()

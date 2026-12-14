@@ -501,6 +501,13 @@ extern "C" __global__ void __raygen__rg()
             // on these coherent rays. Indirect bounces still use reordering.
 #if DLSS_RAYGEN && !SHARC_UPDATE_PASS
             traceRadiance(params.handle, ray_origin, ray_direction, _tmin_, prd.maxDistance, &prd, _mask_);
+#elif !DENOISE && !SHARC_UPDATE_PASS && defined(ZENO_CLUSTER_TEXTURE_LIBRARY)
+            // Keep coherent camera rays together. Secondary rays and SHARC
+            // retain the original shader execution reordering path.
+            if (params.sharc.pass == static_cast<uint32_t>(SharcPass::Disabled))
+                traceRadiance(params.handle, ray_origin, ray_direction, _tmin_, prd.maxDistance, &prd, _mask_);
+            else
+                traceRadianceSER(params.handle, ray_origin, ray_direction, _tmin_, prd.maxDistance, &prd, _mask_);
 #else
             traceRadianceSER(params.handle, ray_origin, ray_direction, _tmin_, prd.maxDistance, &prd, _mask_);
 #endif

@@ -84,6 +84,7 @@ class PreparedUploads {
     std::thread worker;
     bool stopping=false,unlimited=false,active=false;
     unsigned int allowance=0;
+    unsigned int batchLimit=4;
     uint64_t byteAllowance=0;
     double timeAllowance=0;
     double stationaryBudget=2.;
@@ -130,7 +131,7 @@ class PreparedUploads {
                     pendingTimers.pop_front();freeTimers.push_back(index);
                 }
             };
-            std::vector<Job> batch;batch.reserve(4);
+            std::vector<Job> batch;batch.reserve(8);
             static const bool recordSlow=std::getenv("ZENO_OPTIX_CAMERA_RECORD")!=nullptr;
             for(;;) {
                 pollTimers();
@@ -164,7 +165,7 @@ class PreparedUploads {
                         wake.wait_for(lock,std::chrono::milliseconds(1),[&]{return stopping||unlimited||!allowance||pendingTextureUploads(owner)<inFlightLimit;});continue;
                     }
                     const auto pending=pendingTextureUploads(owner);
-                    const auto limit=std::min(inlineBatches()?4u:1u,unlimited?4u:(pending<inFlightLimit?inFlightLimit-pending:0u));
+                    const auto limit=std::min(inlineBatches()?batchLimit:1u,unlimited?4u:(pending<inFlightLimit?inFlightLimit-pending:0u));
                     while(batch.size()<limit&&(unlimited||allowance)) {
                         if(!batch.empty()&&batch.front().resourceGroup==~uint64_t(0))break;
                         const auto next=selectJob(unsigned(batch.size()),batch.empty()?~uint64_t(0):batch.front().resourceGroup);
@@ -298,6 +299,10 @@ public:
         // Soft driver-submission budget, not a claim of hard GPU preemption.
         // A single sparse-map/driver call can exceed this interval.
         allowance=moving?(submissionWindowMs>0?16u:4u):(submissionWindowMs>0?64u:32u);
+        // Reuse one sparse mapping and completion fence for neighboring tiles
+        // of a stationary view. Keep the same eight in-flight tile ceiling,
+        // deadline check between jobs and smaller batches during motion.
+        batchLimit=interactive && !moving && primaryPending && submissionWindowMs>0 ? 8u : 4u;
         byteAllowance=(submissionWindowMs>0&&!moving?4ull:2ull)<<20;
         timeAllowance=submissionWindowMs>0?textureServiceWindow(submissionWindowMs,headroomMs,moving,geometryBusy,primaryPending):
             std::min(moving?.5:stationaryBudget,std::max(.1,headroomMs));
@@ -345,6 +350,11 @@ unsigned int preparedTextureReclaimPages(void* owner) {
     if(retiringTextureMemory(owner))return 64u;
     static const bool credits=[] {const auto* v=std::getenv("ZENO_CLAS_TEXTURE_RECLAIM_CREDITS");return !v||*v!='0';}();
     return credits&&activeJob&&activeJob->owner==owner?textureReclaimPages(activeJob->data.size()):8u;
+}
+bool preparedTextureRetirementBusy(void* owner,unsigned int page) {
+    // A queued CPU job cannot enter its mapping path on the same submitter
+    // until this job yields. Other threads must honor the pending marker.
+    return !(activeJob && activeJob->owner==owner) && preparedTextureUploadPending(owner,page);
 }
 bool preparedTextureUploadPending(void* owner,unsigned int page){
     if(executingPreparedTextureUpload(owner,page))return false;

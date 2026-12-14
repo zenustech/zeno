@@ -27,8 +27,8 @@ struct Upload {
     CUcontext context{};
     CUevent completed{};
     void* owner{};
-    unsigned int page{};
     uint64_t key{};
+    std::vector<unsigned int> additionalPages;
     bool tile=false,release=false;
     std::function<void()> publish;
     ~Upload() { if(completed) OTK_ERROR_CHECK_NOTHROW(cuEventDestroy(completed)); }
@@ -63,6 +63,7 @@ class Completions {
                 OTK_ERROR_CHECK(waitBackgroundEvent(job->completed));
                 job->publish();
                 const auto owner=job->owner;const auto key=job->key;const bool tile=job->tile,release=job->release;
+                auto additional=std::move(job->additionalPages);
                 // Only a completed, published event is recycled. No reader
                 // outside this worker observes its handle or waits on it.
                 if(reuseEvents()) {
@@ -74,8 +75,9 @@ class Completions {
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     auto it=pending.find(owner);
-                    if(!release){if(tile)++counts[owner].tiles;else ++counts[owner].samplers;}
+                    if(!release){if(tile)counts[owner].tiles+=1+additional.size();else ++counts[owner].samplers;}
                     it->second.erase(key);
+                    for(auto page:additional)it->second.erase(page);
                     if(it->second.empty())pending.erase(it);
                 }
                 wake.notify_all();
@@ -96,8 +98,14 @@ public:
     void enqueue(std::unique_ptr<Upload> job) {
         std::unique_lock<std::mutex> lock(mutex);
         wake.wait(lock,[&]{return !draining;});
-        if(!pending[job->owner].insert(job->key).second)
-            throw std::runtime_error("Duplicate in-flight texture upload");
+        auto& pages=pending[job->owner];
+        if(!pages.insert(job->key).second)throw std::runtime_error("Duplicate in-flight texture upload");
+        for(size_t i=0;i<job->additionalPages.size();++i) {
+            if(pages.insert(job->additionalPages[i]).second)continue;
+            pages.erase(job->key);
+            while(i)pages.erase(job->additionalPages[--i]);
+            throw std::runtime_error("Duplicate in-flight batch tile");
+        }
         queue.push_back(std::move(job));
         if(!worker.joinable())worker=std::thread([this]{run();});
         wake.notify_all();
@@ -195,6 +203,10 @@ PendingStatus snapshotPendingTiles(void* owner,demandLoading::Ticket* const* tic
 }
 
 bool beginTexturePageUnmap(void* owner,unsigned int page) {
+    // The caller holds the page lock. Inspect submission stages in handoff
+    // order, including a published job whose completion marker still exists.
+    if(preparedTextureRetirementBusy(owner,page) || batchedTextureTransferPending(owner,page) ||
+       completions().contains(owner,page))return false;
     std::lock_guard<std::mutex> lock(unmapMutex);return unmapping[owner].insert(page).second;
 }
 void endTexturePageUnmap(void* owner,unsigned int page) {
@@ -208,8 +220,18 @@ void enqueueTextureUpload(CUstream stream,void* owner,unsigned int page,std::fun
         return;
     }
     auto job=std::unique_ptr<Upload>(new Upload);
-    job->owner=owner;job->page=page;job->key=page;job->publish=std::move(publish);
+    job->owner=owner;job->key=page;job->publish=std::move(publish);
     job->tile=tile;
+    OTK_ERROR_CHECK(cuCtxGetCurrent(&job->context));
+    job->completed=completions().acquire(owner,job->context);
+    OTK_ERROR_CHECK(cuEventRecord(job->completed,stream));
+    completions().enqueue(std::move(job));
+}
+void enqueueTextureBatch(CUstream stream,void* owner,std::vector<unsigned int> pages,std::function<void()> publish) {
+    if(pages.empty())throw std::logic_error("Empty prepared tile batch");
+    auto job=std::make_unique<Upload>();
+    job->owner=owner;job->tile=true;job->key=pages.back();pages.pop_back();
+    job->additionalPages=std::move(pages);job->publish=std::move(publish);
     OTK_ERROR_CHECK(cuCtxGetCurrent(&job->context));
     job->completed=completions().acquire(owner,job->context);
     OTK_ERROR_CHECK(cuEventRecord(job->completed,stream));
@@ -231,7 +253,7 @@ bool textureUploadPending(void* owner,unsigned int page) {
     // A batched transfer registers its completion before dropping its own
     // pending marker. Inspect the earlier stage first so a concurrent handoff
     // cannot make a still-uploading page appear absent from both stages.
-    return batchedTextureTransferPending(owner,page)||completions().contains(owner,page)||preparedTextureUploadPending(owner,page);
+    return preparedTextureUploadPending(owner,page)||batchedTextureTransferPending(owner,page)||completions().contains(owner,page);
 }
 unsigned int pendingTextureUploads(void* owner) {
     const auto preparing=pendingBatchedTextureTransfers(owner);
