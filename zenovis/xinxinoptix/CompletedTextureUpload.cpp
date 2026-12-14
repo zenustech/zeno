@@ -4,6 +4,8 @@
 #include "BackgroundEventWait.h"
 #include "TextureSyncEvent.h"
 #include "DemandLoaderImpl.h"
+#include "TicketImpl.h"
+#include "PagingSystem.h"
 #include "Memory/DeviceMemoryManager.h"
 #include <zeno/utils/FrameCapture.h>
 #include <OptiXToolkit/Error/cuErrorCheck.h>
@@ -111,6 +113,9 @@ public:
         {std::lock_guard<std::mutex> lock(mutex);++counts[owner].eventsCreated;}
         return event;
     }
+    PendingStatus appendIds(void* owner,PendingTileSnapshot& out) {
+        return out.appendOwner(mutex,pending,owner);
+    }
     bool contains(void* owner,unsigned int page) {
         std::lock_guard<std::mutex> lock(mutex);
         const auto it=pending.find(owner);
@@ -164,6 +169,31 @@ std::unique_ptr<framecapture::Recorder>& pagingRecorder() {
     return recorder;
 }
 } // namespace
+PendingStatus snapshotPendingTiles(void* owner,demandLoading::Ticket* const* tickets,
+                                   unsigned ticketCount,unsigned firstTile,unsigned pageLimit,PendingTileIds& ids) {
+    ids.count=0;
+    if(!owner || (ticketCount&&!tickets) || firstTile>=pageLimit)return PendingStatus::Invalid;
+    if(ticketCount>128)return PendingStatus::Overflow;
+    // Producer before consumer, without nesting locks or extending marker lifetime.
+    // An already-completed operation may stay excluded for this rank only.
+    PendingTileSnapshot out{ids,firstTile,pageLimit};
+    auto gather=[&]() -> PendingStatus {
+        for(unsigned i=0;i<ticketCount;++i) {
+            if(!tickets[i])return PendingStatus::Invalid;
+            const auto& t=demandLoading::TicketImpl::getImpl(*tickets[i]);
+            if(t)if(auto s=t->appendIds(out);s!=PendingStatus::Exact)return s;
+        }
+        if(auto s=appendPreparedTiles(owner,out);s!=PendingStatus::Exact)return s;
+        if(auto s=appendTransferTiles(owner,out);s!=PendingStatus::Exact)return s;
+        if(auto s=completions().appendIds(owner,out);s!=PendingStatus::Exact)return s;
+        auto* loader=static_cast<demandLoading::DemandLoaderImpl*>(static_cast<demandLoading::DemandLoader*>(owner));
+        return loader->getPagingSystem()->appendUnpushedTiles(out);
+    };
+    const auto status=gather();
+    if(status!=PendingStatus::Exact)ids.count=0;
+    return status;
+}
+
 bool beginTexturePageUnmap(void* owner,unsigned int page) {
     std::lock_guard<std::mutex> lock(unmapMutex);return unmapping[owner].insert(page).second;
 }

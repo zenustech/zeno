@@ -148,6 +148,40 @@ __global__ void rankClear(unsigned int* references,const unsigned int* primary,c
     const auto all=references[i]|primary[i];
     references[i]=(!primary[words] || i*32u<firstTilePage || counts[1]+counts[2]==0)?all:(all&resident[i]);
 }
+// One warp selects the first quota entries absent from the exact live-ID set.
+// Distinct sorted texture keys give an upper bound of count+quota candidates.
+__device__ __forceinline__ bool waitingForTile(const PendingTileIds& ids,unsigned page) {
+    unsigned lo=0,hi=ids.count;
+    while(lo<hi) {
+        const unsigned mid=(lo+hi)>>1;
+        if(ids.pages[mid]<page)lo=mid+1;
+        else hi=mid;
+    }
+    return lo<ids.count && ids.pages[lo]==page;
+}
+__device__ __forceinline__ void selectMissingTiles(const unsigned long long* keys,unsigned count,unsigned quota,
+                                                  const PendingTileIds& ids,unsigned* references) {
+    const unsigned lane=threadIdx.x;
+    const unsigned limit=min(count,quota+ids.count);
+    for(unsigned at=0;at<limit && quota;at+=32) {
+        const unsigned i=at+lane;
+        const auto page=i<limit?0xffffffffu-unsigned(keys[i]):0u;
+        const bool take=i<limit && !waitingForTile(ids,page);
+        const auto mask=__ballot_sync(0xffffffffu,take);
+        if(take && __popc(mask&((1u<<lane)-1u))<quota)
+            atomicOr(references+(page>>5),1u<<(page&31));
+        quota-=min(quota,unsigned(__popc(mask)));
+    }
+}
+__global__ void rankPending(unsigned* references,const unsigned long long* keys,const unsigned* counts,
+                            unsigned capacity,const unsigned* primary,unsigned words,
+                            const __grid_constant__ PendingTileIds ids) {
+    if(!primary[words] || counts[0]>=capacity)return;
+    const unsigned remaining=capacity-counts[0];
+    const unsigned parentQuota=min(8u,remaining/4u);
+    selectMissingTiles(keys,counts[1],remaining-parentQuota,ids,references);
+    selectMissingTiles(keys+counts[1],counts[2],parentQuota,ids,references);
+}
 __global__ void rankSelect(unsigned int* references,const unsigned long long* keys,const unsigned int* counts,
                            unsigned int capacity,unsigned int pendingLimit,const unsigned int* primary,unsigned int words) {
     const auto i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -197,14 +231,17 @@ size_t textureImportanceScratchBytes() {
 cudaError_t rankTextureRequests(unsigned int* references,const unsigned int* primary,const unsigned int* resident,
     unsigned int words,unsigned int firstTilePage,unsigned int capacity,unsigned int pendingLimit,
     const zeno_cluster_device::TextureDemand* importance,unsigned long long* keysIn,unsigned long long* keysOut,
-    unsigned int* counts,void* scratch,size_t bytes,cudaStream_t stream) {
+    unsigned int* counts,void* scratch,size_t bytes,cudaStream_t stream,const PendingTileIds* known) {
     auto e=cudaMemsetAsync(counts,0,3*sizeof(unsigned int),stream);if(e!=cudaSuccess)return e;
     rankCounts<<<(firstTilePage+8191)/8192,256,0,stream>>>(primary,resident,firstTilePage,counts);
     rankKeys<<<zeno_cluster_device::TextureDemandSlots/256,256,0,stream>>>(importance,primary,resident,words*32u,firstTilePage,keysIn,counts);
     e=cub::DeviceRadixSort::SortKeysDescending(scratch,bytes,keysIn,keysOut,zeno_cluster_device::TextureDemandSlots,0,64,stream);
     if(e!=cudaSuccess)return e;
     rankClear<<<(words+255)/256,256,0,stream>>>(references,primary,resident,words,firstTilePage,counts);
-    rankSelect<<<zeno_cluster_device::TextureDemandSlots/256,256,0,stream>>>(references,keysOut,counts,capacity,pendingLimit,primary,words);
+    if(known && known->count<=PendingTileIds::Capacity && capacity<=64u)
+        rankPending<<<1,32,0,stream>>>(references,keysOut,counts,capacity,primary,words,*known);
+    else
+        rankSelect<<<zeno_cluster_device::TextureDemandSlots/256,256,0,stream>>>(references,keysOut,counts,capacity,pendingLimit,primary,words);
     return cudaGetLastError();
 }
 }

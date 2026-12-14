@@ -1,4 +1,6 @@
 #pragma once
+#include "PendingTileIds.h"
+namespace demandLoading { class Ticket; }
 #include <cuda.h>
 #include <functional>
 #include <cstdint>
@@ -15,6 +17,8 @@
 #endif
 
 namespace zeno { namespace cluster {
+ZENO_UPLOAD_API PendingStatus snapshotPendingTiles(void* owner,demandLoading::Ticket* const* tickets,
+    unsigned ticketCount,unsigned firstTile,unsigned pageLimit,PendingTileIds& ids);
 // Exported from DemandLoading so renderer admission and OTK workers share one
 // queue even when the SDK is a DLL. No CUDA host callback holds SDK locks.
 ZENO_UPLOAD_API void enqueueTextureUpload(CUstream stream, void* owner, unsigned int page, std::function<void()> publish, bool tile);

@@ -262,6 +262,8 @@ zeno_otk_request_dispatch_compat()
 zeno_otk_sync_events_compat()
 include(cmake/OtkTextureBudget.cmake)
 zeno_otk_texture_budget_compat()
+include(cmake/OtkPendingTiles.cmake)
+zeno_otk_pending_tiles_compat()
 # TextureInfo.cpp in this SDK includes EXRReader.h even with its EXR reader
 # disabled. Use the existing OpenEXR target for that header dependency.
 target_link_libraries(ImageSource PRIVATE OpenEXR::OpenEXR)

@@ -224,10 +224,15 @@ endif()
 if (ZENO_BUILD_EDITOR)
     message(STATUS "Building Zeno Editor")
     add_subdirectory(ui/zenoedit)
-    add_subdirectory(zenovis)
 endif()
 
 add_subdirectory(projects)
+
+# Alembic defines the bundled OpenEXR targets that OptiX DemandLoading
+# needs at configure time, including on the first build.
+if (ZENO_BUILD_EDITOR)
+    add_subdirectory(zenovis)
+endif()
 
 if (TARGET zenoedit AND TARGET zeno_cluster_bake)
     add_dependencies(zenoedit zeno_cluster_bake)

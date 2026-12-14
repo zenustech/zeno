@@ -1118,10 +1118,23 @@ void Materials::endPass(bool interactive,bool moving) {
         } else check(prioritizeTextureRequests(requests.referenceBits,p.launch.primaryReferences,requests.residenceBits,
             words,p.prioritizePrimary&&(p.textureBudget.pressured||p.completedFrames%4!=3),p.requestStream));
         if(p.launch.demandImportance && requests.requestedPages.capacity && p.prioritizePrimary && p.completedFrames%4!=3) {
+            // Accounting above remains authoritative. Only a complete identity
+            // snapshot may replace count compensation during bounded interactive work.
+            const auto outstanding=std::min(128u,p.pendingRequests);
+            PendingTileIds known{};
+            PendingStatus status=PendingStatus::Unsupported;
+            if(interactive && p.stagedUploads && p.boundedSubmissionWindow && !p.admissionUnknown &&
+               p.tickets.size()<=128 && requests.requestedPages.capacity<=64) {
+                demandLoading::Ticket* tickets[128];
+                for(size_t i=0;i<p.tickets.size();++i)tickets[i]=&p.tickets[i].ticket;
+                status=snapshotPendingTiles(p.loader.get(),tickets,unsigned(p.tickets.size()),
+                    p.loaderOptions.numPageTableEntries,p.loaderOptions.numPages,known);
+            }
             check(rankTextureRequests(requests.referenceBits,p.launch.primaryReferences,requests.residenceBits,words,
-                p.loaderOptions.numPageTableEntries,requests.requestedPages.capacity,128,p.launch.demandImportance,
+                p.loaderOptions.numPageTableEntries,requests.requestedPages.capacity,outstanding,p.launch.demandImportance,
                 static_cast<unsigned long long*>(p.rankIn.p),static_cast<unsigned long long*>(p.rankOut.p),
-                static_cast<uint32_t*>(p.rankCounts.p),p.rankScratch.p,p.rankScratchBytes,p.requestStream));
+                static_cast<uint32_t*>(p.rankCounts.p),p.rankScratch.p,p.rankScratchBytes,p.requestStream,
+                status==PendingStatus::Exact?&known:nullptr));
             if(p.hostUploadPriorities&&!p.uploadPrioritiesPending) {
                 check(cudaMemcpyAsync(p.hostUploadPriorities,p.rankOut.p,128*sizeof(uint64_t),cudaMemcpyDeviceToHost,p.requestStream));
                 check(cudaEventRecord(p.uploadPrioritiesReady,p.requestStream));p.uploadPrioritiesPending=true;

@@ -1,3 +1,4 @@
+#include "PendingTileIds.h"
 #include "BatchedTextureUpload.h"
 #include "ClusterProfiling.h"
 #include "TextureSyncEvent.h"
@@ -187,6 +188,9 @@ public:
         if(!worker.joinable())worker=std::thread([this]{run();});
         wake.notify_all();
     }
+    PendingStatus appendIds(void* owner,PendingTileSnapshot& out) {
+        return out.appendOwner(mutex,pending,owner);
+    }
     bool contains(void* owner,unsigned int page){std::lock_guard<std::mutex> lock(mutex);const auto i=pending.find(owner);return i!=pending.end()&&i->second.count(page);}
     unsigned int count(void* owner){std::lock_guard<std::mutex> lock(mutex);const auto i=pending.find(owner);return i==pending.end()?0u:unsigned(i->second.size());}
     void drain(void* owner){
@@ -257,6 +261,9 @@ CUresult copyTextureTile(const CUDA_MEMCPY2D* copy,CUstream stream){
     return cuMemcpy2DAsync(copy,stream);
 }
 bool batchedTextureTransferPending(void* owner,unsigned int page){return enabled()&&transfers().contains(owner,page);}
+PendingStatus appendTransferTiles(void* owner,PendingTileSnapshot& out) {
+    return enabled()?transfers().appendIds(owner,out):PendingStatus::Exact;
+}
 unsigned int pendingBatchedTextureTransfers(void* owner){return enabled()?transfers().count(owner):0;}
 void drainBatchedTextureTransfers(void* owner){if(enabled())transfers().drain(owner);}
 void releaseTextureMappingRecorder(){

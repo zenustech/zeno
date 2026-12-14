@@ -1,4 +1,5 @@
 #pragma once
+#include "PendingTileIds.h"
 #include <cuda_runtime_api.h>
 #include <OptiXToolkit/DemandLoading/DeviceContext.h>
 #include "TextureDelivery.h"
@@ -29,5 +30,5 @@ cudaError_t rankTextureRequests(unsigned int* references,const unsigned int* pri
     const unsigned int* resident,unsigned int words,unsigned int firstTilePage,unsigned int capacity,
     unsigned int pendingLimit,const zeno_cluster_device::TextureDemand* importance,
     unsigned long long* keysIn,unsigned long long* keysOut,unsigned int* counts,
-    void* scratch,size_t scratchBytes,cudaStream_t stream);
+    void* scratch,size_t scratchBytes,cudaStream_t stream,const PendingTileIds* known=nullptr);
 }

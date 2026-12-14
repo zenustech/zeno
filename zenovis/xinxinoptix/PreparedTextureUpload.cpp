@@ -261,6 +261,12 @@ public:
         if(!worker.joinable())worker=std::thread([this]{run();});
         wake.notify_all();return true;
     }
+    PendingStatus appendIds(PendingTileSnapshot& out) {
+        std::unique_lock<std::mutex> guard(mutex,std::try_to_lock);
+        if(!guard)return PendingStatus::Busy;
+        // pages retains active and deadline-returned jobs until submission bookkeeping.
+        return out.append(pages);
+    }
     bool contains(unsigned int page) {
         std::lock_guard<std::mutex> lock(mutex);return pages.count(page)!=0;
     }
@@ -316,6 +322,17 @@ std::shared_ptr<PreparedUploads> find(void* owner) {
     return it==registry.end()?nullptr:it->second;
 }
 } // namespace
+PendingStatus appendPreparedTiles(void* owner,PendingTileSnapshot& out) {
+    std::shared_ptr<PreparedUploads> queue;
+    {
+        std::unique_lock<std::mutex> lock(registryMutex,std::try_to_lock);
+        if(!lock)return PendingStatus::Busy;
+        const auto it=registry.find(owner);
+        if(it==registry.end())return PendingStatus::Unsupported;
+        queue=it->second;
+    }
+    return queue->appendIds(out);
+}
 void beforeTextureMapping(CUstream stream){if(activeMappingBudget)activeMappingBudget->before(stream);}
 void afterTextureMapping(CUstream stream){if(activeMappingBudget)activeMappingBudget->after(stream);}
 void configurePreparedTextureUploads(void* owner) {
