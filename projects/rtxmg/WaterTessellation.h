@@ -14,6 +14,7 @@ struct TessellationInput {
 struct TessellationStats {
     unsigned int clusters,minDepth,maxDepth,limited;
     float effectivePixels;
+    unsigned int cutChanged;
 };
 namespace tessellation {
 using zeno_water_device::Patch;
@@ -175,13 +176,18 @@ __global__ void select(const TessellationInput* inputs,Patch* workA,Patch* workB
             if(!threadIdx.x){nextCount=0;changes=0;}
             __syncthreads();
             for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x) {
-                const auto p=a[i];const bool refine=p.depth<MaxDepth && projected(s,p)>pixels;
+                auto p=a[i];
+                // A leaf accepted at this fixed threshold stays accepted at
+                // later levels. coarseEdges is scratch until balancing ends;
+                // avoid repeating its eight-corner projection at every level.
+                constexpr unsigned int accepted=1u<<31;
+                const bool refine=p.depth<MaxDepth && !(p.coarseEdges&accepted) && projected(s,p)>pixels;
                 const auto n=refine?4u:1u,j=atomicAdd(&nextCount,n);
                 if(j+n>s.capacity){atomicExch(&overflow,1u);continue;}
                 if(refine) {
                     atomicAdd(&changes,1u);
                     for(unsigned int k=0;k<4;++k)b[j+k]={p.x*2+(k&1),p.y*2+(k>>1),p.depth+1,0,surface};
-                } else b[j]=p;
+                } else {p.coarseEdges=accepted;b[j]=p;}
             }
             __syncthreads();
             if(__syncthreads_or(overflow!=0))break;
@@ -240,6 +246,29 @@ __global__ void select(const TessellationInput* inputs,Patch* workA,Patch* workB
     }
     // Even an extreme metric must leave a complete, bounded surface.
     if(!threadIdx.x){cut[0]={0,0,0,0,surface};statistics[surface]={1,0,0,1,pixels};}
+}
+// The selector's hash table indexes the final cut before compaction. Compare
+// exact keys and stitched-edge masks without depending on atomic emission order.
+__global__ void compare(const TessellationInput* inputs,const TessellationStats* stats,
+                        const Patch* cut,const Key* hashKeys,const unsigned int* hashValues,
+                        const Patch* previous,unsigned int previousCount,TessellationStats* total) {
+    const auto i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(previousCount!=total->clusters){if(!i)total->cutChanged=1;return;}
+    if(i>=previousCount)return;
+    const auto p=previous[i];const auto s=inputs[p.surface];
+    const auto* keys=hashKeys+s.hashOffset;const auto* values=hashValues+s.hashOffset;
+    const auto k=key(p.x,p.y,p.depth);const auto mask=s.hashSize-1;
+    // The extreme-budget fallback can emit a root without a hash table.
+    const Patch* current=nullptr;
+    if(stats[p.surface].clusters==1)current=cut+s.offset;
+    else {
+        auto slot=hash(k,mask);
+        while(keys[slot] && keys[slot]!=k)slot=(slot+1)&mask;
+        if(keys[slot]==k)current=cut+s.offset+values[slot];
+    }
+    if(!current || current->x!=p.x || current->y!=p.y || current->depth!=p.depth ||
+       current->surface!=p.surface || current->coarseEdges!=p.coarseEdges)
+        atomicExch(&total->cutChanged,1u);
 }
 __global__ void compact(const TessellationInput* inputs,unsigned int surfaces,const TessellationStats* stats,
                         const Patch* cut,Patch* output,TessellationStats* total) {

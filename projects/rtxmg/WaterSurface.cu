@@ -217,7 +217,7 @@ struct Runtime::Impl {
         Pinned<float> uploadTransforms;
         Pinned<TessellationStats> tessellationResult;
         Pinned<uint64_t> result;
-        Event done,read,auxiliary,begin{true},fftEnd{true},tessellationEnd{true},clasEnd{true},gasEnd{true};
+        Event done,read,auxiliary,selected,begin{true},fftEnd{true},tessellationEnd{true},clasEnd{true},gasEnd{true};
         bool wasRead=false,wasAuxiliary=false;
         uint32_t maxSbt=0;
         uint64_t topologyRevision=0;
@@ -248,6 +248,16 @@ struct Runtime::Impl {
     bool havePlan=false;
     int active=-1,pending=-1;
     uint64_t revision=0,topologyRevision=0,contentRevision=0;
+    struct Selection {
+        int bank=-1;
+        View view{};
+        uint32_t maxSbt=0;
+        size_t capacity=0;
+        uint64_t topologyRevision=0;
+        bool reuseTopology=false,canReuseCut=false,sbtChanged=false;
+        double submitMs=0;
+    } selection;
+    bool finishSelection(OptixDeviceContext,bool);
     Impl(){check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));}
     ~Impl(){
         if(stream)cudaStreamSynchronize(stream);
@@ -268,7 +278,6 @@ struct Runtime::Impl {
     void initializeTemplate(OptixDeviceContext ctx,uint32_t sbt) {
         if(templateReady && sbt<=templateSbtLimit)return;
         templateReady=false;
-        try {
         unsigned int limit=0;check(optixDeviceContextGetProperty(ctx,OPTIX_DEVICE_PROPERTY_LIMIT_MAX_STRUCTURED_GRID_RESOLUTION,&limit,sizeof(limit)));
         if(limit<GridSegments)throw std::runtime_error("The GPU does not support the required 8x8 structured cluster grid");
         templateUpload.reserve(1);auto& a=templateUpload.data[0];a={};a.dimensions[0]=GridSegments;a.dimensions[1]=GridSegments;
@@ -302,11 +311,6 @@ struct Runtime::Impl {
         templateClasStride=templateSizeResult.data[0];
         if(!templateClasStride || templateClasStride%128)throw std::runtime_error("Invalid water cluster template size");
         templateSbtLimit=sbt;templateReady=true;
-        } catch(...) {
-            // A failed size query must not retain a planned cut or reuse its
-            // pinned inputs before the submitted template work has drained.
-            cudaStreamSynchronize(stream);havePlan=false;throw;
-        }
     }
     void publish() {
         auto& b=banks[pending];
@@ -326,6 +330,86 @@ struct Runtime::Impl {
 };
 Runtime::Runtime():impl(std::make_unique<Impl>()){}
 Runtime::~Runtime()=default;
+bool Runtime::Impl::finishSelection(OptixDeviceContext ctx,bool wait) {
+    auto& p=*this;
+    const int next=p.selection.bank;auto& b=p.banks[next];
+    if(!p.selection.reuseTopology && p.selection.canReuseCut) {
+        const auto status=cudaEventQuery(b.selected.event);
+        if(status==cudaErrorNotReady && !wait)return false;
+        if(status==cudaErrorNotReady)check(cudaEventSynchronize(b.selected.event));else check(status);
+        if(p.selection.canReuseCut && !b.tessellationResult.data[0].cutChanged) {
+            // Compare complete sets, including stitched edges, rather than a
+            // hash or array order. Selection may emit the same cut in any order.
+            p.plannedView=p.selection.view;p.plannedSettings=b.settings;p.havePlan=true;
+            auto& front=p.banks[p.active].stats;const auto& selected=b.tessellationResult.data[0];
+            front.qualityLimited=selected.limited!=0;front.effectiveEdgePixels=selected.effectivePixels;
+            p.selection.bank=-1;return true;
+        }
+    }
+    const auto submitStart=Clock::now();
+    const std::lock_guard<std::recursive_mutex> submission(zeno::cluster::renderSubmissionMutex());
+    const auto& settings=b.settings;
+    const auto selectionCapacity=p.selection.capacity;
+    const auto maxSbt=p.selection.maxSbt;
+    const bool reuseTopology=p.selection.reuseTopology,sbtChanged=p.selection.sbtChanged;
+    // Animated or otherwise changed inputs must rebuild regardless of the cut.
+    // Keep their selection/fill/build chain entirely on the GPU, as before.
+    const unsigned fillClusters=reuseTopology?p.banks[p.active].stats.clusters:
+        p.selection.canReuseCut?b.tessellationResult.data[0].clusters:unsigned(selectionCapacity);
+    if(!fillClusters || fillClusters>selectionCapacity)throw std::runtime_error("Invalid GPU water selection count");
+    // A reused topology or a completed comparison already gives an exact
+    // count. Unknown GPU selections retain the full bound without a readback.
+    const size_t capacity=fillClusters;
+    const auto positionBytes=capacity*GridVertices*sizeof(float3);
+    // packField consumes the entire FFT output before fill, both on p.stream.
+    // The front and motion views read their own packed fields, never this
+    // intermediate. Small cuts can reuse it through the end of CLAS build.
+    auto& fftOutput=p.spectra.front()->transform;
+    if(positionBytes>fftOutput.bytes)p.positions.reserve(positionBytes,p.stream);
+    const auto positions=positionBytes<=fftOutput.bytes?fftOutput.p:p.positions.p;
+    b.arguments.reserve(capacity*sizeof(OptixClusterAccelBuildInputTemplatesArgs),p.stream);
+    b.clasHandles.reserve(capacity*sizeof(uint64_t),p.stream);b.gasHandle.reserve(sizeof(uint64_t),p.stream);
+    b.gasArgs.reserve(sizeof(OptixClusterAccelBuildInputClustersArgs),p.stream);
+    b.clas.reserve(capacity*p.templateClasStride,p.stream);
+    check(cudaMemcpyAsync(ptr<void>(b.surfaces.p),b.uploadSurfaces.data,settings.size()*sizeof(zeno_water_device::Surface),cudaMemcpyHostToDevice,p.stream));
+    fill<<<fillClusters,128,0,p.stream>>>(ptr<const zeno_water_device::Patch>(b.patches.p),ptr<const zeno_water_device::Surface>(b.surfaces.p),ptr<const TessellationStats>(b.tessellationTotal.p),
+        ptr<float3>(positions),ptr<const CUdeviceptr>(p.templateHandle.p),ptr<OptixClusterAccelBuildInputTemplatesArgs>(b.arguments.p),
+        b.clas.p,p.templateClasStride,ptr<CUdeviceptr>(b.clasHandles.p));
+    check(cudaGetLastError());
+    OptixClusterAccelBuildInput input{};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_CLUSTERS_FROM_TEMPLATES;
+    input.triangles.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;input.triangles.maxArgCount=uint32_t(capacity);input.triangles.vertexFormat=OPTIX_VERTEX_FORMAT_FLOAT3;
+    input.triangles.maxSbtIndexValue=maxSbt;input.triangles.maxUniqueSbtIndexCountPerArg=1;
+    input.triangles.maxTriangleCountPerArg=GridSegments*GridSegments*2;input.triangles.maxVertexCountPerArg=GridVertices;
+    if(capacity!=b.reservedClusters || sbtChanged) {
+        check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_EXPLICIT_DESTINATIONS,&input,&b.clasSizes));
+        OptixClusterAccelBuildInput allocationInput{};allocationInput.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;
+        allocationInput.clusters.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;allocationInput.clusters.maxArgCount=1;
+        allocationInput.clusters.maxTotalClusterCount=uint32_t(capacity);allocationInput.clusters.maxClusterCountPerArg=uint32_t(capacity);
+        check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_IMPLICIT_DESTINATIONS,&allocationInput,&b.gasSizes));
+        b.reservedClusters=capacity;
+    }
+    p.scratch.reserve(b.clasSizes.tempSizeInBytes,p.stream);
+    OptixClusterAccelBuildModeDesc desc{};desc.mode=OPTIX_CLUSTER_ACCEL_BUILD_MODE_EXPLICIT_DESTINATIONS;
+    desc.explicitDest.tempBuffer=p.scratch.p;desc.explicitDest.tempBufferSizeInBytes=p.scratch.bytes;
+    // OptiX permits the destination and output-handle arrays to alias. The
+    // vertex-fill kernel emits all destinations, including after bank growth.
+    desc.explicitDest.destAddressesBuffer=b.clasHandles.p;desc.explicitDest.outputHandlesBuffer=b.clasHandles.p;
+    check(optixClusterAccelBuild(ctx,p.stream,&desc,&input,b.arguments.p,b.tessellationTotal.p,0));
+    p.positions.release(p.stream);b.clasEnd.record(p.stream);
+    gasArguments<<<1,1,0,p.stream>>>(ptr<const TessellationStats>(b.tessellationTotal.p),b.clasHandles.p,ptr<OptixClusterAccelBuildInputClustersArgs>(b.gasArgs.p));
+    input={};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;input.clusters.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
+    input.clusters.maxArgCount=1;input.clusters.maxTotalClusterCount=uint32_t(capacity);input.clusters.maxClusterCountPerArg=uint32_t(capacity);
+    p.build(ctx,input,b.gasArgs.p,b.gas,b.gasHandle,&b.gasSizes);b.gasEnd.record(p.stream);
+    check(cudaMemcpyAsync(b.result.data,ptr<void>(b.gasHandle.p),sizeof(uint64_t),cudaMemcpyDeviceToHost,p.stream));
+    check(cudaMemcpyAsync(b.tessellationResult.data,ptr<void>(b.tessellationTotal.p),sizeof(TessellationStats),cudaMemcpyDeviceToHost,p.stream));b.done.record(p.stream);
+    b.stats={};b.stats.pending=true;b.stats.submitMs=p.selection.submitMs+elapsed(submitStart);
+    b.stats.reusedTopology=reuseTopology;b.stats.topologyRevision=p.selection.topologyRevision;p.pending=next;
+    b.topologyRevision=p.selection.topologyRevision;b.maxSbt=maxSbt;
+    p.topologyRevision=p.selection.topologyRevision;
+    p.plannedView=p.selection.view;p.plannedSettings=settings;p.havePlan=true;
+    p.selection.bank=-1;
+    return true;
+}
 bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Settings>& inputSettings,View view,bool interactive) {
     auto& p=*impl;bool changed=false;
     auto settings=inputSettings;
@@ -349,6 +433,8 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     // Publish a new binding together with its complete CLAS cut, even when the
     // largest SBT index stays the same (for example, swapping two materials).
     const bool blocking=!interactive || !sameBindings || p.banks[p.active].maxSbt!=maxSbt;
+    try {
+    if(p.selection.bank>=0 && !p.finishSelection(ctx,blocking))return changed;
     if(p.pending>=0) {
         auto status=cudaEventQuery(p.banks[p.pending].done.event);
         if(status==cudaErrorNotReady && !blocking)return false;
@@ -358,11 +444,11 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     const bool sameView=p.havePlan && p.plannedView.eye==view.eye && p.plannedView.projection==view.projection &&
         p.plannedView.right==view.right && p.plannedView.up==view.up && p.plannedView.front==view.front &&
         p.plannedView.tanX==view.tanX && p.plannedView.tanY==view.tanY;
-    if(sameView && p.plannedSettings==settings && p.banks[p.active].maxSbt==maxSbt)return changed;
+    if(p.active>=0 && sameView && p.plannedSettings==settings && p.banks[p.active].maxSbt==maxSbt)return changed;
     const bool reuseTopology=sameView && p.plannedSettings.size()==settings.size() &&
         std::equal(settings.begin(),settings.end(),p.plannedSettings.begin(),sameTopology);
-    if(!reuseTopology)++p.topologyRevision;
-    p.plannedView=view;p.plannedSettings=settings;p.havePlan=true;
+    const uint64_t candidateTopologyRevision=p.topologyRevision+(reuseTopology?0:1);
+    const bool canReuseCut=p.active>=0 && p.banks[p.active].settings==settings && p.banks[p.active].maxSbt==maxSbt;
     const auto submitStart=Clock::now();
     const std::lock_guard<std::recursive_mutex> submission(zeno::cluster::renderSubmissionMutex());
     const int next=p.active<0?0:1-p.active;auto& b=p.banks[next];
@@ -381,12 +467,14 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             p.spectra[i]=std::move(spectrum);++p.generations[i];
         }
     }
-    const bool sbtChanged=b.maxSbt!=maxSbt;b.settings=settings;b.maxSbt=maxSbt;
-    p.positions.reserve(capacity*GridVertices*sizeof(float3),p.stream);b.patches.reserve(capacity*sizeof(zeno_water_device::Patch),p.stream);
-    b.surfaces.reserve(settings.size()*sizeof(zeno_water_device::Surface),p.stream);b.arguments.reserve(capacity*sizeof(OptixClusterAccelBuildInputTemplatesArgs),p.stream);
-    b.clasHandles.reserve(capacity*sizeof(uint64_t),p.stream);b.gasHandle.reserve(sizeof(uint64_t),p.stream);b.gasArgs.reserve(sizeof(OptixClusterAccelBuildInputClustersArgs),p.stream);
+    const bool sbtChanged=b.maxSbt!=maxSbt;b.settings=settings;
+    b.patches.reserve(capacity*sizeof(zeno_water_device::Patch),p.stream);
+    b.surfaces.reserve(settings.size()*sizeof(zeno_water_device::Surface),p.stream);
     b.uploadSurfaces.reserve(settings.size());b.uploadTessellation.reserve(settings.size());b.tessellationResult.reserve(1);b.result.reserve(1);
     const bool selectTopology=!reuseTopology;
+    // Selection overwrites this bank's patches before a new build is committed.
+    // A later retry must not mistake them for the previous published topology.
+    if(selectTopology)b.topologyRevision=~uint64_t(0);
     size_t transformCount=0;
     for(const auto& s:settings)transformCount+=s.instanceTransforms.size();
     if(selectTopology && transformCount) {
@@ -457,44 +545,31 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             check(cudaMemcpyAsync(ptr<void>(b.tessellationTotal.p),ptr<const void>(source.tessellationTotal.p),sizeof(TessellationStats),cudaMemcpyDeviceToDevice,p.stream));
         }
     }
-    b.topologyRevision=p.topologyRevision;
-    b.clas.reserve(capacity*p.templateClasStride,p.stream);
-    b.tessellationEnd.record(p.stream);
-    check(cudaMemcpyAsync(ptr<void>(b.surfaces.p),b.uploadSurfaces.data,settings.size()*sizeof(zeno_water_device::Surface),cudaMemcpyHostToDevice,p.stream));
-    fill<<<fillClusters,128,0,p.stream>>>(ptr<const zeno_water_device::Patch>(b.patches.p),ptr<const zeno_water_device::Surface>(b.surfaces.p),ptr<const TessellationStats>(b.tessellationTotal.p),
-        ptr<float3>(p.positions.p),ptr<const CUdeviceptr>(p.templateHandle.p),ptr<OptixClusterAccelBuildInputTemplatesArgs>(b.arguments.p),
-        b.clas.p,p.templateClasStride,ptr<CUdeviceptr>(b.clasHandles.p));
-    check(cudaGetLastError());
-    OptixClusterAccelBuildInput input{};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_CLUSTERS_FROM_TEMPLATES;
-    input.triangles.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;input.triangles.maxArgCount=uint32_t(capacity);input.triangles.vertexFormat=OPTIX_VERTEX_FORMAT_FLOAT3;
-    input.triangles.maxSbtIndexValue=maxSbt;input.triangles.maxUniqueSbtIndexCountPerArg=1;
-    input.triangles.maxTriangleCountPerArg=GridSegments*GridSegments*2;input.triangles.maxVertexCountPerArg=GridVertices;
-    if(capacity>b.reservedClusters || sbtChanged) {
-        check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_EXPLICIT_DESTINATIONS,&input,&b.clasSizes));
-        OptixClusterAccelBuildInput allocationInput{};allocationInput.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;
-        allocationInput.clusters.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;allocationInput.clusters.maxArgCount=1;
-        allocationInput.clusters.maxTotalClusterCount=uint32_t(capacity);allocationInput.clusters.maxClusterCountPerArg=uint32_t(capacity);
-        check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_IMPLICIT_DESTINATIONS,&allocationInput,&b.gasSizes));
-        b.reservedClusters=capacity;
+    if(selectTopology && canReuseCut) {
+        const auto& source=p.banks[p.active];
+        tessellation::compare<<<(source.stats.clusters+255)/256,256,0,p.stream>>>(
+            ptr<const TessellationInput>(b.tessellationInputs.p),ptr<const TessellationStats>(b.tessellationStats.p),
+            ptr<const zeno_water_device::Patch>(p.workCut.p),ptr<const tessellation::Key>(p.hashKeys.p),
+            ptr<const unsigned int>(p.hashValues.p),ptr<const zeno_water_device::Patch>(source.patches.p),
+            source.stats.clusters,ptr<TessellationStats>(b.tessellationTotal.p));
     }
-    p.scratch.reserve(b.clasSizes.tempSizeInBytes,p.stream);
-    OptixClusterAccelBuildModeDesc desc{};desc.mode=OPTIX_CLUSTER_ACCEL_BUILD_MODE_EXPLICIT_DESTINATIONS;
-    desc.explicitDest.tempBuffer=p.scratch.p;desc.explicitDest.tempBufferSizeInBytes=p.scratch.bytes;
-    // OptiX permits the destination and output-handle arrays to alias. The
-    // vertex-fill kernel emits all destinations, including after bank growth.
-    desc.explicitDest.destAddressesBuffer=b.clasHandles.p;desc.explicitDest.outputHandlesBuffer=b.clasHandles.p;
-    check(optixClusterAccelBuild(ctx,p.stream,&desc,&input,b.arguments.p,b.tessellationTotal.p,0));
-    p.positions.release(p.stream);b.clasEnd.record(p.stream);
-    gasArguments<<<1,1,0,p.stream>>>(ptr<const TessellationStats>(b.tessellationTotal.p),b.clasHandles.p,ptr<OptixClusterAccelBuildInputClustersArgs>(b.gasArgs.p));
-    input={};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;input.clusters.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
-    input.clusters.maxArgCount=1;input.clusters.maxTotalClusterCount=uint32_t(capacity);input.clusters.maxClusterCountPerArg=uint32_t(capacity);
-    p.build(ctx,input,b.gasArgs.p,b.gas,b.gasHandle,&b.gasSizes);b.gasEnd.record(p.stream);
-    check(cudaMemcpyAsync(b.result.data,ptr<void>(b.gasHandle.p),sizeof(uint64_t),cudaMemcpyDeviceToHost,p.stream));
-    check(cudaMemcpyAsync(b.tessellationResult.data,ptr<void>(b.tessellationTotal.p),sizeof(TessellationStats),cudaMemcpyDeviceToHost,p.stream));b.done.record(p.stream);
-    b.stats={};b.stats.pending=true;b.stats.submitMs=elapsed(submitStart);
-    b.stats.reusedTopology=reuseTopology;b.stats.topologyRevision=p.topologyRevision;p.pending=next;
-    if(blocking){check(cudaEventSynchronize(b.done.event));p.publish();changed=true;}
+    b.tessellationEnd.record(p.stream);
+    if(selectTopology && canReuseCut) {
+        check(cudaMemcpyAsync(b.tessellationResult.data,ptr<void>(b.tessellationTotal.p),sizeof(TessellationStats),cudaMemcpyDeviceToHost,p.stream));
+        b.selected.record(p.stream);
+    }
+    check(cudaGetLastError());
+    p.selection={next,view,maxSbt,capacity,candidateTopologyRevision,reuseTopology,canReuseCut,sbtChanged,elapsed(submitStart)};
+    if(!p.finishSelection(ctx,blocking))return changed;
+    if(blocking && p.pending>=0){check(cudaEventSynchronize(b.done.event));p.publish();changed=true;}
     return changed;
+    } catch(...) {
+        // A failed submission owns no publication. Drain its uploads before
+        // allowing a retry to overwrite pinned inputs on the same bank.
+        cudaStreamSynchronize(p.stream);p.selection.bank=-1;
+        for(auto& bank:p.banks)for(auto& t:bank.fieldTimes)t=std::numeric_limits<float>::quiet_NaN();
+        throw;
+    }
 }
 void Runtime::rendered(cudaStream_t stream,bool auxiliary) {
     auto& p=*impl;if(p.active<0)return;auto& b=p.banks[p.active];
@@ -555,7 +630,7 @@ zeno_water_device::Launch Runtime::launch() const {
     return {ptr<const zeno_water_device::Surface>(b.surfaces.p),ptr<const zeno_water_device::Patch>(b.patches.p),uint32_t(b.settings.size()),b.stats.clusters};
 }
 Statistics Runtime::statistics() const {
-    const auto& p=*impl;Statistics s=p.active>=0?p.banks[p.active].stats:Statistics{};s.pending=p.pending>=0;
+    const auto& p=*impl;Statistics s=p.active>=0?p.banks[p.active].stats:Statistics{};s.pending=p.pending>=0 || p.selection.bank>=0;
     s.bytes=p.positions.bytes+p.scratch.bytes+p.templateData.bytes+p.templateHandle.bytes+p.templateArgs.bytes+p.templateClasSize.bytes+
         p.workA.bytes+p.workB.bytes+p.workCut.bytes+p.hashKeys.bytes+p.hashValues.bytes+p.split.bytes;
     for(const auto& b:p.banks) {
