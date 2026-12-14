@@ -21,7 +21,7 @@ enum VertexNormalEncoding : unsigned int { FloatNormal = 0, OctSnorm16 = 1, Rtxm
 enum ClusterInfo : unsigned int {
     TriangleMask = 0xffffu, NormalShift = 16, NormalMask = 3u << NormalShift,
     HasUV = 1u << 18, HasTangent = 1u << 19, AuthoredUV = 1u << 20,
-    UniformMaterial = 1u << 21
+    UniformMaterial = 1u << 21, NativeUV = 1u << 22, NativeTangent = 1u << 23
 };
 // Shared host/NVRTC layout; keep ClusterSmoke's standalone shader in sync.
 struct Cluster {
@@ -109,13 +109,37 @@ ZENO_CLUSTER_INLINE DecodedNormal readNormal(const void* vertex,VertexNormalEnco
     return {mul(x,inverse),mul(y,inverse),mul(z,inverse)};
 }
 ZENO_CLUSTER_INLINE DecodedNormal readNormal(const Cluster& c,unsigned int index) {return readNormal(normalVertex(c,index),normalEncoding(c));}
-ZENO_CLUSTER_INLINE unsigned int attributeStride(const Cluster& c) {return (c.info&HasUV?8u:0u)+(c.info&HasTangent?4u:0u);}
+ZENO_CLUSTER_INLINE unsigned int uvBytes(unsigned int info) {
+    return info&NativeUV ? 4u : info&HasUV ? 8u : 0u;
+}
+ZENO_CLUSTER_INLINE unsigned int attributeStride(unsigned int info) {
+    return uvBytes(info)+((info&HasTangent) && !(info&NativeTangent)?4u:0u);
+}
+ZENO_CLUSTER_INLINE unsigned int attributeStride(const Cluster& c) {return attributeStride(c.info);}
+ZENO_CLUSTER_INLINE const void* attributeVertex(const Cluster& c,unsigned int index) {
+    if (!c.attributes) return nullptr;
+    return static_cast<const unsigned char*>(c.attributes)+(c.info&NativeUV?16u:0u)+index*attributeStride(c);
+}
+ZENO_CLUSTER_INLINE float attributeUV(const void* vertex,const void* attributes,unsigned int info,unsigned int axis) {
+    if (!(info&HasUV) || !vertex) return 0.f;
+    if (!(info&NativeUV)) return static_cast<const float*>(vertex)[axis];
+    // Match the original shard reader's separate multiply and add even
+    // when compiling device code with fast math and contraction enabled.
+    const auto* transform=static_cast<const float*>(attributes);
+    const auto q=(*static_cast<const unsigned int*>(vertex)>>(16u*axis))&65535u;
+    return normalCodec::add(transform[axis],normalCodec::mul(float(q),transform[axis+2]));
+}
+ZENO_CLUSTER_INLINE unsigned int attributeTangent(const void* vertex,const void* normal,unsigned int info) {
+    const auto uvFlag=info&AuthoredUV?0x40000000u:0u;
+    if (info&NativeTangent) return uvFlag | 0x80000000u | (*static_cast<const unsigned int*>(normal)>>22);
+    if (!(info&HasTangent) || !vertex) return uvFlag;
+    return *reinterpret_cast<const unsigned int*>(static_cast<const unsigned char*>(vertex)+uvBytes(info));
+}
 ZENO_CLUSTER_INLINE ShadingVertex readAttribute(const Cluster& c,unsigned int index) {
-    ShadingVertex a{};a.tangent=c.info&AuthoredUV?0x40000000u:0u;
-    const auto stride=attributeStride(c);if(!stride || !c.attributes)return a;
-    const auto* v=static_cast<const unsigned char*>(c.attributes)+index*stride;
-    if(c.info&HasUV){const auto* uv=reinterpret_cast<const float*>(v);a.uv[0]=uv[0];a.uv[1]=uv[1];v+=8;}
-    if(c.info&HasTangent)a.tangent=*reinterpret_cast<const unsigned int*>(v);
+    ShadingVertex a{};
+    const auto* v=attributeVertex(c,index);
+    for(unsigned int k=0;k<2;++k)a.uv[k]=attributeUV(v,c.attributes,c.info,k);
+    a.tangent=attributeTangent(v,c.info&NativeTangent?normalVertex(c,index):nullptr,c.info);
     return a;
 }
 ZENO_CLUSTER_INLINE unsigned int materialSlot(const Cluster& c,unsigned int triangle) {return c.materials[c.info&UniformMaterial?0:triangle];}

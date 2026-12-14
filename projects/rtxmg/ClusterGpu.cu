@@ -53,16 +53,20 @@ __global__ void countWork(Traversal t) {
     const Placement placement = t.placements[p];
     const bool traversed =
         __shfl_sync(~0u, lane == 0 && (group.root || metric(group, placement, t) > t.error), 0) != 0;
-    if (lane == 0) {
-        if (traversed)
-            atomicOr(t.wanted + residentIndex, 1u);
+    if (!traversed) {
+        if (!lane) t.counts[w] = 0;
+        return;
     }
+    if (!lane) atomicOr(t.wanted + residentIndex, 1u);
     uint32_t total = 0;
     for (uint32_t part = 0; part < (group.count + 31) / 32; ++part) {
         uint32_t c = part * 32 + lane;
         bool selected = false;
-        if (traversed && c < group.count) {
-            const int32_t child = t.refined[group.refinedOffset + c];
+        if (c < group.count) {
+            // Work is generated only for resident groups. Descriptor and
+            // group patches precede traversal on the same build stream.
+            const auto slot = t.groupSlots[id];
+            const int32_t child = t.slotRefinement[slot + c];
             if (child < 0)
                 selected = true;
             else {
@@ -114,9 +118,11 @@ __global__ void finalizeRequests(Traversal t) {
 }
 __global__ void scatterWork(Traversal t) {
     uint32_t w = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x % 32;
-    if (w >= t.workCount)
+    // Empty intervals have no output, including nontraversed work whose
+    // mask was never written. The scan preserves counts until this kernel.
+    if (w >= t.workCount || !t.counts[w])
         return;
-    const Work work = t.work[w];
+    const Work& work = t.work[w];
     const auto group = t.groups[work.group];
     uint32_t offset = t.offsets[w];
     for (uint32_t part = 0; part < (group.count + 31) / 32; ++part) {
@@ -285,6 +291,25 @@ void patch(const DescriptorPatch *p, uint32_t n, zeno_cluster_device::Cluster *d
         patchGroups<<<(m + 127) / 128, 128, 0, s>>>(g, m, slots);
     check(cudaGetLastError());
 }
+// Source and destination spans start on 128-byte boundaries. A single
+// launch replaces one D2D submission per resident page under the render
+// submission lock. Copy the unaligned tail without touching padding.
+__global__ void copyShading(const ShadingCopy *pages) {
+    const auto page = pages[blockIdx.x];
+    const auto *src = reinterpret_cast<const uint4 *>(page.source);
+    auto *dst = reinterpret_cast<uint4 *>(page.destination);
+    const auto words = page.bytes / sizeof(uint4);
+    for (uint64_t i = threadIdx.x; i < words; i += blockDim.x)
+        dst[i] = src[i];
+    const auto tail = words * sizeof(uint4) + threadIdx.x;
+    if (tail < page.bytes)
+        reinterpret_cast<unsigned char *>(dst)[tail] = reinterpret_cast<const unsigned char *>(src)[tail];
+}
+void copyShadingPages(const ShadingCopy *pages, uint32_t count, cudaStream_t stream) {
+    if (!count) return;
+    copyShading<<<count, 128, 0, stream>>>(pages);
+    check(cudaGetLastError());
+}
 __global__ void pageDestinations(PageBuild *pages, uint32_t n, const uint32_t *sizes, uint64_t *dest,
                                  Result *result) {
     uint32_t p = blockIdx.x * blockDim.x + threadIdx.x;
@@ -324,11 +349,11 @@ void guardCount(const Result *result, uint32_t *count, uint32_t n, cudaStream_t 
     guardedCount<<<1, 1, 0, s>>>(result, count, n);
     check(cudaGetLastError());
 }
-__global__ void guardedGasSizeCount(const Result* cut,const Result* clas,uint32_t* count) {
-    *count=(cut->overflow&1) || cut->emptyPlacements || clas->overflow?0:cut->newGases;
+__global__ void guardedGasSizeCount(const Result* cut,const Result* clas,uint32_t* count,uint32_t maxReferences) {
+    *count=(cut->overflow&1) || cut->emptyPlacements || clas->overflow || cut->newReferences>maxReferences?0:cut->newGases;
 }
-void gasSizeCount(const Result* cut,const Result* clas,uint32_t* count,cudaStream_t stream) {
-    guardedGasSizeCount<<<1,1,0,stream>>>(cut,clas,count);check(cudaGetLastError());
+void gasSizeCount(const Result* cut,const Result* clas,uint32_t* count,uint32_t maxReferences,cudaStream_t stream) {
+    guardedGasSizeCount<<<1,1,0,stream>>>(cut,clas,count,maxReferences);check(cudaGetLastError());
 }
 __device__ uint64_t mix(uint64_t x) {
     x ^= x >> 30;

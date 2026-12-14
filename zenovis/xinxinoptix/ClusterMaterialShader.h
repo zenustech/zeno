@@ -12,12 +12,10 @@ __forceinline__ __device__ bool doubleSided(const Material& m) {
 }
 
 __forceinline__ __device__ float cornerUV(const Surface& s,int corner,int axis) {
-    return s.info&HasUV?static_cast<const float*>(s.a[corner])[axis]:0.f;
+    return attributeUV(s.a[corner],s.attributes,s.info,axis);
 }
 __forceinline__ __device__ unsigned int cornerTangent(const Surface& s,int corner) {
-    if(!(s.info&HasTangent))return s.info&AuthoredUV?0x40000000u:0u;
-    const auto* data=static_cast<const unsigned char*>(s.a[corner]);
-    return *reinterpret_cast<const unsigned int*>(data+(s.info&HasUV?8:0));
+    return attributeTangent(s.a[corner],s.vertices[corner],s.info);
 }
 __forceinline__ __device__ const Material* resolve(const Cluster& c,const PlacementMaterials*& placement) {
     const auto& launch=params.cluster_materials;
@@ -45,9 +43,9 @@ __forceinline__ __device__ bool surface(Surface& s,float footprint,const float3*
     float3 fetchedPositions[3];
     if(!hitVertices){optixGetTriangleVertexData(fetchedPositions);hitVertices=fetchedPositions;}
     s.info=c.info;
-    const auto stride=attributeStride(c);
+    s.attributes=c.attributes;
     for(int i=0;i<3;++i) {
-        s.a[i]=c.attributes?static_cast<const unsigned char*>(c.attributes)+index[i]*stride:nullptr;
+        s.a[i]=attributeVertex(c,index[i]);
         s.vertices[i]=normalVertex(c,index[i]);
         s.p[i]=transform(*s.placement,hitVertices[i],true);
     }

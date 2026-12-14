@@ -26,6 +26,12 @@ struct PageHeader {
     uint32_t magic, version, clusterCount, vertexCount;
     uint32_t indexBytes, encodedVertexBytes;
 };
+// Optional source words for runtime packing. Tools still see the ordinary
+// decoded attributes and the on-disk PageHeader / Cluster formats are unchanged.
+struct NativeAttributes {
+    float uvOriginScale[4]{};
+    uint32_t flags{};
+};
 struct Page {
     std::vector<Cluster> clusters;
     std::vector<Vertex> vertices;
@@ -36,6 +42,8 @@ struct Page {
     // native groups needing generated normals retain their float fallback.
     zeno_cluster_device::VertexNormalEncoding normalEncoding=zeno_cluster_device::FloatNormal;
     std::vector<uint32_t> packedNormals;
+    std::vector<NativeAttributes> nativeAttributes;
+    std::vector<uint32_t> packedUVs;
 };
 // Reader-owned scratch. Reusing it and Page capacities avoids large process-
 // heap allocation/free bursts on the asynchronous streaming path.

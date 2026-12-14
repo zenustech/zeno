@@ -218,6 +218,8 @@ Page readPage(const Geometry& geometry,uint32_t group,std::istream& stream){
 }
 void readPage(const Geometry& geometry,uint32_t group,std::istream& stream,Page& p,PageReadWorkspace& workspace){
     if(geometry.rtxmgShard){readRtxmgPage(geometry,group,stream,p,workspace.body);return;}
+    p.nativeAttributes.clear();
+    p.packedUVs.clear();
     const auto& meta = geometry.groups.at(group);
     stream.clear();
     stream.seekg(meta.offset);

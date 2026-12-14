@@ -20,6 +20,9 @@ struct ResidentShadingLayout {
         indexOffset=normalBytes;bytes=indexOffset+page.indices.size();
         if(materials && (page.attributes.size()!=page.vertices.size() || page.materials.size()*3!=page.indices.size()))
             throw std::runtime_error("Incomplete cluster shading attributes");
+        const bool native=!page.nativeAttributes.empty();
+        if(native && (page.nativeAttributes.size()!=page.clusters.size() || page.packedUVs.size()!=page.vertices.size()))
+            throw std::runtime_error("Incomplete native shading attributes");
         if(materials)bytes=(bytes+3)&~uint64_t(3);
         for(size_t c=0;c<page.clusters.size();++c) {
             const auto& source=page.clusters[c];auto& entry=clusters[c];
@@ -29,6 +32,28 @@ struct ResidentShadingLayout {
                 throw std::runtime_error("Invalid resident shading cluster range");
             entry.info=source.triangleCount|(uint32_t(page.normalEncoding)<<NormalShift);
             if(!materials)continue;
+            if(native) {
+                // Native tags are uniform per cluster. Use the original UV words
+                // only where the shared 16-byte decode transform saves space.
+                entry.info|=page.nativeAttributes[c].flags;
+                if(source.vertexCount<=4)entry.info&=~NativeUV;
+                if(entry.info&NativeUV) {
+                    // Fast-math device code can flush subnormals to zero.
+                    // A float of magnitude >= 2^-103 has spacing >= 2^-126,
+                    // so even cancellation after the multiply stays normal
+                    // or exactly zero. Keep decoded UVs for smaller inputs.
+                    for(float value:page.nativeAttributes[c].uvOriginScale) {
+                        uint32_t bits;
+                        std::memcpy(&bits,&value,sizeof(bits));
+                        const auto magnitude=bits&0x7fffffffu;
+                        if(magnitude && magnitude<((127u-103u)<<23))entry.info&=~NativeUV;
+                    }
+                }
+                if((entry.info&HasTangent) && page.normalEncoding==RtxmgOct11)entry.info|=NativeTangent;
+                entry.stride=attributeStride(entry.info);entry.attributes=bytes;
+                bytes+=(entry.info&NativeUV?16u:0u)+uint64_t(source.vertexCount)*entry.stride;
+                continue;
+            }
             bool uv=false,tangent=false,anyUV=false,allUV=true;
             for(uint32_t v=0;v<source.vertexCount;++v) {
                 const auto& a=page.attributes[source.vertexOffset+v];
@@ -62,12 +87,19 @@ struct ResidentShadingLayout {
         if(!materials)return;
         for(size_t c=0;c<page.clusters.size();++c) {
             const auto& source=page.clusters[c];const auto& entry=clusters[c];
-            if(entry.stride==sizeof(ShadingVertex))
-                std::memcpy(output.data()+entry.attributes,page.attributes.data()+source.vertexOffset,uint64_t(source.vertexCount)*sizeof(ShadingVertex));
-            else for(uint32_t v=0;v<source.vertexCount;++v) {
-                const auto& a=page.attributes[source.vertexOffset+v];auto* dest=output.data()+entry.attributes+uint64_t(v)*entry.stride;
-                if(entry.info&HasUV){std::memcpy(dest,a.uv,8);dest+=8;}
-                if(entry.info&HasTangent)std::memcpy(dest,&a.tangent,4);
+            auto* records=output.data()+entry.attributes;
+            if(entry.info&NativeUV) {
+                std::memcpy(records,page.nativeAttributes[c].uvOriginScale,16);records+=16;
+            }
+            if((entry.info&NativeUV) && entry.stride==4)
+                std::memcpy(records,page.packedUVs.data()+source.vertexOffset,size_t(source.vertexCount)*4);
+            else if(entry.stride==sizeof(ShadingVertex))
+                std::memcpy(records,page.attributes.data()+source.vertexOffset,size_t(source.vertexCount)*sizeof(ShadingVertex));
+            else if(entry.stride)for(uint32_t v=0;v<source.vertexCount;++v) {
+                const auto& a=page.attributes[source.vertexOffset+v];auto* dest=records+size_t(v)*entry.stride;
+                if(entry.info&NativeUV){std::memcpy(dest,&page.packedUVs[source.vertexOffset+v],4);dest+=4;}
+                else if(entry.info&HasUV){std::memcpy(dest,a.uv,8);dest+=8;}
+                if((entry.info&HasTangent)&&!(entry.info&NativeTangent))std::memcpy(dest,&a.tangent,4);
             }
             const auto count=entry.info&UniformMaterial?1:source.triangleCount;
             std::memcpy(output.data()+entry.materials,page.materials.data()+source.indexOffset/3,count*sizeof(uint16_t));

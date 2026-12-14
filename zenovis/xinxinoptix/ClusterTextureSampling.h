@@ -11,6 +11,7 @@ struct Surface {
     bool ahead=false;
 #endif
     float3 p[3];
+    const void* attributes;
     const void* a[3];
     const void* vertices[3];
     unsigned int info;

@@ -223,6 +223,8 @@ void readRtxmgPage(const Geometry &geometry,uint32_t id,std::istream &stream,Pag
     page.clusters.clear();page.vertices.clear();page.indices.clear();page.attributes.clear();page.materials.clear();
     page.normalEncoding=zeno_cluster_device::RtxmgOct11;page.packedNormals.clear();
     page.packedNormals.reserve(meta.vertices);
+    page.nativeAttributes.clear();page.nativeAttributes.reserve(count);
+    page.packedUVs.clear();page.packedUVs.reserve(meta.vertices);
     bool allNormals=true;
     page.clusters.reserve(count);page.attributes.reserve(meta.vertices);page.materials.reserve(meta.triangles);
     page.vertices.reserve(meta.vertices);
@@ -256,25 +258,35 @@ void readRtxmgPage(const Geometry &geometry,uint32_t id,std::istream &stream,Pag
             page.packedNormals.push_back(packedNormal);
             page.vertices.push_back(vertex);
         }
+        NativeAttributes source{};
         uint64_t uvOffset=vp+vertices*12+((attr&1)?vertices*4:0);
         if(attr&4) {
             if(attr&32)throw std::runtime_error("Unsupported compressed native UV encoding");
             uvOffset=(uvOffset+7)&~uint64_t(7);
             b.range(uvOffset,(encoding&1)?16+vertices*4:vertices*8);
+            source.flags |= zeno_cluster_device::HasUV | zeno_cluster_device::AuthoredUV;
+            if(encoding&1) {
+                source.flags |= zeno_cluster_device::NativeUV;
+                std::memcpy(source.uvOriginScale,b.data+uvOffset,sizeof(source.uvOriginScale));
+            }
         }
+        if(attr&2)source.flags|=zeno_cluster_device::HasTangent;
+        page.nativeAttributes.push_back(source);
         for(uint32_t v=0;v<vertices;++v) {
             zeno_cluster_device::ShadingVertex a{};
+            const uint32_t packed=(source.flags&zeno_cluster_device::NativeUV)?b.at<uint32_t>(uvOffset+16+v*4):0;
+            page.packedUVs.push_back(packed);
             if(attr&4) {
                 a.tangent=0x40000000u;
                 for(uint32_t k=0;k<2;++k) {
-                    const uint32_t q=(encoding&1)?(b.at<uint32_t>(uvOffset+16+v*4)>>(k*16))&65535:0;
-                    a.uv[k]=(encoding&1)?b.at<float>(uvOffset+k*4)+float(q)*b.at<float>(uvOffset+8+k*4):b.at<float>(uvOffset+v*8+k*4);
+                    const uint32_t q=(packed>>(k*16))&65535;
+                    a.uv[k]=(encoding&1)?source.uvOriginScale[k]+float(q)*source.uvOriginScale[k+2]:b.at<float>(uvOffset+v*8+k*4);
                     if(!std::isfinite(a.uv[k]))throw std::runtime_error("Invalid native UV");
                 }
             }
             if(attr&2) {
                 if(!(attr&1))throw std::runtime_error("Native tangent without normal");
-                a.tangent|=0x80000000u|(b.at<uint32_t>(vp+vertices*12+v*4)>>22);
+                a.tangent|=0x80000000u|(page.packedNormals[cluster.vertexOffset+v]>>22);
             }
             page.attributes.push_back(a);
         }

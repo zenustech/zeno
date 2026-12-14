@@ -5,12 +5,14 @@
 #include "ClusterAdaptiveLod.h"
 #include "ClusterGpu.h"
 #include "ClusterDispatch.h"
+#include "ClusterResidentIndex.h"
 #include "ClusterProfiling.h"
 #include "BackgroundEventWait.h"
 #include "DecodedGeometryCache.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -33,7 +35,8 @@ std::recursive_mutex &renderSubmissionMutex() {
 }
 namespace {
 using Clock = std::chrono::steady_clock;
-constexpr uint32_t ReadGroups=128;
+constexpr uint32_t ReadGroups=256;
+constexpr uint32_t PermanentReadGroups=128;
 bool primaryFeedbackEnabled() {
     static const bool enabled=[] {
         const auto* value=std::getenv("ZENO_CLAS_PRIMARY_FEEDBACK");
@@ -136,10 +139,24 @@ struct Buffer {
     bool reserve(uint64_t n, cudaStream_t stream) {
         if (bytes >= n)
             return false;
-        n = align(std::max(n, bytes + bytes / 2), 256);
+        const bool useOtk = zeno::gpu_memory::useOtkGeometryPool(zeno::gpu_memory::GeometryPoolKind::Baked);
+        if (dedicatedScratch && !useOtk) {
+            // This temporary storage has no published addresses or contents
+            // to preserve. Every reader and replacement is on buildStream.
+            // Bound large growth steps and let the allocator reuse old pages.
+            if (n >= (16ull << 20)) n = align(n, 16ull << 20);
+            else n = align(std::max(n, bytes + bytes / 2), 256);
+            if (p) {
+                check(cudaFreeAsync(ptr<void>(p), stream));
+                p = 0;
+                bytes = 0;
+            }
+        } else {
+            n = align(std::max(n, bytes + bytes / 2), 256);
+        }
         CUdeviceptr next{};
         auto allocationOwner = owner;
-        if (zeno::gpu_memory::useOtkGeometryPool(zeno::gpu_memory::GeometryPoolKind::Baked)) {
+        if (useOtk) {
             if (!allocationOwner) allocationOwner = zeno::gpu_memory::defaultOtkGeometryPool(stream, dedicatedScratch);
             next = allocationOwner->allocate(n, stream);
         } else {
@@ -157,7 +174,7 @@ struct Buffer {
     }
 };
 struct Arena {
-    uint64_t capacity{}, used{};
+    uint64_t capacity{}, used{}, submitted{};
     void *host{};
     Buffer device;
     ~Arena() {
@@ -182,9 +199,16 @@ struct Arena {
     template <class T> CUdeviceptr add(const std::vector<T> &v) {
         return add(v.data(), v.size() * sizeof(T));
     }
+    void reset() { used = submitted = 0; }
     void submit(cudaStream_t s) {
-        if (used)
-            check(cudaMemcpyAsync(ptr<void>(device.p), host, used, cudaMemcpyHostToDevice, s));
+        // The sizing and traversal phases append to the same fenced arena.
+        // Only appended bytes need a transfer. The device prefix can already
+        // contain results produced by the sizing pass.
+        if (used > submitted) {
+            check(cudaMemcpyAsync(ptr<void>(device.p + submitted), static_cast<char *>(host) + submitted,
+                                  used - submitted, cudaMemcpyHostToDevice, s));
+            submitted = used;
+        }
     }
 };
 // CPU suballocator over fixed GPU storage. Released spans are always fenced.
@@ -210,7 +234,7 @@ struct Pool {
         buffer.reserve(bytes, s);
         insert(0, bytes);
     }
-    bool fits(uint64_t bytes) const { return bySize.lower_bound(align(bytes)) != bySize.end(); }
+    bool fits(uint64_t bytes) const { return !bySize.empty() && bySize.rbegin()->first >= align(bytes); }
     uint64_t allocate(uint64_t bytes) {
         bytes = align(bytes);
         auto entry = bySize.lower_bound(bytes);
@@ -247,7 +271,7 @@ struct PoolChunk;
 struct Resident {
     PoolChunk *geometryChunk{},*clasChunk{};
     uint64_t geometryOffset{}, geometryBytes{}, clasOffset{}, clasBytes{};
-    uint32_t slot{}, count{}, children{}, wanted{1};
+    uint32_t slot{}, count{}, children{};
     bool permanent{}, retiring{}, ready{};
 };
 struct Prepared {
@@ -270,17 +294,13 @@ struct UploadWorkspace {
     std::vector<OptixClusterAccelBuildInputTrianglesArgs> args;
     std::vector<gpu::PageBuild> pages;
     std::vector<gpu::DescriptorPatch> descriptors;
+    std::vector<gpu::ShadingCopy> copies;
     std::vector<std::array<float,3>> positions;
     std::vector<uint8_t> shading;
 };
 struct UploadJob {
-    CUdeviceptr args{}, pages{}, descriptors{};
+    CUdeviceptr args{}, pages{}, descriptors{}, copies{};
     uint32_t clusters{}, pageCount{}, descriptorCount{}, triangles{}, vertices{};
-    struct Copy {
-        CUdeviceptr source, dest;
-        uint64_t bytes;
-    };
-    std::vector<Copy> copies;
     std::vector<uint32_t> ids;
 };
 // Resident groups and GAS batches keep stable addresses until their render
@@ -412,10 +432,11 @@ struct GasToken {
     uint32_t references{};
 };
 struct Scene {
-    Buffer work, counts, offsets, scan, slots, handles, ranges, wanted, result, requests;
-    Buffer args, gasHandles, instances, ias, scratch{true}, hashes, sortedHashes, ids, sortedIDs, canonical, same,
+    Buffer slots, ranges, wanted, result, requests;
+    Buffer args, gasHandles, instances, ias, hashes, sortedHashes, ids, sortedIDs, canonical, same,
         reuse, tokens, newTokens;
     Buffer gasSizes,gasDestinations,gasSizeArgCount;
+    OptixClusterAccelBuildInput gasSizingInput{};
     Event phaseDone, lastUse, uploadBegin{true}, uploadEnd{true}, clasBegin{true}, clasEnd{true},
         lodBegin{true}, lodEnd{true}, gasBegin{true}, gasEnd{true}, iasBegin{true}, iasEnd{true};
     Event gasUploadBegin{true}, gasUploadEnd{true};
@@ -522,11 +543,22 @@ struct Runtime::Impl {
     Buffer gasHandleTable;
     std::vector<GasToken> gasTokens;
     std::vector<uint32_t> freeGasTokens;
+    uint32_t peakNewReferences{};
     std::vector<uint64_t> placementLastBuilt;
     std::vector<bool> geometryHasLod;
-    Buffer groups, refined, geometries, placements, placementOrder, residentList, groupSlots, slotHandles,
+    Buffer groups, geometries, placements, placementOrder, residentList, groupSlots, slotHandles,
         descriptors, stamps, slotRefinement, primaryRequests;
     Buffer clasSizes, clasDest, clasScratch{true}, clasStatus, clasCount;
+    // Only one candidate is prepared at a time. Selection, CLAS, GAS and
+    // IAS builds are ordered on buildStream. Ray tracing and the next cut
+    // retain per-scene IAS, instances, slots, ranges and tokens, but never
+    // these temporary buffers or the input handle array after a build.
+    // Work and counts are consumed between page builds and GAS sizing.
+    // Offsets and handles survive until the later GAS arguments are formed.
+    static uint64_t selectionCountsOffset(uint64_t work) {
+        return align(work * sizeof(gpu::Work), 256);
+    }
+    Buffer selectionOffsets, selectionScan, renderHandles;
     Arena upload;
     Scene scenes[2];
     Buffer requestKeys,sortedRequestKeys,requestSortScratch;
@@ -538,6 +570,7 @@ struct Runtime::Impl {
     std::vector<std::pair<uint32_t, uint32_t>> slotOwners;
     OpaqueSlotPolicy opaqueShadowPolicy;
     std::map<uint32_t, Resident> residents;
+    ClusterResidentIndex residentIndex;
     std::vector<gpu::Request> requests;
     std::future<Batch> reading;
     const bool hostPageReuse=reuseHostPages();
@@ -709,7 +742,7 @@ struct Runtime::Impl {
                 decodedBytes += uint64_t(group.vertices) *
                     (sizeof(Vertex) + sizeof(uint32_t) + sizeof(zeno_cluster_device::ShadingVertex)) +
                     uint64_t(group.triangles) * (3 + sizeof(uint16_t)) + group.refined.size() * sizeof(Cluster);
-                if (requests.size() < ReadGroups && decodedBytes < (4u << 20)) continue;
+                if (requests.size() < PermanentReadGroups && decodedBytes < (4u << 20)) continue;
                 pending.push_back(std::async(decode, std::move(requests)));
                 requests.clear();
                 decodedBytes = 0;
@@ -739,13 +772,13 @@ struct Runtime::Impl {
         // not sit behind another scene's sizing/build/receipt work.
         check(cudaStreamCreateWithFlags(&buildStream,cudaStreamNonBlocking));
         // Retired chunks become reusable after their existing render fences.
-        // Keep one GAS bank warm (at most 2 GiB of free-cache target) so camera
-        // movement does not repeatedly return/reacquire its physical backing.
-        // This is lazy retention, not an eager allocation of that capacity.
+        // Cache recently freed chunks for the next build without pinning an
+        // entire GAS bank in addition to all live geometry and AS allocations.
         const uint64_t gasBankBytes=std::max<uint64_t>(1ull<<30,settings.geometryBytes/2);
-        residencyHeap.init(std::min<uint64_t>(gasBankBytes,2ull<<30),buildStream);
+        residencyHeap.init(256ull<<20,buildStream);
         geometryPool.init(settings.geometryBytes, buildStream,&residencyHeap);
         clasPool.init(settings.clasBytes, buildStream,&residencyHeap);
+        geometryPool.granularity=clasPool.granularity=8ull<<20;
         for (auto &pool : gasPools) {
             pool.init(gasBankBytes, buildStream,&residencyHeap);
             pool.granularity=16ull<<20;
@@ -845,7 +878,6 @@ struct Runtime::Impl {
             order.insert(order.end(), byGeometry[g].begin(), byGeometry[g].end());
         }
         initialUpload(groups, hostGroups);
-        initialUpload(refined, hostRefined);
         initialUpload(placements, placementHost);
         initialUpload(placementOrder, order);
         reserve(groupSlots, uint64_t(totalGroups) * sizeof(uint32_t));
@@ -872,7 +904,7 @@ struct Runtime::Impl {
         Batch batch;
         uint64_t stagingBytes=0;
         const auto flush = [&] {
-            upload.used = 0;
+            upload.reset();
             std::vector<gpu::GroupPatch> patches;
             auto job = stagePages(ctx, batch, true, patches);
             pendingGroupPatch = upload.add(patches);
@@ -932,7 +964,8 @@ struct Runtime::Impl {
         UploadWorkspace temporary;
         auto& workspace=hostPageReuse?uploadWorkspace:temporary;
         auto& args=workspace.args;auto& pages=workspace.pages;auto& descriptorPatches=workspace.descriptors;
-        args.clear();pages.clear();descriptorPatches.clear();
+        auto& copies=workspace.copies;
+        args.clear();pages.clear();descriptorPatches.clear();copies.clear();
         for (size_t pageIndex=0;pageIndex<batch.size();++pageIndex) {
             const auto& prepared=batch.pages[pageIndex];
             uint32_t id = prepared.id;
@@ -973,7 +1006,7 @@ struct Runtime::Impl {
             // completes. CLAS input positions never enter the resident pool.
             const auto positionData=upload.add(positions);
             shadingLayout.pack(page,settings.materials,shading);
-            job.copies.push_back({upload.add(shading),base,shading.size()});
+            copies.push_back({upload.add(shading),base,shading.size()});
             pages.push_back({uint32_t(args.size()), resident.count, 0, 0, resident.slot});
             for (uint32_t c = 0; c < resident.count; ++c) {
                 const auto &cluster = page.clusters[c];
@@ -1020,6 +1053,7 @@ struct Runtime::Impl {
         job.args = upload.add(args);
         job.pages = upload.add(pages);
         job.descriptors = upload.add(descriptorPatches);
+        job.copies = upload.add(copies);
         return job;
     }
     void checkClasStatus() {
@@ -1044,8 +1078,10 @@ struct Runtime::Impl {
             actual[i].output = resident.clasChunk->storage.buffer.p + resident.clasOffset;
         }
         if (admitted) {
-            for (uint32_t id : job.ids)
+            for (uint32_t id : job.ids) {
                 residents.at(id).ready = true;
+                residentIndex.admit(id, permanent);
+            }
             counters.loads += job.ids.size();
             allocationPressure = false;
             return true;
@@ -1069,9 +1105,7 @@ struct Runtime::Impl {
     }
     void submitPageSizes(OptixDeviceContext ctx, const UploadJob &job) {
         check(cudaMemsetAsync(ptr<void>(clasStatus.p), 0, sizeof(gpu::Result), buildStream));
-        for (const auto &c : job.copies)
-            check(cudaMemcpyAsync(ptr<void>(c.dest), ptr<void>(c.source), c.bytes, cudaMemcpyDeviceToDevice,
-                                  buildStream));
+        gpu::copyShadingPages(ptr<const gpu::ShadingCopy>(job.copies), job.pageCount, buildStream);
         const auto input = triangleInput(job.clusters, job.triangles, job.vertices);
         OptixAccelBufferSizes sizes{};
         check(optixClusterAccelComputeMemoryUsage(ctx, OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES, &input,
@@ -1163,18 +1197,17 @@ struct Runtime::Impl {
         r.done->record(0);
         retired.push_back(std::move(r));
     }
-    void chooseEvictions() {
+    void chooseEvictions(uint32_t minIdle, uint32_t limit) {
         // Remove leaves in a candidate cut before retiring their storage.
-        uint32_t count = 0;
-        for (auto &[id, resident] : residents) {
-            if (resident.permanent || resident.retiring || resident.children || resident.wanted)
-                continue;
+        residentIndex.retire(minIdle, limit, [&](uint32_t id) {
+            auto& resident = residents.at(id);
+            if (resident.permanent || resident.retiring || resident.children)
+                return false;
             resident.retiring = true;
             pendingRemoval.push_back(id);
             ++residencyVersion;
-            if (++count == 128)
-                break;
-        }
+            return true;
+        });
     }
     void startReading() {
         if (reading.valid() || requests.empty() || budgetBlocked)
@@ -1194,7 +1227,11 @@ struct Runtime::Impl {
         });
         readingIDs.clear();
         uint64_t bytes = 0;
-        const uint32_t limit = std::min(settings.loadsPerFrame, ReadGroups);
+        // Use a wider group batch for a stable view. The existing per-view
+        // setting and byte guard bound both cases, including tiny budgets.
+        const bool stationary = hasView && requestedCamera == lastCamera && requestedProjection == lastProjection &&
+                                requestedZoom == lastZoom && requestedInstanceViews == lastInstanceViews;
+        const uint32_t limit = std::min(settings.loadsPerFrame, stationary ? ReadGroups : 128u);
         const auto byteLimit=std::min<uint64_t>(16ull<<20,std::min(settings.geometryBytes,settings.clasBytes)/8);
         for (const auto &request : requests) {
             needed.clear();
@@ -1266,10 +1303,7 @@ struct Runtime::Impl {
         });
     }
     void layout(Scene &scene, std::vector<gpu::Range> &ranges) {
-        scene.residentIDs.clear();
-        for (const auto &[id, r] : residents)
-            if (!r.retiring && r.ready)
-                scene.residentIDs.push_back(id);
+        residentIndex.snapshot(scene.residentIDs);
         ranges.resize(asset.placements.size());
         uint64_t work = 0;
         size_t cursor = 0;
@@ -1288,13 +1322,14 @@ struct Runtime::Impl {
         if (work > std::numeric_limits<uint32_t>::max() / 32)
             throw std::runtime_error("CLAS resident dispatch capacity exceeded");
         scene.workCount = uint32_t(work);
-        reserve(scene.work, work * sizeof(gpu::Work));
-        reserve(scene.counts, (work + 1) * sizeof(uint32_t));
-        reserve(scene.offsets, (work + 1) * sizeof(uint32_t));
-        reserve(scene.scan,
+        const auto countBytes = (std::max<uint64_t>(work,placementHost.size()) + 1) * sizeof(uint32_t);
+        const auto selectionBytes = selectionCountsOffset(work) + countBytes;
+        reserve(clasScratch, selectionBytes);
+        reserve(selectionOffsets, countBytes);
+        reserve(selectionScan,
                 std::max(gpu::scanBytes(uint32_t(work + 1)), gpu::sortBytes(uint32_t(placementHost.size()))));
         reserve(scene.slots, uint64_t(capacity) * sizeof(uint32_t));
-        reserve(scene.handles, uint64_t(capacity) * sizeof(uint64_t));
+        reserve(renderHandles, uint64_t(capacity) * sizeof(uint64_t));
         reserve(scene.ranges, ranges.size() * sizeof(gpu::Range));
         reserve(scene.wanted, scene.residentIDs.size() * sizeof(uint32_t));
         reserve(scene.result, sizeof(gpu::Result));
@@ -1310,6 +1345,25 @@ struct Runtime::Impl {
         reserve(scene.reuse, placementHost.size() * 4);
         reserve(scene.tokens, placementHost.size() * 4);
         reserve(scene.newTokens, placementHost.size() * 4);
+    }
+    void submitGasSizes(OptixDeviceContext ctx, Scene& scene, CUdeviceptr argsCount) {
+        const auto& input=scene.gasSizingInput;
+        OptixAccelBufferSizes sizes{};
+        check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES,&input,&sizes));
+        reserve(clasScratch,sizes.tempSizeInBytes);
+        if(argsCount) {
+            gpu::gasArgs(ptr<const gpu::Range>(scene.ranges.p),uint32_t(placementHost.size()),ptr<const uint32_t>(scene.canonical.p),
+                ptr<const uint32_t>(selectionOffsets.p),ptr<const uint32_t>(scene.reuse.p),renderHandles.p,
+                ptr<OptixClusterAccelBuildInputClustersArgs>(scene.args.p),buildStream);
+            gpu::gasSizeCount(ptr<const gpu::Result>(scene.result.p),ptr<const gpu::Result>(clasStatus.p),
+                ptr<uint32_t>(argsCount),input.clusters.maxTotalClusterCount,buildStream);
+        }
+        OptixClusterAccelBuildModeDesc mode{};mode.mode=OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES;
+        mode.getSize.outputSizesBuffer=scene.gasSizes.p;
+        mode.getSize.tempBuffer=clasScratch.p;mode.getSize.tempBufferSizeInBytes=clasScratch.bytes;
+        check(optixClusterAccelBuild(ctx,buildStream,&mode,&input,scene.args.p,argsCount,0));
+        check(cudaMemcpyAsync(scene.gasSizeReceipt,ptr<void>(scene.gasSizes.p),
+            uint64_t(input.clusters.maxArgCount)*sizeof(uint32_t),cudaMemcpyDeviceToHost,buildStream));
     }
     void startTraversal(OptixDeviceContext ctx, Scene &scene) {
         auto &job = scene.uploadJob;
@@ -1347,7 +1401,7 @@ struct Runtime::Impl {
         }
         gpu::Traversal t{};
         t.groups = ptr<const gpu::Group>(groups.p);
-        t.refined = ptr<const int32_t>(refined.p);
+        t.slotRefinement = ptr<const int32_t>(slotRefinement.p);
         t.geometries = ptr<const gpu::Geometry>(geometries.p);
         t.geometryCount = uint32_t(geometryHost.size());
         t.placements = ptr<const gpu::Placement>(placements.p);
@@ -1358,12 +1412,14 @@ struct Runtime::Impl {
         t.descriptors = ptr<const zeno_cluster_device::Cluster>(descriptors.p);
         t.stamps = ptr<uint64_t>(stamps.p);
         t.stamp = stamp;
-        t.work = ptr<gpu::Work>(scene.work.p);
+        // Resolve the address here because submitPages can grow the scratch
+        // allocation. All its uses are ordered on buildStream.
+        t.work = ptr<gpu::Work>(clasScratch.p);
         t.workCount = scene.workCount;
-        t.counts = ptr<uint32_t>(scene.counts.p);
-        t.offsets = ptr<uint32_t>(scene.offsets.p);
+        t.counts = ptr<uint32_t>(clasScratch.p + selectionCountsOffset(scene.workCount));
+        t.offsets = ptr<uint32_t>(selectionOffsets.p);
         t.slots = ptr<uint32_t>(scene.slots.p);
-        t.renderHandles = ptr<uint64_t>(scene.handles.p);
+        t.renderHandles = ptr<uint64_t>(renderHandles.p);
         t.capacity = capacity;
         t.ranges = ptr<gpu::Range>(scene.ranges.p);
         t.placementCount = uint32_t(placementHost.size());
@@ -1394,11 +1450,11 @@ struct Runtime::Impl {
         t.feedbackEpoch=feedbackEpoch.load(std::memory_order_relaxed);
         t.error = error;
         scene.lodBegin.record(buildStream);
-        gpu::traverse(t, ptr<void>(scene.scan.p), scene.scan.bytes, buildStream);
+        gpu::traverse(t, ptr<void>(selectionScan.p), selectionScan.bytes, buildStream);
         gpu::canonicalize(t, ptr<uint64_t>(scene.hashes.p), ptr<uint64_t>(scene.sortedHashes.p),
                           ptr<uint32_t>(scene.ids.p), ptr<uint32_t>(scene.sortedIDs.p),
                           ptr<uint32_t>(scene.canonical.p), ptr<uint32_t>(scene.reuse.p),
-                          ptr<void>(scene.scan.p), scene.scan.bytes, buildStream);
+                          ptr<void>(selectionScan.p), selectionScan.bytes, buildStream);
         scene.lodEnd.record(buildStream);
         check(cudaMemcpyAsync(scene.receipt, ptr<void>(scene.result.p), sizeof(gpu::Result),
                               cudaMemcpyDeviceToHost, buildStream));
@@ -1419,24 +1475,14 @@ struct Runtime::Impl {
         reserve(scene.args,placementHost.size()*sizeof(OptixClusterAccelBuildInputClustersArgs));
         reserve(scene.gasSizes,placementHost.size()*sizeof(uint32_t));
         reserve(scene.gasSizeArgCount,sizeof(uint32_t));
-        OptixClusterAccelBuildInput input{};
+        // Keep the usual one-fence path. The device guard supplies zero
+        // Args if this cut needs more references than the previous peak.
+        auto& input=scene.gasSizingInput;
         input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;
         input.clusters.maxArgCount=uint32_t(placementHost.size());
-        input.clusters.maxTotalClusterCount=input.clusters.maxClusterCountPerArg=capacity;
-        OptixAccelBufferSizes sizes{};
-        check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES,&input,&sizes));
-        reserve(scene.scratch,sizes.tempSizeInBytes);
-        gpu::gasArgs(ptr<const gpu::Range>(scene.ranges.p),uint32_t(placementHost.size()),ptr<const uint32_t>(scene.canonical.p),
-            ptr<const uint32_t>(scene.offsets.p),ptr<const uint32_t>(scene.reuse.p),scene.handles.p,
-            ptr<OptixClusterAccelBuildInputClustersArgs>(scene.args.p),buildStream);
-        gpu::gasSizeCount(ptr<const gpu::Result>(scene.result.p),ptr<const gpu::Result>(clasStatus.p),ptr<uint32_t>(scene.gasSizeArgCount.p),buildStream);
-        OptixClusterAccelBuildModeDesc mode{};mode.mode=OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES;
-        mode.getSize.outputSizesBuffer=scene.gasSizes.p;
-        mode.getSize.tempBuffer=scene.scratch.p;mode.getSize.tempBufferSizeInBytes=scene.scratch.bytes;
-        check(optixClusterAccelBuild(ctx,buildStream,&mode,&input,scene.args.p,scene.gasSizeArgCount.p,0));
-        // Joins the existing selection receipt/fence, rather than adding a
-        // second CPU wait. Arguments retain their original GPU scan order.
-        check(cudaMemcpyAsync(scene.gasSizeReceipt,ptr<void>(scene.gasSizes.p),placementHost.size()*sizeof(uint32_t),cudaMemcpyDeviceToHost,buildStream));
+        input.clusters.maxTotalClusterCount=input.clusters.maxClusterCountPerArg=
+            std::min(capacity,std::max(peakNewReferences,input.clusters.maxArgCount));
+        submitGasSizes(ctx,scene,scene.gasSizeArgCount.p);
         scene.phaseDone.record(buildStream);
         scene.phase = Scene::Traversal;
         scene.error = error;
@@ -1459,7 +1505,7 @@ struct Runtime::Impl {
             scene.retiring = false;
         }
         const auto start = Clock::now();
-        upload.used = 0;
+        upload.reset();
         scene.patches.clear();
         for (uint32_t id : pendingRemoval)
             scene.patches.push_back({id, gpu::Invalid});
@@ -1535,6 +1581,22 @@ struct Runtime::Impl {
         reserve(scene.instances,uint64_t(count)*sizeof(OptixInstance));
         const auto retry=[&] {++counters.deferredUpdates;compactGasPool=true;traversedResidency=~0ull;return false;};
         if(freeGasTokens.size()<newCount)return retry();
+        const bool resize=newCount &&
+            scene.receipt->newReferences>scene.gasSizingInput.clusters.maxTotalClusterCount;
+        OptixClusterAccelBuildInput input{};
+        input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;
+        input.clusters.maxArgCount=newCount;
+        input.clusters.maxTotalClusterCount=scene.receipt->newReferences;
+        input.clusters.maxClusterCountPerArg=scene.receipt->newMaxPerGas;
+        if(resize) {
+            // The guarded query had zero Args. Size the same device list
+            // again with the exact limits used by the following build.
+            peakNewReferences=scene.receipt->newReferences;
+            scene.gasSizingInput=input;
+            SubmissionScope submission(counters);
+            submitGasSizes(ctx,scene,0);
+            scene.phaseDone.record(buildStream);
+        } else input=scene.gasSizingInput;
         std::vector<GasBuildItem> items;items.reserve(newCount);
         for(uint32_t p=0;p<count;++p)if(scene.canonicalReceipt[p]==p && scene.reuseReceipt[p]==gpu::Invalid) {
             uint32_t clusters=0,lifetime=0;
@@ -1546,19 +1608,15 @@ struct Runtime::Impl {
             items.push_back({p,clusters,lifetime,uint32_t(items.size())});
         }
         if(items.size()!=newCount)throw std::runtime_error("GPU/host new GAS count mismatch");
-        OptixClusterAccelBuildInput input{};
-        input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;
-        input.clusters.maxArgCount=count;
-        input.clusters.maxTotalClusterCount=capacity;
-        input.clusters.maxClusterCountPerArg=capacity;
         const auto mode=OPTIX_CLUSTER_ACCEL_BUILD_MODE_EXPLICIT_DESTINATIONS;
         OptixAccelBufferSizes sizes{};
         std::vector<std::shared_ptr<GasBatch>> allocations(newCount);
         std::vector<uint64_t> destinations;
         if(newCount) {
             check(optixClusterAccelComputeMemoryUsage(ctx,mode,&input,&sizes));
-            reserve(scene.scratch,sizes.tempSizeInBytes);
+            reserve(clasScratch,sizes.tempSizeInBytes);
             const auto spans=gasBuildSpans(items);
+            if(resize)scene.phaseDone.wait();
             uint64_t references=0,bytes=0;
             for(const auto& item:items) {
                 references+=item.clusters;
@@ -1610,7 +1668,7 @@ struct Runtime::Impl {
         for(auto token:scene.usedTokens)++gasTokens[token].references;
         // Old and new scene references retain exactly the same lastUse fence
         // protocol; changing the allocation granularity never bypasses it.
-        upload.used=0;
+        upload.reset();
         const auto tokenData=upload.add(tokens),newData=upload.add(newTokens);
         const auto destinationData=newCount?upload.add(destinations):0;
         scene.gasUploadBegin.record(uploadStream);upload.submit(uploadStream);scene.gasUploadEnd.record(uploadStream);
@@ -1624,10 +1682,10 @@ struct Runtime::Impl {
             CUdeviceptr argsCount=0;
             check(cudaMemcpyAsync(ptr<void>(scene.gasDestinations.p),ptr<void>(destinationData),destinations.size()*sizeof(uint64_t),cudaMemcpyDeviceToDevice,buildStream));
             desc.explicitDest.destAddressesBuffer=scene.gasDestinations.p;
-            desc.explicitDest.tempBuffer=scene.scratch.p;desc.explicitDest.tempBufferSizeInBytes=scene.scratch.bytes;
+            desc.explicitDest.tempBuffer=clasScratch.p;desc.explicitDest.tempBufferSizeInBytes=clasScratch.bytes;
             desc.explicitDest.outputHandlesBuffer=scene.gasHandles.p;
 
-            argsCount=scene.gasSizeArgCount.p;
+            if(!resize)argsCount=scene.gasSizeArgCount.p;
             check(optixClusterAccelBuild(ctx,buildStream,&desc,&input,scene.args.p,argsCount,0));
 
             gpu::publishGasHandles(newCount,ptr<const uint64_t>(scene.gasHandles.p),ptr<const uint32_t>(scene.newTokens.p),ptr<uint64_t>(gasHandleTable.p),buildStream);
@@ -1637,9 +1695,9 @@ struct Runtime::Impl {
         OptixBuildInput in{};in.type=OPTIX_BUILD_INPUT_TYPE_INSTANCES;in.instanceArray.instances=scene.instances.p;in.instanceArray.numInstances=count;
         OptixAccelBuildOptions options{};options.buildFlags=OPTIX_BUILD_FLAG_PREFER_FAST_BUILD;options.operation=OPTIX_BUILD_OPERATION_BUILD;
         check(optixAccelComputeMemoryUsage(ctx,&options,&in,1,&sizes));
-        reserve(scene.ias,sizes.outputSizeInBytes);reserve(scene.scratch,sizes.tempSizeInBytes);
+        reserve(scene.ias,sizes.outputSizeInBytes);reserve(clasScratch,sizes.tempSizeInBytes);
         scene.iasBegin.record(buildStream);
-        check(optixAccelBuild(ctx,buildStream,&options,&in,1,scene.scratch.p,scene.scratch.bytes,scene.ias.p,scene.ias.bytes,&scene.traversable,nullptr,0));
+        check(optixAccelBuild(ctx,buildStream,&options,&in,1,clasScratch.p,clasScratch.bytes,scene.ias.p,scene.ias.bytes,&scene.traversable,nullptr,0));
         scene.iasEnd.record(buildStream);scene.phaseDone.record(buildStream);scene.phase=Scene::Build;
         for(const auto& item:items)placementLastBuilt[item.placement]=counters.sceneVersion;
         counters.gasBuilds+=newCount;++counters.iasBuilds;counters.accelerationMs+=elapsed(start);return true;
@@ -1725,18 +1783,7 @@ struct Runtime::Impl {
             }
             requests.assign(scene.requestReceipt,
                             scene.requestReceipt + std::min(result.requests, gpu::MaxRequests));
-            size_t flag = 0;
-            unusedGroups = refinableGroups = 0;
-            for (auto &[id, resident] : residents)
-                if (flag < scene.residentIDs.size() && id == scene.residentIDs[flag]) {
-                    resident.wanted = scene.wantedReceipt[flag++] & 1;
-                    if (!resident.permanent && !resident.retiring) {
-                        if (resident.wanted) ++refinableGroups;
-                        else ++unusedGroups;
-                    }
-                }
-            if (flag != scene.residentIDs.size())
-                throw std::runtime_error("CLAS residency receipt lost its owner");
+            residentIndex.observe(scene.residentIDs, scene.wantedReceipt, unusedGroups, refinableGroups);
             // A rejected fixed-quality load waits for a view/control change or
             // reclaimed storage. Do not repeatedly decode an unadmittable page.
             if (!lodControl.adaptive && allocationPressure) budgetBlocked = true;
@@ -1845,7 +1892,13 @@ struct Runtime::Impl {
             return changed;
         const float load = pressureLoad();
         if (allocationPressure || load > (error > requestedError ? .70f : .85f))
-            chooseEvictions();
+            chooseEvictions(1, ReadGroups);
+        else if (!blocking && unusedGroups && load > .55f)
+            // Allow brief return motion without reloading. Only retire leaves
+            // absent from 32 successive cuts, and never trigger a walk just
+            // to age a settled image. Urgent pressure can still retire a
+            // leaf immediately, at the original occupancy threshold.
+            chooseEvictions(32, ReadGroups);
         const bool reclaiming = !pendingRemoval.empty() || !retired.empty();
         const auto now = Clock::now();
         const double seconds = !blocking && policyTime != Clock::time_point{} ?

@@ -46,6 +46,10 @@ struct DescriptorPatch {
 struct GroupPatch {
     uint32_t group, slot;
 };
+struct ShadingCopy {
+    CUdeviceptr source, destination;
+    uint64_t bytes;
+};
 struct PageBuild {
     uint32_t first, count;
     CUdeviceptr output;
@@ -54,7 +58,7 @@ struct PageBuild {
 };
 struct Traversal {
     const Group *groups;
-    const int32_t *refined;
+    const int32_t *slotRefinement;
     const Geometry *geometries;
     uint32_t geometryCount;
     const Placement *placements;
@@ -100,10 +104,11 @@ void canonicalize(const Traversal &, uint64_t *, uint64_t *, uint32_t *, uint32_
                   void *, size_t, cudaStream_t);
 void patch(const DescriptorPatch *, uint32_t, zeno_cluster_device::Cluster *, int32_t *, const GroupPatch *, uint32_t,
            uint32_t *, cudaStream_t);
+void copyShadingPages(const ShadingCopy *, uint32_t, cudaStream_t);
 void destinations(PageBuild *, uint32_t, const uint32_t *, uint64_t *, Result *, cudaStream_t);
 void scatterHandles(const PageBuild *, uint32_t, const uint64_t *, uint64_t *, cudaStream_t);
 void guardCount(const Result *, uint32_t *, uint32_t, cudaStream_t);
-void gasSizeCount(const Result *,const Result *,uint32_t *,cudaStream_t);
+void gasSizeCount(const Result *,const Result *,uint32_t *,uint32_t maxReferences,cudaStream_t);
 void gasArgs(const Range *, uint32_t, const uint32_t *, const uint32_t *, const uint32_t *, CUdeviceptr,
              OptixClusterAccelBuildInputClustersArgs *, cudaStream_t);
 void instances(const Placement *, uint32_t, const uint64_t *, const uint32_t *, OptixInstance *,
