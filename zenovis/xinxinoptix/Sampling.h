@@ -208,8 +208,7 @@ inline float BilinearPDF(const float2& p, const float4& v) {
 }
 
 inline float FMA(float a, float b, float c) {
-    //return fma(a, b, c); 
-    return a * b + c;
+    return fmaf(a, b, c);
 }
 
 template <typename Ta, typename Tb, typename Tc, typename Td>

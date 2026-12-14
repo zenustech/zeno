@@ -22,6 +22,139 @@ struct TriangleShape {
     uint32_t coordsBufferOffset;
     uint32_t normalBufferOffset;
 
+    int planeMajorAxis() const {
+        const float3 a=make_float3(fabsf(faceNormal.x),fabsf(faceNormal.y),fabsf(faceNormal.z));
+        return a.x>=a.y && a.x>=a.z ? 0 : (a.y>=a.z ? 1 : 2);
+    }
+
+    static float planeAdd(float a,float b) {
+#ifdef __CUDA_ARCH__
+        return __fadd_rn(a,b);
+#else
+        return a+b;
+#endif
+    }
+
+    static float2 planeSum(float a,float b) {
+        const float s=planeAdd(a,b), v=planeAdd(s,-a);
+        return make_float2(s,planeAdd(planeAdd(a,-planeAdd(s,-v)),planeAdd(b,-v)));
+    }
+
+    static float2 planeSum(float2 a,float2 b) {
+        const float2 s=planeSum(a.x,b.x);
+        return planeSum(s.x,planeAdd(planeAdd(s.y,a.y),b.y));
+    }
+
+    static float2 planeProduct(float2 a,float2 b) {
+#ifdef __CUDA_ARCH__
+        const float p=__fmul_rn(a.x,b.x);
+#else
+        const float p=a.x*b.x;
+#endif
+        float e=fmaf(a.x,b.x,-p);
+        e=fmaf(a.x,b.y,e);e=fmaf(a.y,b.x,e);e=fmaf(a.y,b.y,e);
+        return planeSum(p,e);
+    }
+
+    void volumePlaneNormal(float2 n[3]) const {
+        float2 a[3],b[3];
+        for (int i=0;i<3;++i) {
+            a[i]=planeSum((&p1.x)[i],-(&p0.x)[i]);
+            b[i]=planeSum((&p2.x)[i],-(&p0.x)[i]);
+        }
+        for (int i=0;i<3;++i) {
+            const int j=(i+1)%3,k=(i+2)%3;
+            const float2 opposite=planeProduct(a[k],b[j]);
+            n[i]=planeSum(planeProduct(a[j],b[k]),make_float2(-opposite.x,-opposite.y));
+        }
+        // A common scale cancels in -height/slope. Do not normalize: it would
+        // introduce another rounding error into this very sensitive plane.
+        const float orientation=copysignf(1.0f,dot(make_float3(n[0].x,n[1].x,n[2].x),faceNormal));
+        for (int i=0;i<3;++i) { n[i].x*=orientation;n[i].y*=orientation; }
+    }
+
+    // Float pairs retain rounding residuals through the cross product and
+    // n . (cameraEye + cameraPoint - p0). Neither the rounded centroid nor a
+    // rounded world-space point is used to decide the ray's emitting side.
+    // Explicit rounding keeps this compensation intact under fast-math.
+    float planeDot(const float2 n[3],const float3& v,const float3& cameraEye,bool point) const {
+        const float* value=&v.x;
+        const float* eye=&cameraEye.x;
+        const float* anchor=&p0.x;
+        float2 result=make_float2(0);
+        for (int i=0;i<3;++i) {
+            const float2 delta=point ? planeSum(planeSum(eye[i],-anchor[i]),make_float2(value[i],0)) : make_float2(value[i],0);
+            result=planeSum(result,planeProduct(n[i],delta));
+        }
+        return planeAdd(result.x,result.y);
+    }
+
+    static float3 planeAccumulate(float3 a,float b) {
+        const float2 s=planeSum(a.x,b),t=planeSum(a.y,s.y),u=planeSum(a.z,t.y);
+        const float2 v=planeSum(s.x,t.x),w=planeSum(v.y,u.x),r=planeSum(v.x,w.x);
+        const float2 lo=planeSum(r.y,planeAdd(w.y,u.y));
+        return make_float3(r.x,lo.x,lo.y);
+    }
+
+    static float3 planeAccumulateProduct(float3 a,float b,float c) {
+#ifdef __CUDA_ARCH__
+        const float p=__fmul_rn(b,c);
+#else
+        const float p=b*c;
+#endif
+        return planeAccumulate(planeAccumulate(a,p),fmaf(b,c,-p));
+    }
+
+    void volumePlaneRay(const float3& origin,const float3& direction,const float3& cameraEye,
+                        float& height,float& slope) const {
+        float2 n[3];volumePlaneNormal(n);
+        height=planeDot(n,origin,cameraEye,true);
+        slope=planeDot(n,direction,make_float3(0),false);
+        float heightScale=0,slopeScale=0;
+        for (int i=0;i<3;++i) {
+            heightScale+=fabsf(n[i].x)*(fabsf((&cameraEye.x)[i]-(&p0.x)[i])+fabsf((&origin.x)[i]));
+            slopeScale+=fabsf(n[i].x*(&direction.x)[i]);
+        }
+        // Extremely close/grazing rays need another residual component. Most
+        // rays use the pair calculation above; this is still entirely float.
+        if (fabsf(height)>1.e-8f*heightScale && fabsf(slope)>1.e-8f*slopeScale) return;
+        float2 a[3],b[3];float3 delta[3];
+        for (int i=0;i<3;++i) {
+            a[i]=planeSum((&p1.x)[i],-(&p0.x)[i]);b[i]=planeSum((&p2.x)[i],-(&p0.x)[i]);
+            delta[i]=planeAccumulate(planeAccumulate(make_float3((&cameraEye.x)[i],0,0),-(&p0.x)[i]),(&origin.x)[i]);
+        }
+        float3 h=make_float3(0),s=make_float3(0);
+        for (int i=0;i<3;++i) {
+            const int j=(i+1)%3,k=(i+2)%3;
+            float3 normal=make_float3(0);
+            for (int x=0;x<2;++x) for (int y=0;y<2;++y) {
+                normal=planeAccumulateProduct(normal,(&a[j].x)[x],(&b[k].x)[y]);
+                normal=planeAccumulateProduct(normal,-(&a[k].x)[x],(&b[j].x)[y]);
+            }
+            for (int x=0;x<3;++x) {
+                h=planeAccumulateProduct(h,(&normal.x)[x],delta[i].x);
+                h=planeAccumulateProduct(h,(&normal.x)[x],delta[i].y);
+                h=planeAccumulateProduct(h,(&normal.x)[x],delta[i].z);
+                s=planeAccumulateProduct(s,(&normal.x)[x],(&direction.x)[i]);
+            }
+        }
+        const float orientation=copysignf(1.0f,dot(make_float3(n[0].x,n[1].x,n[2].x),cross(p1-p0,p2-p0)));
+        height=orientation*planeAdd(planeAdd(h.x,h.y),h.z);
+        slope=orientation*planeAdd(planeAdd(s.x,s.y),s.z);
+    }
+
+    bool clipVolumeRay(const float3& origin,const float3& direction,
+                       const float3& cameraEye,float side,float& t0,float& t1) const {
+        float height, slope;
+        volumePlaneRay(origin,direction,cameraEye,height,slope);
+        height*=side; slope*=side;
+        if (slope==0) return height>=0 && t1>t0;
+        const float crossing=-height/slope;
+        if (slope>0) t0=fmaxf(t0,crossing);
+        else t1=fminf(t1,crossing);
+        return t1>t0;
+    }
+
     inline float areaPDF() {
         return 1.0f / area;
     }
@@ -91,19 +224,24 @@ struct TriangleShape {
         float gamma = pbrt::AngleBetween(n_ca, -n_bc);
 
         // Uniformly sample triangle area $A$ to compute $A'$
-        float A_pi = alpha + beta + gamma; // area + pi
-        float Ap_pi = pbrt::Lerp(uu.x, M_PIf, A_pi);
+        // The spherical excess alpha+beta+gamma-pi catastrophically cancels
+        // for small projected triangles. Use the determinant/atan2 area, and
+        // never add a tiny sampled area to pi before evaluating trigonometry.
+        const float A = SphericalTriangleArea(a,b,c);
+        const float Ap = uu.x*A;
         if (pdf) {
-            float A = A_pi - M_PIf;
             *pdf = (A <= 0) ? 0 : 1 / A;
         }
+        if (!(A>0)) return {};
 
         // Find $\cos\beta'$ for point along _b_ for sampled area
         float cosAlpha = cosf(alpha), sinAlpha = sinf(alpha);
-        float sinPhi   = sinf(Ap_pi) * cosAlpha - cosf(Ap_pi) * sinAlpha;
-        float cosPhi   = cosf(Ap_pi) * cosAlpha + sinf(Ap_pi) * sinAlpha;
-        float k1 = cosPhi + cosAlpha;
-        float k2 = sinPhi - sinAlpha * dot(a, b) /* cos c */;
+        const float sinAp=sinf(Ap), cosAp=cosf(Ap);
+        const float oneMinusCosAp=2*pbrt::Sqr(sinf(.5f*Ap));
+        float sinPhi = sinAlpha*cosAp-cosAlpha*sinAp;
+        float cosPhi = -cosAlpha*cosAp-sinAlpha*sinAp;
+        float k1 = cosAlpha*oneMinusCosAp-sinAlpha*sinAp;
+        float k2 = sinAlpha*(.5f*lengthSquared(a-b)-oneMinusCosAp)-cosAlpha*sinAp;
         float cosBp = (k2 + (pbrt::DifferenceOfProducts(k2, cosPhi, k1, sinPhi)) * cosAlpha) /
                     ((pbrt::SumOfProducts(k2, sinPhi, k1, cosPhi)) * sinAlpha);
         // Happens if the triangle basically covers the entire hemisphere.
@@ -117,8 +255,9 @@ struct TriangleShape {
         Vector3f cp = cosBp * a + sinBp * normalize(pbrt::GramSchmidt(c, a));
 
         // Compute sampled spherical triangle direction and return barycentrics
-        float cosTheta = 1 - uu.y * (1 - dot(cp, b));
-        float sinTheta = pbrt::SafeSqrt(1 - pbrt::Sqr(cosTheta));
+        const float height=uu.y*.5f*lengthSquared(cp-b);
+        float cosTheta = 1-height;
+        float sinTheta = pbrt::SafeSqrt(height*(2-height));
         Vector3f w = cosTheta * b + sinTheta * normalize(pbrt::GramSchmidt(cp, b));
 
         // Find barycentric coordinates for sampled direction _w_
@@ -141,13 +280,15 @@ struct TriangleShape {
         b1 = clamp(b1, 0.0f, 1.0f);
         b2 = clamp(b2, 0.0f, 1.0f);
         if (b1 + b2 > 1) {
-            b1 /= b1 + b2;
-            b2 /= b1 + b2;
+            const float sum = b1 + b2;
+            b1 /= sum;
+            b2 /= sum;
         }
         return {float(1 - b1 - b2), float(b1), float(b2)};
     }
 
-    inline float SphericalTriangleArea(const float3& a, const float3& b, const float3& c) {
+    template<class V>
+    inline float SphericalTriangleArea(const V& a, const V& b, const V& c) {
         return fabsf(2 * atan2f(dot(a, cross(b, c)), 1 + dot(a, b) + dot(a, c) + dot(b, c)));
     }
 
@@ -165,20 +306,36 @@ struct TriangleShape {
         return {b0, b1, 1 - b0 - b1};
     }
 
-    inline float SolidAngle(const float3& p) {
+    inline float SolidAngle(const float3& p, bool* spherical = nullptr) {
 
         auto v0 = normalize(p0 - p);
         auto v1 = normalize(p1 - p);
         auto v2 = normalize(p2 - p);
 
-        return SphericalTriangleArea(v0, v1, v2);
+        const float omega = SphericalTriangleArea(v0, v1, v2);
+        if (spherical) {
+            // Very thin projected triangles make the spherical inversion
+            // ill-conditioned. Both sampling and hit PDFs use the same area
+            // fallback; the ratio is independent of world scale and distance.
+            const float3 e0=v0-v1, e1=v1-v2, e2=v2-v0;
+            const float chord2 = fmaxf(dot(e0,e0),fmaxf(dot(e1,e1),dot(e2,e2)));
+            *spherical = isfinite(omega) && omega >= MinSphericalSampleArea &&
+                omega <= MaxSphericalSampleArea && omega > 0.01f*chord2;
+        }
+        return omega;
     }
 
     inline void SampleAsLight(LightSampleRecord* lsr, float2& uu, const float3& shadingP, const float3& shadingN, 
                               const float3* vertexNormalBuffer, const float2* vertexCoordsBuffer) { 
 
-        float solidAngle = SolidAngle(shadingP);
-        if (solidAngle > MaxSphericalSampleArea || solidAngle < MinSphericalSampleArea) {
+        lsr->PDF = 0.0f;
+        lsr->NoL = 0.0f;
+        lsr->dist = 0.0f;
+        lsr->uv = make_float2(0.5f);
+        if (!(area > 0.0f)) return;
+        bool spherical;
+        float solidAngle = SolidAngle(shadingP, &spherical);
+        if (!spherical) {
 
             auto bary3 = UniformSampleTriangle(uu);
             lsr->p = bary3.x * p0 + bary3.y * p1 + bary3.z * p2;
@@ -210,7 +367,8 @@ struct TriangleShape {
             lsr->PDF = 0.0f;
 
             if (fabsf(lsr->NoL) > __FLT_EPSILON__) {
-                lsr->PDF = lsr->dist * lsr->dist * areaPDF() / fabsf(lsr->NoL);
+                const float geometricCos = fabsf(dot(-lsr->dir,faceNormal));
+                lsr->PDF = geometricCos > 0 ? lsr->dist * lsr->dist * areaPDF() / geometricCos : 0;
             }
             return;
         } // uniform area sampling
@@ -286,47 +444,30 @@ struct TriangleShape {
         b = normalize(b);
         c = normalize(c);
 
-        // Compute normalized cross products of all direction pairs
-        Vector3f n_ab = cross(a, b), n_bc = cross(b, c), n_ca = cross(c, a);
-        if (lengthSquared(n_ab) == 0 || lengthSquared(n_bc) == 0 || lengthSquared(n_ca) == 0)
-            return {};
-        n_ab = normalize(n_ab);
-        n_bc = normalize(n_bc);
-        n_ca = normalize(n_ca);
-
-        // Find angles $\alpha$, $\beta$, and $\gamma$ at spherical triangle vertices
-        float alpha = pbrt::AngleBetween(n_ab, -n_ca);
-        float beta  = pbrt::AngleBetween(n_bc, -n_ab);
-        float gamma = pbrt::AngleBetween(n_ca, -n_bc);
-
         // Find vertex $\VEC{c'}$ along $\VEC{a}\VEC{c}$ arc for $\w{}$
-        Vector3f cp = normalize(cross(cross(b, w), cross(c, a)));
+        if (lengthSquared(w-b)<=1.e-20f) return make_float2(.5f,0);
+        const Vector3f crossing = cross(cross(b, w), cross(c, a));
+        if (!(lengthSquared(crossing)>0)) return make_float2(.5f,0);
+        Vector3f cp = normalize(crossing);
         if (dot(cp, a + c) < 0)
             cp = -cp;
 
         // Invert uniform area sampling to find _u0_
         float u0;
-        if (dot(a, cp) > 0.99999847691f /* 0.1 degrees */)
+        if (lengthSquared(a-cp) <= 1.e-20f)
             u0 = 0;
         else {
-            // Compute area $A'$ of subtriangle
-            Vector3f n_cpb = cross(cp, b), n_acp = cross(a, cp);
-            //CHECK_RARE(1e-5, lengthSquared(n_cpb) == 0 || lengthSquared(n_acp) == 0);
-            
-            if (lengthSquared(n_cpb) == 0 || lengthSquared(n_acp) == 0)
-                return make_float2(0.5, 0.5);
-
-            n_cpb = normalize(n_cpb);
-            n_acp = normalize(n_acp);
-            float Ap = alpha + pbrt::AngleBetween(n_ab, n_cpb) + pbrt::AngleBetween(n_acp, -n_cpb) - M_PIf;
+            // Determinant areas need no edge-normal normalization. In
+            // particular, cp==a is an edge sample, not the square's center.
+            float Ap = SphericalTriangleArea(a,b,cp);
 
             // Compute sample _u0_ that gives the area $A'$
-            float A = alpha + beta + gamma - M_PIf;
+            float A = SphericalTriangleArea(a,b,c);
             u0 = Ap / A;
         }
 
         // Invert arc sampling to find _u1_ and return result
-        float u1 = (1 - dot(w, b)) / (1 - dot(cp, b));
+        float u1 = lengthSquared(w-b) / lengthSquared(cp-b);
         return make_float2(clamp(u0, 0.f, 1.f), clamp(u1, 0.f, 1.f));
     }
 
@@ -334,6 +475,8 @@ struct TriangleShape {
                             const float3& shadingP, const float3& shadingN, const float3& barys3, 
                             const float3* vertexNormalBuffer, const float2* vertexCoordsBuffer) {
 
+        lsr->PDF = 0.0f;
+        lsr->uv = make_float2(0.5f);
         lsr->p = barys3.x * p0 + barys3.y * p1 + barys3.z * p2;
 
         lsr->n = faceNormal;
@@ -353,12 +496,13 @@ struct TriangleShape {
             lsr->uv = barys3.x * uv0 + barys3.y * uv1 + barys3.z * uv2;
         }
 
-        float solidAngle = SolidAngle(shadingP);
-        if (solidAngle > MaxSphericalSampleArea || solidAngle < MinSphericalSampleArea) {
+        bool spherical;
+        float solidAngle = SolidAngle(shadingP, &spherical);
+        if (!spherical) {
             // Compute PDF in solid angle measure from shape intersection point
 
             float lightNoL = dot(-dir, lsr->n);
-            float lightPDF = ( dist * dist / Area()) / fabsf(lightNoL);
+            float lightPDF = ( dist * dist / Area()) / fabsf(dot(-dir,faceNormal));
 
             if (isinf(lightPDF) || isnan(lightPDF))
                 lightPDF = 0;
