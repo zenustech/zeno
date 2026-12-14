@@ -1805,7 +1805,13 @@ void SurfaceRuntime::clearMotion() {
   auto& p=*impl;if(!p.retainMotionPoints && !p.haveMotionHistory && !p.haveMotionCopy)return;
   check(cudaStreamSynchronize(0));
   p.retainMotionPoints=false;
-  for(auto& bank:p.banks)for(auto& model:bank.models)if(model)model->refined.release(p.stream);
+  for(int bank=0;bank<2;++bank) {
+    // Deferred selection may have evaluated a new pose whose fill has not yet
+    // been submitted. Those points are construction inputs, even after RR is
+    // disabled; finishSelection releases them after their last GPU consumer.
+    if(bank==p.selection.bank)continue;
+    for(auto& model:p.banks[bank].models)if(model)model->refined.release(p.stream);
+  }
   for(auto& model:p.models)model.motion.reset();
   p.motionDescriptors.release(0);
   p.motionActive=-1;p.haveMotionHistory=false;p.haveMotionCopy=false;
