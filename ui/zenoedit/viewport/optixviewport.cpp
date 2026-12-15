@@ -1505,7 +1505,7 @@ void ZOptixViewport::requestRenderSize()
 
 ViewportImageMapping ZOptixViewport::imageMapping() const
 {
-    return ViewportImageMapping(size(), m_frameRenderResolution);
+    return ViewportImageMapping(size(), m_frameRenderResolution, devicePixelRatioF());
 }
 
 bool ZOptixViewport::imageReady() const

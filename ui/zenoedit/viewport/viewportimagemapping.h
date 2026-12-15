@@ -10,16 +10,23 @@
 class ViewportImageMapping
 {
 public:
-    ViewportImageMapping(QSizeF viewport, QSizeF image) : m_image(image)
+    ViewportImageMapping(QSizeF viewport, QSizeF image, qreal devicePixelRatio = 1) : m_image(image)
     {
         if (viewport.width() <= 0 || viewport.height() <= 0 ||
-            image.width() <= 0 || image.height() <= 0)
+            image.width() <= 0 || image.height() <= 0 || devicePixelRatio <= 0)
             return;
-        const qreal scale = std::min(viewport.width() / image.width(),
-                                     viewport.height() / image.height());
-        const QSizeF displayed(image.width() * scale, image.height() * scale);
-        m_rect = QRectF(QPointF((viewport.width() - displayed.width()) * .5,
-                               (viewport.height() - displayed.height()) * .5), displayed);
+        // Fit and center on physical pixels. A fractional logical size can otherwise
+        // resample a native-resolution frame when the display scale is fractional.
+        const QSize pixels(qRound(viewport.width() * devicePixelRatio),
+                           qRound(viewport.height() * devicePixelRatio));
+        const qreal scale = std::min(pixels.width() / image.width(),
+                                     pixels.height() / image.height());
+        const QSize displayed(qMax(1, qRound(image.width() * scale)),
+                              qMax(1, qRound(image.height() * scale)));
+        const QPoint offset((pixels.width() - displayed.width()) / 2,
+                            (pixels.height() - displayed.height()) / 2);
+        m_rect = QRectF(QPointF(offset) / devicePixelRatio,
+                       QSizeF(displayed) / devicePixelRatio);
     }
 
     QRectF imageRect() const { return m_rect; }
