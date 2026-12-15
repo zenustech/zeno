@@ -194,6 +194,7 @@ struct CompactLightBounds {
         // Compute clamped squared distance to reference point
         Vector3f pc = bounds.center();
         float d2 = lengthSquared(p - pc);
+        const float centerDistance2 = d2;
         float r2 = lengthSquared(bounds.diagonal() * 0.5f);
         d2 = fmaxf(d2, r2);
 
@@ -212,7 +213,8 @@ struct CompactLightBounds {
 
         Vector3f axis = Vector3f(w);
         // Compute sine and cosine of angle to vector _w_, $\theta_\roman{w}$
-        Vector3f wi = normalize(p - pc);
+        // Interior sphere receivers can lie exactly at the bound center.
+        Vector3f wi = centerDistance2 > 0 ? normalize(p - pc) : axis;
         float cosTheta_w = dot(axis, wi);
         if (meta.doubleSided)
             cosTheta_w = fabsf(cosTheta_w);

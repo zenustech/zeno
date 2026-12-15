@@ -852,9 +852,16 @@ struct SphereShape {
         return 1.0f / area;
     }
 
+    static inline float3 CompensatedCross(const float3& a,const float3& b) {
+        return make_float3(
+            pbrt::DifferenceOfProducts(a.y,b.z,a.z,b.y),
+            pbrt::DifferenceOfProducts(a.z,b.x,a.x,b.z),
+            pbrt::DifferenceOfProducts(a.x,b.y,a.y,b.x));
+    }
+
     inline float PDF(const float3& shadingP, float dist2, float NoL) {
 
-        if (dist2 < radius * radius) {
+        if (dist2 <= radius * radius) {
             return 0.25f / M_PIf;
         }
 
@@ -868,40 +875,33 @@ struct SphereShape {
         return 1.0f / ( 2.0f * M_PIf * one_minus_cosThetaMax );
     }
 
+    bool Intersect(const float3& origin,const float3& direction,float& t0,float& t1) const {
+        const float3 f=origin-center;
+        const float a=dot(direction,direction),b=dot(f,direction);
+        if (!(radius>0 && a>0)) return false;
+        // |f x d| avoids subtracting two large squared distances. Compensated
+        // products also retain the small perpendicular offset of oblique rays.
+        const float3 perpendicular=CompensatedCross(f,direction);
+        const float discriminant=fmaf(a,radius*radius,-dot(perpendicular,perpendicular));
+        if (!(discriminant>=0)) return false;
+        const float root=sqrtf(discriminant),q=-b-copysignf(root,b);
+        if (q==0) return false;
+        const float c=dot(f,f)-radius*radius;
+        t0=fminf(c/q,q/a);t1=fmaxf(c/q,q/a);
+        return true;
+    }
+
     inline bool hitAsLight(LightSampleRecord* lsr, const float3& ray_origin, const float3& ray_dir) {
-
-        float3 f = ray_origin - center;
-        float b2 = dot(f, ray_dir);
-        if (b2 >= 0) { return false; }
-
-		float r2 = radius * radius;
-
-		float3 fd = f - b2 * ray_dir;
-		float discriminant = r2 - dot(fd, fd);
-
-		if (discriminant >= 0.0f)
-		{
-			float c = dot(f, f) - r2;
-			float sqrtVal = sqrt(discriminant);
-
-			// include Press, William H., Saul A. Teukolsky, William T. Vetterling, and Brian P. Flannery, 
-			// "Numerical Recipes in C," Cambridge University Press, 1992.
-			float q = (b2 >= 0) ? -sqrtVal - b2 : sqrtVal - b2;
-
-            lsr->dir = ray_dir;
-            lsr->dist = fminf(c/q, q);
-            lsr->p = ray_origin + ray_dir * lsr->dist;
-            lsr->n = normalize(lsr->p - center);
-            lsr->p = center + radius * lsr->n;
-            lsr->dist = length(lsr->p - ray_origin);
-            return true;
-
-			// we don't bother testing for division by zero
-			//ReportHit(c / q, 0, sphrAttr);
-			// more distant hit - not needed if we know we will intersect with the outside of the sphere
-			//ReportHit(q / a, 0, sphrAttr);
-		}
-        return false;
+        float t0,t1;
+        if (!Intersect(ray_origin,ray_dir,t0,t1)) return false;
+        const float t=t0>0 ? t0 : t1;
+        if (!(t>0)) return false;
+        lsr->dir=ray_dir;
+        lsr->p=ray_origin+t*ray_dir;
+        lsr->n=normalize(lsr->p-center);
+        lsr->p=center+radius*lsr->n;
+        lsr->dist=length(lsr->p-ray_origin);
+        return true;
     }
 
     inline void EvalAfterHit(LightSampleRecord* lsr, const float3& dir, const float& distance, const float3& shadingP) {
@@ -912,9 +912,6 @@ struct SphereShape {
 
         lsr->p = shadingP + dir * distance;
         lsr->n = normalize(lsr->p - center);
-        if (dist2 < radius * radius) {
-            lsr->n *= -1;
-        }
 
         lsr->NoL = dot(lsr->n, -dir);
         lsr->PDF = PDF(shadingP, dist2, lsr->NoL);
@@ -925,42 +922,28 @@ struct SphereShape {
 
     inline void SampleAsLight(LightSampleRecord* lsr,  float2& uu, const float3& shadingP, float spread) {
 
+        lsr->PDF=0.0f;lsr->NoL=0.0f;lsr->dist=0.0f;
+
         float3 vector = center - shadingP;
         float  dist2 = dot(vector, vector);
         float  dist = sqrtf(dist2);
-        float3 dir = vector / dist;
+        float3 dir;
 
         float radius2 = radius * radius;
 
-        if (dist2 <= radius2) { // inside sphere
-            
-            auto localP = pbrt::UniformSampleSphere(uu);
-            auto worldP = center + localP * radius;
-
-            auto localN = -localP; //facing center
-            auto worldN =  localN; 
-
-            lsr->p = worldP;
-            lsr->n = worldN;
-
-            vector = lsr->p - shadingP;
-            dist2 = dot(vector, vector);
-
-            if (dist2 == 0) {
-                lsr->PDF = 0.0f; return;
-            }
-
-            dist = sqrtf(dist2);
-            dir = vector / dist;
-
-            lsr->dist = dist;
-            lsr->dir  = dir;
-
-            lsr->NoL = fmaxf(dot(-dir, worldN), 0.0f);
-            lsr->PDF = 0.25f / M_PIf;
-            return;       
+        if (!(radius > 0)) { lsr->PDF=0; return; }
+        if (dist2 <= radius2) {
+            // Uniform directions have the stated 1/(4*pi) solid-angle PDF
+            // even off-center. Use the forward exit and outward normal;
+            // the caller applies the optional inward emitting side.
+            const float3 direction=pbrt::UniformSampleSphere(uu);
+            if (!hitAsLight(lsr,shadingP,direction)) { lsr->PDF=0; return; }
+            lsr->NoL=dot(-direction,lsr->n);
+            lsr->PDF=.25f/M_PIf;
+            return;
         }
 
+        dir = vector / dist;
         // Sample sphere uniformly inside subtended cone
         float invDc = 1.0f / dist;
         float3& wc = dir; float3 wcX, wcY;
@@ -968,17 +951,7 @@ struct SphereShape {
         // Compute $\theta$ and $\phi$ values for sample in cone
         float sinThetaMax = radius * invDc;
 
-        // if (spread < 1.0f) {
-        //     float littleCone = spread * 0.5f * M_PIf;
-        //     float angle_a = M_PIf - littleCone;
-        //     float length_a = dist;
-
-        //     float sin_b = radius * (sinf(angle_a) / length_a);
-        //     sinThetaMax = sin_b;
-        // }
-
-        uu.x = uu.x * spread;
-
+        // Keep spread in the API; sphere lights always sample the full cone.
         const float sinThetaMax2 = sinThetaMax * sinThetaMax;
         float invSinThetaMax = 1.0f / sinThetaMax;
         const float cosThetaMax = sqrtf(fmaxf(1.0f - sinThetaMax2, 0.0f));
@@ -996,7 +969,10 @@ struct SphereShape {
         // Compute angle $\alpha$ from center of sphere to sampled point on surface
         float cosAlpha = sinTheta2 * invSinThetaMax +
               cosTheta * sqrtf(fmaxf(0.f, 1.f - sinTheta2 * invSinThetaMax * invSinThetaMax));
-        float sinAlpha = sqrtf(fmaxf(0.f, 1.f - cosAlpha * cosAlpha));
+        // Avoid cancellation when cosAlpha rounds to one near the surface.
+        const float root = radius * sqrtf(fmaxf(0.f, 1.f - sinTheta2 / sinThetaMax2));
+        const float rayDistance = (dist - radius) * ((dist + radius) / (dist * cosTheta + root));
+        float sinAlpha = rayDistance * (sqrtf(sinTheta2) / radius);
         float phi = uu.y * 2 * M_PIf;
 
         // Compute surface normal and sampled point on sphere
@@ -1006,12 +982,10 @@ struct SphereShape {
         lsr->p = pWorld;
         lsr->n = nWorld;
 
-        vector = lsr->p - shadingP;
-        dist2 = dot(vector, vector);
-        dist = sqrtf(dist2);
-        dir = vector / dist;
+        // Keep the sampled direction; nearby surface positions lose precision.
+        dir = pbrt::SphericalDirection(sqrtf(sinTheta2), cosTheta, phi, -wcX, -wcY, wc);
 
-        lsr->dist = dist;
+        lsr->dist = rayDistance;
         lsr->dir  = dir;
 
         // stable: avoid 1 - cosThetaMax cancellation
@@ -1039,6 +1013,7 @@ struct SphereShape {
         auto dc = pbrt::DirectionCone::EntireSphere();
 
         // A closed sphere's importance represents outward scene power.
+        // Enabling inward emission does not double its exterior contribution.
         return pbrt::LightBounds(bounds(), dc.w, phi * M_PIf * area,
             dc.cosTheta, fmaxf(cos(M_PIf / 2.0f), 0.0f), doubleSided, true);   
     }

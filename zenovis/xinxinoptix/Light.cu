@@ -219,19 +219,29 @@ extern "C" __global__ void __closesthit__radiance()
     if (light.config & zeno::LightConfigDoubleside) {
         lsr.NoL = abs(lsr.NoL);
     }
-    if (light.falloffExponent != 2.0f) {
-        lsr.intensity *= powf(lsr.dist, 2.0f-light.falloffExponent);
-    }
 
     if (visible && 0==prd->depth ) {
                 
         prd->radiance = emission;
+        if (lightShape == zeno::LightShape::Sphere)
+            prd->radiance *= lsr.NoL > _FLT_EPL_ ? lsr.intensity : 0.0f;
         prd->_tmax_ = optixGetRayTmax();
         prd->radianceCache.event = static_cast<uint8_t>(RadianceCacheEvent::Terminal);
         prd->done = true;
         prd->depth = 1;
         prd->attenuation = vec3(1.0f); 
         return;
+    }
+
+    if (lightShape == zeno::LightShape::Sphere && !(lsr.NoL > _FLT_EPL_)) {
+        prd->alphaHit = true;
+        prd->_tmin_ = optixGetRayTmax();
+        prd->maxDistance = FLT_MAX;
+        return;
+    }
+
+    if (light.falloffExponent != 2.0f) {
+        lsr.intensity *= powf(lsr.dist, 2.0f-light.falloffExponent);
     }
 
     if (lsr.NoL > _FLT_EPL_) {

@@ -91,7 +91,7 @@ struct GenericLight
             return frame.BoundAsLight(Phi,area,spreadMajor,doubleSided);
         }
         case zeno::LightShape::Sphere:
-            return this->sphere.BoundAsLight(Phi, false);
+            return this->sphere.BoundAsLight(Phi, doubleSided);
         case zeno::LightShape::Point:
             return this->point.BoundAsLight(Phi, false);
         case zeno::LightShape::TriangleMesh:
