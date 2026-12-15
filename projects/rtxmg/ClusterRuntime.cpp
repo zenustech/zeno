@@ -2181,7 +2181,7 @@ bool Runtime::update(OptixDeviceContext ctx, uint32_t sbt, const std::array<floa
     s.counters.updateMs = elapsed(start);
     s.counters.gpuSceneMs =
         s.counters.gpuClasMs + s.counters.gpuLodMs + s.counters.gpuGasMs + s.counters.gpuIasMs;
-    if (changed || s.counters.settled)
+    if (control.logUpdates && (changed || s.counters.settled))
         std::cout << "[CLAS] version=" << s.counters.sceneVersion
                   << " cutVersion=" << s.counters.cutVersion
                   << " residentGroups=" << s.counters.residentGroups

@@ -24,6 +24,7 @@ struct LodControl {
     bool adaptive = true;
     float pixelError = 0.f; // Zero uses the asset node's requested error.
     float memoryLoad = 0.f; // Optional physical-memory pressure, using the .70/.85 LOD thresholds.
+    bool logUpdates = true; // Standalone tools retain their diagnostic output.
 };
 struct RuntimeStats {
     uint64_t geometryBytes{}, clasBytes{}, loads{}, evictions{};

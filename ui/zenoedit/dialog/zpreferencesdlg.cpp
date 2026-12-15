@@ -405,7 +405,17 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
     pLayout->addWidget(m_pClasPixelError,20,1);
     pLayout->addWidget(new QLabel(tr("Adaptive CLAS LOD")),21,0);
     pLayout->addWidget(m_pClasAdaptiveLod,21,1);
-    pLayout->addWidget(m_pClasLodStatus,22,0,1,2);
+    auto logUpdates = new QCheckBox(this);
+    logUpdates->setObjectName(zsClasLogUpdates);
+    logUpdates->setChecked(settingOr(zsClasLogUpdates, false).toBool());
+    logUpdates->setToolTip(tr("Print CLAS residency and water build statistics when geometry updates. "
+                              "Warnings, errors and the live LOD status remain visible when disabled."));
+    connect(logUpdates, &QCheckBox::toggled, this, [](bool enabled) {
+        ZenoSettingsManager::GetInstance().setValue(zsClasLogUpdates, enabled);
+    });
+    pLayout->addWidget(new QLabel(tr("Log CLAS and water updates")),22,0);
+    pLayout->addWidget(logUpdates,22,1);
+    pLayout->addWidget(m_pClasLodStatus,23,0,1,2);
     auto clearTextures=new QPushButton(tr("Clear Texture Residency"),this);
     clearTextures->setObjectName("clearTextureResidency");
     clearTextures->setAutoDefault(false);
@@ -414,7 +424,7 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
         if(auto main=zenoApp->getMainWindow())
             for(auto viewport:main->viewports())if(viewport)viewport->clearTextureResidency();
     });
-    pLayout->addWidget(clearTextures,23,0,1,2);
+    pLayout->addWidget(clearTextures,24,0,1,2);
     auto cameraRecord=new QPushButton(this);cameraRecord->setObjectName("recordCameraSession");cameraRecord->setAutoDefault(false);
     cameraRecord->setToolTip(tr("Start before running the graph. Records the rendered camera, idle timing and frame settings so the complete streaming workload can be replayed. No screenshots or texture payloads are saved."));
     auto cameraMark=new QPushButton(tr("Mark hitch"),this);cameraMark->setObjectName("markCameraHitch");cameraMark->setAutoDefault(false);
@@ -451,10 +461,10 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
     connect(cameraMark,&QPushButton::clicked,this,[=]{zenovis::camera_session::mark();refreshRecording();});
     connect(cameraFolder,&QPushButton::clicked,this,[]{const auto s=zenovis::camera_session::status();if(!s.directory.empty())QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(s.directory)));});
     auto recordTimer=new QTimer(this);connect(recordTimer,&QTimer::timeout,this,refreshRecording);recordTimer->start(1000);refreshRecording();
-    pLayout->addWidget(cameraRecord,24,0);pLayout->addWidget(cameraMark,24,1);
-    pLayout->addWidget(cameraFolder,25,0,1,2);pLayout->addWidget(cameraStatus,26,0,1,2);
+    pLayout->addWidget(cameraRecord,25,0);pLayout->addWidget(cameraMark,25,1);
+    pLayout->addWidget(cameraFolder,26,0,1,2);pLayout->addWidget(cameraStatus,27,0,1,2);
     QSpacerItem* pSpacerItem = new QSpacerItem(10, 10, QSizePolicy::Expanding);
-    pLayout->addItem(pSpacerItem, 0, 2, 27);
+    pLayout->addItem(pSpacerItem, 0, 2, 28);
     pLayout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
 }
 

@@ -29,6 +29,7 @@ const char* const zsClasKeepHistory = "clasKeepHistory";
 const char* const zsClasHistoryLimit = "clasHistoryLimit";
 const char* const zsClasTwoSidedOpaque = "clasTwoSidedOpaque";
 const char* const zsClasAdaptiveLod = "clasAdaptiveLod";
+const char* const zsClasLogUpdates = "clasLogUpdates";
 const char* const zsClasPixelError = "clasPixelError";
 const char* const zsEnableSharc = "enableSharc";
 const char* const zsSharcDownscaleFactor = "sharcDownscaleFactor";

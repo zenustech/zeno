@@ -217,7 +217,7 @@ struct Runtime::Impl {
         Pinned<float> uploadTransforms;
         Pinned<TessellationStats> tessellationResult;
         Pinned<uint64_t> result;
-        Event done,read,auxiliary,selected,begin{true},fftEnd{true},tessellationEnd{true},clasEnd{true},gasEnd{true};
+        Event done,read,auxiliary,selected,begin{true},fftEnd{true},tessellationEnd{true},clasBegin{true},clasEnd{true},gasEnd{true};
         bool wasRead=false,wasAuxiliary=false;
         uint32_t maxSbt=0;
         uint64_t topologyRevision=0;
@@ -319,7 +319,7 @@ struct Runtime::Impl {
         active=pending;pending=-1;b.stats.pending=false;b.stats.revision=++revision;
         check(cudaEventElapsedTime(&b.stats.fftMs,b.begin.event,b.fftEnd.event));
         check(cudaEventElapsedTime(&b.stats.tessellationMs,b.fftEnd.event,b.tessellationEnd.event));
-        check(cudaEventElapsedTime(&b.stats.clasMs,b.tessellationEnd.event,b.clasEnd.event));
+        check(cudaEventElapsedTime(&b.stats.clasMs,b.clasBegin.event,b.clasEnd.event));
         const auto t=b.tessellationResult.data[0];
         if(!t.clusters || t.clusters>b.reservedClusters)throw std::runtime_error("Invalid GPU water tessellation count");
         b.stats.clusters=t.clusters;b.stats.triangles=t.clusters*GridSegments*GridSegments*2;
@@ -394,8 +394,12 @@ bool Runtime::Impl::finishSelection(OptixDeviceContext ctx,bool wait) {
     // OptiX permits the destination and output-handle arrays to alias. The
     // vertex-fill kernel emits all destinations, including after bank growth.
     desc.explicitDest.destAddressesBuffer=b.clasHandles.p;desc.explicitDest.outputHandlesBuffer=b.clasHandles.p;
+    // Selection can finish a frame before the host submits this build.
+    // Exclude that gap and the vertex fill from the CLAS interval.
+    b.clasBegin.record(p.stream);
     check(optixClusterAccelBuild(ctx,p.stream,&desc,&input,b.arguments.p,b.tessellationTotal.p,0));
-    p.positions.release(p.stream);b.clasEnd.record(p.stream);
+    b.clasEnd.record(p.stream);
+    p.positions.release(p.stream);
     gasArguments<<<1,1,0,p.stream>>>(ptr<const TessellationStats>(b.tessellationTotal.p),b.clasHandles.p,ptr<OptixClusterAccelBuildInputClustersArgs>(b.gasArgs.p));
     input={};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_GASES_FROM_CLUSTERS;input.clusters.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
     input.clusters.maxArgCount=1;input.clusters.maxTotalClusterCount=uint32_t(capacity);input.clusters.maxClusterCountPerArg=uint32_t(capacity);

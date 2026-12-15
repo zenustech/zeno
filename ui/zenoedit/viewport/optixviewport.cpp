@@ -144,6 +144,7 @@ static void initializeOptixRenderSettings(Zenovis* vis)
     userData.set2("optix-clas-history-limit", std::clamp(clasSetting("ZENO_OPTIX_CLAS_HISTORY_LIMIT", zsClasHistoryLimit, 16), 4, 256));
     userData.set2("optix-clas-two-sided-opaque", clasBoolSetting("ZENO_OPTIX_CLAS_TWO_SIDED_OPAQUE", zsClasTwoSidedOpaque, true));
     userData.set2("optix-clas-adaptive-lod", clasBoolSetting("ZENO_OPTIX_CLAS_ADAPTIVE_LOD", zsClasAdaptiveLod, true));
+    userData.set2("optix-clas-log-updates", clasBoolSetting("ZENO_OPTIX_CLAS_LOG_UPDATES", zsClasLogUpdates, false));
     userData.set2("optix-clas-pixel-error", std::max(0.f,settingOr(zsClasPixelError,0.f).toFloat()));
     userData.set2("optix-sharc", qEnvironmentVariableIsSet("ZENO_OPTIX_SHARC") ? qEnvironmentVariableIntValue("ZENO_OPTIX_SHARC") != 0 : settingOr(zsEnableSharc, true).toBool());
     userData.set2("optix-sharc-update-spacing", settingOr(zsSharcDownscaleFactor, 5).toInt());
@@ -184,6 +185,14 @@ OptixWorker::OptixWorker(Zenovis *pzenoVis)
     auto scene = session->get_scene();
     ZASSERT_EXIT(scene);
     initializeOptixRenderSettings(m_zenoVis);
+    // Both viewport types use this worker. Logging must not reset accumulation
+    // or schedule a render when the preference changes.
+    connect(&ZenoSettingsManager::GetInstance(), &ZenoSettingsManager::valueChanged, this,
+            [](const QString& key) {
+                if (key == zsClasLogUpdates && !qEnvironmentVariableIsSet("ZENO_OPTIX_CLAS_LOG_UPDATES"))
+                    zeno::getSession().userData().set2("optix-clas-log-updates",
+                        ZenoSettingsManager::GetInstance().getValue(key).toBool());
+            }, Qt::QueuedConnection);
 
     auto engin = scene->renderMan->getEngine("optx");
     engin->fun = [this](std::string content) {

@@ -2796,9 +2796,10 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     state.cluster_history_limit = historyLimit;
     OptixUtil::maintainAllocatorBudgets(defaultScene.clusterAsset.get());
     const uint64_t previousCut = defaultScene.clusterAsset ? defaultScene.clusterAsset->stats().cutVersion : 0;
+    const bool logClasUpdates = runtimeOptions.get2<bool>("optix-clas-log-updates", false);
     const bool clusterChanged=defaultScene.updateClusters(state.params,interactive,
         {runtimeOptions.get2<bool>("optix-clas-adaptive-lod",true),runtimeOptions.get2<float>("optix-clas-pixel-error",0.f),
-         interactive ? zeno::gpu_memory::rendererMemoryPressure.load(std::memory_order_relaxed) : 0.f});
+         interactive ? zeno::gpu_memory::rendererMemoryPressure.load(std::memory_order_relaxed) : 0.f, logClasUpdates});
     const bool waterChanged=defaultScene.updateWater(state.params,interactive);
     // Queue selection before rays, then finish the disjoint back bank after
     // submission. Only the next pre-render update may publish that bank.
@@ -2818,7 +2819,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         state.sharc_reset_pending=true;
 #endif
     }
-    if(waterChanged) {
+    if(waterChanged && logClasUpdates) {
         const auto s=defaultScene.water->statistics();
         zeno::log_info("Water: {} clusters, {} triangles, depth {}..{}, tessellation={} ms, submit={} ms, FFT={} ms, CLAS={} ms, GAS={} ms, memory={} MiB, edge={} px{}",
             s.clusters,s.triangles,s.minDepth,s.maxDepth,s.tessellationMs,s.submitMs,s.fftMs,s.clasMs,s.gasMs,double(s.bytes)/1048576.,s.effectiveEdgePixels,s.qualityLimited?" (budget limited)":"");

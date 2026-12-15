@@ -365,7 +365,8 @@ def main():
     env["ZENO_OPTIX_VIEWPORT_TEST_CAMERA_RESET"] = str(int(args.camera_reset_test))
     env["ZENO_OPTIX_VIEWPORT_RESET_TICKS"] = str(args.camera_reset_ticks)
     env["ZENO_OPTIX_VIEWPORT_SETTLE_FRAMES"] = str(args.viewport_settle_iterations)
-    env.update(ZENO_OPTIX_CLAS_DEBUG_VIEW=str(args.debug_view),
+    # The validator reads the published cut from the update log, independent of user preferences.
+    env.update(ZENO_OPTIX_CLAS_LOG_UPDATES="1", ZENO_OPTIX_CLAS_DEBUG_VIEW=str(args.debug_view),
                ZENO_OPTIX_CLAS_DIAGNOSTIC_SWEEP=str(int(args.cycle_debug_views)))
     env["ZENO_OPTIX_VIEWPORT_TEST_RUNTIME_SWITCHES"] = str(int(args.runtime_switch_test))
     env.update(ZENO_OPTIX_CLAS_KEEP_HISTORY=str(int(args.keep_clas_history)),
