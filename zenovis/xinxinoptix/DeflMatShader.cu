@@ -353,13 +353,29 @@ extern "C" __global__ void __closesthit__radiance()
     // sphere center (q.x, q.y, q.z), sphere radius q.w
     optixGetSphereData( gas, primIdx, sbtGASIndex, 0.0f, &q );
     float3& sphere_center = *(float3*)&q;
-    objPos   = optixTransformPointFromWorldToObjectSpace(P);
-    objNorm  = normalize( ( objPos - sphere_center ) / q.w );
+    const float3 localOrigin = optixGetObjectRayOrigin() - sphere_center;
+    const float3 localDirection = optixGetObjectRayDirection();
+    float3 localPos = make_float3(__fmaf_rn(attrs.rayLength, localDirection.x, localOrigin.x),
+                                 __fmaf_rn(attrs.rayLength, localDirection.y, localOrigin.y),
+                                 __fmaf_rn(attrs.rayLength, localDirection.z, localOrigin.z));
+    const float length2 = __fmaf_rn(localPos.x, localPos.x,
+                                  __fmaf_rn(localPos.y, localPos.y, __fmul_rn(localPos.z, localPos.z)));
+    if (!(length2 > 0) || !isfinite(length2)) { prd->done = true; return; }
 
-    objPos = sphere_center + objNorm * q.w;
-
-    vec3 objErr = FMA( vec3( c0 ), abs( sphere_center ), vec3( c1 * q.w ) );
-    objOffset = dot( objErr, abs( objNorm ) );
+    // Sphere reprojection: precise operations keep its radial error below gamma(5).
+    const float scale = __fdiv_rn(q.w, __fsqrt_rn(length2));
+    localPos = make_float3(__fmul_rn(localPos.x, scale), __fmul_rn(localPos.y, scale), __fmul_rn(localPos.z, scale));
+    objNorm = normalize(localPos);
+    objPos = make_float3(__fadd_rn(sphere_center.x, localPos.x), __fadd_rn(sphere_center.y, localPos.y), __fadd_rn(sphere_center.z, localPos.z));
+    const float u = 5.9604644775390625e-8f;
+    const float gamma1 = __fdiv_ru(u, 1 - u), gamma6 = __fdiv_ru(6 * u, 1 - 6 * u);
+    // gamma(6) expresses the reprojection bound using the rounded localPos.
+    const float3 objErr = make_float3(
+        __fmaf_ru(gamma6, fabsf(localPos.x), __fmul_ru(gamma1, fabsf(objPos.x))),
+        __fmaf_ru(gamma6, fabsf(localPos.y), __fmul_ru(gamma1, fabsf(objPos.y))),
+        __fmaf_ru(gamma6, fabsf(localPos.z), __fmul_ru(gamma1, fabsf(objPos.z))));
+    objOffset = __fmaf_ru(objErr.x, fabsf(objNorm.x),
+                         __fmaf_ru(objErr.y, fabsf(objNorm.y), __fmul_ru(objErr.z, fabsf(objNorm.z))));
 
     SelfIntersectionAvoidance::transformSafeSpawnOffset( wldPos, wldNorm, wldOffset, objPos, objNorm, objOffset );
     attrs.N = wldNorm;
