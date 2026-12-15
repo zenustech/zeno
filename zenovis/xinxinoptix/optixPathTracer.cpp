@@ -2237,7 +2237,7 @@ bool getDlssGuideFrame(DlssGuideFrame &frame)
     frame.camera = state.params.cam; frame.previousCamera = state.params.dlss_previous_camera;
     frame.jitter = state.params.dlss.jitter;
     frame.historyValid = state.params.dlss.historyValid != 0;
-    frame.pathSampler = 4u; // Sobol-Burley
+    frame.pathSampler = state.params.pathSampling.mode;
     frame.nextSampleIndex = state.params.pathSampling.sampleIndex;
     frame.reflectionMotion = state.params.dlss.reflectionMotion != 0;
     const size_t count = size_t(frame.width)*frame.height;
