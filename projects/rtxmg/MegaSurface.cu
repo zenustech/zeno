@@ -1054,7 +1054,6 @@ void SurfaceRuntime::Impl::evaluatePose(Bank &b, size_t i, const SurfaceSettings
 void SurfaceRuntime::Impl::queueSelection() {
   auto &p = *this;
   auto &b = p.banks[p.selection.bank];
-  const auto &settings = p.selection.settings;
   const auto view = p.selection.view;
   const float effective = p.selection.effective;
   b.selectBegin.record(p.stream);
