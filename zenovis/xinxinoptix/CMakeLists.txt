@@ -264,6 +264,16 @@ include(cmake/OtkTextureBudget.cmake)
 zeno_otk_texture_budget_compat()
 include(cmake/OtkPendingTiles.cmake)
 zeno_otk_pending_tiles_compat()
+add_executable(zeno_texture_transfer_test EXCLUDE_FROM_ALL BatchedTextureUploadTest.cpp)
+target_compile_features(zeno_texture_transfer_test PRIVATE cxx_std_17)
+target_include_directories(zeno_texture_transfer_test PRIVATE "${CMAKE_SOURCE_DIR}/projects/rtxmg")
+target_link_libraries(zeno_texture_transfer_test PRIVATE OptiXToolkit::DemandLoading CUDA::cuda_driver)
+add_executable(zeno_texture_callback_test EXCLUDE_FROM_ALL TextureCallbackTest.cpp)
+target_compile_features(zeno_texture_callback_test PRIVATE cxx_std_17)
+target_include_directories(zeno_texture_callback_test PRIVATE "${CMAKE_SOURCE_DIR}/projects/rtxmg")
+target_link_libraries(zeno_texture_callback_test PRIVATE OptiXToolkit::DemandLoading CUDA::cuda_driver)
+target_include_directories(zeno_texture_pool_test PRIVATE "${CMAKE_SOURCE_DIR}/projects/rtxmg")
+target_link_libraries(zeno_texture_pool_test PRIVATE OptiXToolkit::DemandLoading)
 # TextureInfo.cpp in this SDK includes EXRReader.h even with its EXR reader
 # disabled. Use the existing OpenEXR target for that header dependency.
 target_link_libraries(ImageSource PRIVATE OpenEXR::OpenEXR)
@@ -464,6 +474,8 @@ list(APPEND FILE_LIST ${SHARC_NVRTC_FILES})
 # Embed the demand sampler's device include closure. Do not add duplicate
 # ShaderUtil include names: NVRTC rejects duplicate in-memory header names.
 zeno_otk_nvrtc_headers(_otk_nvrtc_include)
+target_compile_definitions(zeno_texture_feedback_test PRIVATE
+    ZENO_TEXTURE_FOOTPRINT_HEADER="${_otk_nvrtc_include}OptiXToolkit/DemandLoading/Texture2D.h")
 foreach(_otk_header DeviceContext.h LRU.h Paging.h Texture2D.h Texture2DFootprint.h
                     TextureCascade.h TextureSampler.h TileIndexing.h)
     if(_otk_header STREQUAL "Paging.h" OR _otk_header STREQUAL "TextureSampler.h" OR _otk_header STREQUAL "Texture2D.h" OR _otk_header STREQUAL "TileIndexing.h")
