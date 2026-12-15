@@ -123,21 +123,28 @@ def replay(args):
     assets = []
     for subgraph in graph["graph"].values():
         for node in subgraph["nodes"].values():
-            if node.get("name") == "LoadPrebakedAsset":
+            if node.get("name") in ("MegaGeometryAsset", "LoadPrebakedAsset"):
                 assets.append(node)
             for socket in node.get("inputs", {}).values():
                 value = socket.get("default-value")
                 if socket.get("type") == "readpath" and isinstance(value, str) and value and not Path(value).is_absolute():
                     socket["default-value"] = str((project/value).resolve())
     if len(assets) != 1:
-        raise ValueError("Expected the captured graph's single prebaked asset")
+        raise ValueError("Expected the captured graph's single Mega Geometry asset")
     manifest = Path(metadata["manifest"])
     if not manifest.is_file():
         raise ValueError(f"Captured geometry manifest is missing: {manifest}")
     inputs = assets[0]["inputs"]
-    wanted = dict(manifest=str(manifest), geometryBudgetMiB=metadata["geometry_budget_bytes"]//2**20,
+    source_socket = "source" if assets[0]["name"] == "MegaGeometryAsset" else "manifest"
+    wanted = dict(geometryBudgetMiB=metadata["geometry_budget_bytes"]//2**20,
                   clasBudgetMiB=metadata["clas_budget_bytes"]//2**20, textureBudgetMiB=metadata["texture_budget_mib"],
                   textureHostMiB=metadata["host_budget_mib"], loadsPerFrame=metadata["loads_per_frame"], lodPixelError=metadata["pixel_error"])
+    wanted[source_socket] = str(manifest)
+    # Older validation graphs omitted the optional texture sockets. Restore
+    # the recorded limits even if the graph relied on the node defaults.
+    for key in ("textureBudgetMiB", "textureHostMiB"):
+        if key not in inputs:
+            inputs[key] = {"link": None, "type": "int", "control": {"name": "Integer"}}
     for key, value in wanted.items():
         inputs[key]["default-value"] = value
     args.output.mkdir(parents=True, exist_ok=True)

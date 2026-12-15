@@ -82,11 +82,18 @@ def graph(args):
         ], "scene", "Scene")
         nodes["scene"]["inputs"]["prim"]["link"] = "main:geometry:[node]/outputs/prim"
     else:
-        add("geometry", "LoadPrebakedAsset", [
-            ("readpath", "manifest", args.manifest.resolve().as_posix()), ("string", "objectName", "ZorahGray"),
+        add("geometry", "MegaGeometryAsset", [
+            ("readpath", "source", args.manifest.resolve().as_posix()), ("string", "objectName", "ZorahGray"),
             ("int", "geometryBudgetMiB", args.pool), ("int", "clasBudgetMiB", args.pool),
             ("float", "lodPixelError", args.error), ("int", "loadsPerFrame", args.loads),
+            ("bool", "loadMaterials", True), ("int", "textureBudgetMiB", 2048), ("int", "textureHostMiB", 256),
         ], "asset", "read")
+        nodes["geometry"]["options"] = ["ONCE"]
+        add("scene", "MakeSceneNode_v2", [
+            ("", "prim", None), ("string", "stampMode", "UnChanged"), ("string", "ObjectName", "ZorahGray"),
+            ("string", "type", "dynamic"), ("string", "matrixMode", "UnChanged"), ("bool", "centralize", False),
+        ], "scene", "Scene")
+        nodes["scene"]["inputs"]["prim"]["link"] = "main:geometry:[node]/outputs/asset"
     if args.mirror_obj:
         add("mirror-read","MustReadObjPrim",[("readpath","path",args.mirror_obj.resolve().as_posix())],
             "prim","primitive",{"triangulate":"1"})
