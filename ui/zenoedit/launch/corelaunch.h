@@ -13,6 +13,11 @@ enum runType {
     RunMaterial
 }; 
 
+inline QString zsgDirectoryFromFilePath(const QString& filePath)
+{
+    return QFileInfo(QDir::fromNativeSeparators(filePath)).absolutePath();
+}
+
 struct LAUNCH_PARAM {
     int beginFrame = 0;
     int endFrame = 0;

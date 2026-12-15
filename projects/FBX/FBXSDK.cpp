@@ -4,6 +4,7 @@
 #include <stack>
 #include <numeric>
 #include <filesystem>
+#include <stdexcept>
 
 #include <zeno/zeno.h>
 #include <zeno/core/IObject.h>
@@ -548,21 +549,33 @@ struct ReadFBXFile: INode {
             return;
         }
 
-        // Initialize the SDK manager. This object handles all our memory management.
-        FbxManager* lSdkManager = FbxManager::Create();
+        std::error_code fileError;
+        if (!std::filesystem::is_regular_file(std::filesystem::u8path(lFilename), fileError)) {
+            throw std::runtime_error("ReadFBXFile cannot open '" + lFilename + "': " +
+                (fileError ? fileError.message() : "not a regular file"));
+        }
+        zeno::log_info("Reading FBX: {}", lFilename);
+
+        // The manager owns the importer and scene. Release it to the cached object
+        // only after a successful import; failed reads must leave the worker alive.
+        auto destroyManager = [](FbxManager* manager) { if (manager) manager->Destroy(); };
+        std::unique_ptr<FbxManager, decltype(destroyManager)> manager(FbxManager::Create(), destroyManager);
+        if (!manager) throw std::runtime_error("ReadFBXFile could not create the FBX SDK manager");
+        FbxManager* lSdkManager = manager.get();
 
         // Create the IO settings object.
         FbxIOSettings *ios = FbxIOSettings::Create(lSdkManager, IOSROOT);
+        if (!ios) throw std::runtime_error("ReadFBXFile could not create FBX IO settings");
         lSdkManager->SetIOSettings(ios);
 
         // Create an importer using the SDK manager.
         FbxImporter* lImporter = FbxImporter::Create(lSdkManager,"");
+        if (!lImporter) throw std::runtime_error("ReadFBXFile could not create the FBX importer");
 
         // Use the first argument as the filename for the importer.
         if(!lImporter->Initialize(lFilename.c_str(), -1, lSdkManager->GetIOSettings())) {
-            printf("Call to FbxImporter::Initialize() failed.\n");
-            printf("Error returned: %s\n\n", lImporter->GetStatus().GetErrorString());
-            exit(-1);
+            throw std::runtime_error("ReadFBXFile failed to initialize '" + lFilename +
+                "': " + lImporter->GetStatus().GetErrorString());
         }
         int major, minor, revision;
         lImporter->GetFileVersion(major, minor, revision);
@@ -570,9 +583,13 @@ struct ReadFBXFile: INode {
         fbx_object->lSdkManager = lSdkManager;
         // Create a new scene so that it can be populated by the imported file.
         fbx_object->lScene = FbxScene::Create(lSdkManager,"myScene");
+        if (!fbx_object->lScene) throw std::runtime_error("ReadFBXFile could not create the FBX scene");
 
         // Import the contents of the file into the scene.
-        lImporter->Import(fbx_object->lScene);
+        if (!lImporter->Import(fbx_object->lScene)) {
+            throw std::runtime_error("ReadFBXFile failed to import '" + lFilename +
+                "': " + lImporter->GetStatus().GetErrorString());
+        }
         if (get_input2<bool>("use_meter")) {
             FbxSystemUnit::m.ConvertScene(fbx_object->lScene);
         }
@@ -581,6 +598,7 @@ struct ReadFBXFile: INode {
 
         // The file is imported; so get rid of the importer.
         lImporter->Destroy();
+        manager.release();
         fbx_object->userData().set2("version", vec3i(major, minor, revision));
         usedPath = lFilename;
         _inner_fbx_object = fbx_object;

@@ -54,9 +54,7 @@ void CommandNode::onGenerateClicked()
     LAUNCH_PARAM launchParam;
     launchParam.beginFrame = tinfo.beginFrame;
     launchParam.endFrame = tinfo.endFrame;
-    QString path = pModel->filePath();
-    path = path.left(path.lastIndexOf("/"));
-    launchParam.zsgPath = path;
+    launchParam.zsgPath = zsgDirectoryFromFilePath(pModel->filePath());
 
     launchParam.projectFps = main->timelineInfo().timelinefps;
     launchParam.generator = this->nodeId();
