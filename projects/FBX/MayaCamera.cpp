@@ -245,14 +245,6 @@ struct CameraEval : zeno::INode {
                     curve_fPD = createCurvePoint(ts, focalPlaneDistances);
                 }
                 else {
-                    float totalLength = 0;
-                    for(int i = 1; i < nodelist.size(); i++) {
-                        auto const & cur_node = nodelist[i];
-                        auto const & pre_node = nodelist[i-1];
-                        totalLength += length(cur_node->pos - pre_node->pos);
-                    }
-                    float h = totalLength>0? 0.001*totalLength:1.0;
-
                     std::vector<float> vxs(nodelist.size());
                     std::vector<float> vys(nodelist.size());
                     std::vector<float> vzs(nodelist.size());
@@ -269,9 +261,12 @@ struct CameraEval : zeno::INode {
                         vxs[i] = view[0];
                         vys[i] = view[1];
                         vzs[i] = view[2];
-                        xus[i] = x + h * ux;
-                        yus[i] = y + h * uy;
-                        zus[i] = z + h * uz;
+                        // Interpolate directions directly. Encoding up as a
+                        // nearby position loses precision when the evaluated
+                        // camera position is subtracted, introducing roll noise.
+                        xus[i] = ux;
+                        yus[i] = uy;
+                        zus[i] = uz;
                         fovs[i] = cur_node->fov;
                         apertures[i] = cur_node->aperture;
                         focalPlaneDistances[i] = cur_node->focalPlaneDistance;
@@ -310,7 +305,7 @@ struct CameraEval : zeno::INode {
                 }
             }
             else {
-                auto refUp = zeno::vec3f(curve_ux->eval(frameid),curve_uy->eval(frameid),curve_uz->eval(frameid)) - camera->pos;
+                auto refUp = zeno::vec3f(curve_ux->eval(frameid),curve_uy->eval(frameid),curve_uz->eval(frameid));
                 refUp = normalize(refUp);
                 camera->view = zeno::vec3f(curve_vx->eval(frameid), curve_vy->eval(frameid), curve_vz->eval(frameid));
                 camera->view = normalize(camera->view);
