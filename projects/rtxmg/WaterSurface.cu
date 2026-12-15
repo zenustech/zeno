@@ -414,7 +414,8 @@ bool Runtime::Impl::finishSelection(OptixDeviceContext ctx,bool wait) {
     p.selection.bank=-1;
     return true;
 }
-bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Settings>& inputSettings,View view,bool interactive) {
+bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Settings>& inputSettings,View view,
+                     bool interactive,Demand demand) {
     auto& p=*impl;bool changed=false;
     auto settings=inputSettings;
     for(auto& s:settings) {
@@ -444,6 +445,19 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         if(status==cudaErrorNotReady && !blocking)return false;
         if(status==cudaErrorNotReady)check(cudaEventSynchronize(p.banks[p.pending].done.event));else check(status);
         p.publish();changed=true;
+    }
+    // Drain existing work first. Always apply edits to placements, wave
+    // settings, material bindings and cluster budgets.
+    if(!blocking && demand!=Demand::Detail && p.havePlan && p.banks[p.active].maxSbt==maxSbt &&
+       std::equal(settings.begin(),settings.end(),p.banks[p.active].settings.begin(),p.banks[p.active].settings.end(),
+        [](Settings requested,const Settings& active) {
+            requested.time=active.time;
+            return requested==active;
+        })) {
+        if(demand==Demand::None)return changed;
+        // Broad indirect and shadow rays still see the animated waves. Reuse
+        // the complete grid and remember which camera it was selected for.
+        view=p.plannedView;
     }
     const bool sameView=p.havePlan && p.plannedView.eye==view.eye && p.plannedView.projection==view.projection &&
         p.plannedView.right==view.right && p.plannedView.up==view.up && p.plannedView.front==view.front &&

@@ -65,6 +65,9 @@ __inline__ __device__ float3 zenoSharcMaterialDemodulation(const MatOutput& mate
 
 extern "C" __global__ void __closesthit__shadow_opaque()
 {
+#if defined(ZENO_WATER_ONLY)
+    waterGeometry::recordHit(false);
+#endif
     auto prd=getPRD<ShadowPRD>();
     prd->radiance=make_float3(0.f);
     prd->attanuation=make_float3(0.f);
@@ -150,6 +153,11 @@ static __forceinline__ __device__ bool indexedClusterHit()
 template<bool ClosestHit>
 __forceinline__ __device__ void evaluateShadowCutout()
 {
+#if defined(ZENO_WATER_ONLY)
+    // Traversal can visit a shadow candidate behind the eventual blocker.
+    // Keep its waves current without requesting camera-space tessellation.
+    waterGeometry::recordHit(false);
+#endif
     auto rt_data = (HitGroupData*)optixGetSbtDataPointer();
 
     auto prd = getPRD<ShadowPRD>();
@@ -379,6 +387,13 @@ extern "C" __global__ void __closesthit__radiance()
 {
     const bool clusterHit = indexedClusterHit();
     RadiancePRD* prd = getPRD();
+#if defined(ZENO_WATER_ONLY)
+    // A mirror or clear transmission can preserve the camera footprint.
+    // Allow one pixel of additional angular spread along the specular path.
+    if(!prd->test_distance)
+        waterGeometry::recordHit(prd->depth==0 ||
+            (prd->diffDepth==0 && prd->textureConeSpread<=2.f*prd->pixel_area));
+#endif
     if constexpr (structuredHit) {
         if (params.cluster_debug_view && !prd->test_distance) {
             const auto c = structuredGeometry::debug(params.cluster_debug_view);

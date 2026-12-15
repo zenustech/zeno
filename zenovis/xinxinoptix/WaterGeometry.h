@@ -4,6 +4,15 @@
 // Geometry decoding for structured water clusters. Materials are evaluated by
 // the same bound callable used by ordinary primitives.
 namespace waterGeometry {
+__forceinline__ __device__ void recordHit(bool needsDetail) {
+    if(!params.water.hits)return;
+    const unsigned slot=optixGetClusterId()>>zeno_water_device::ObjectClusterBits;
+    if(slot>=params.water.objectCount)return;
+    const auto pixel=optixGetLaunchIndex();
+    const auto stripe=(pixel.x+37u*pixel.y)%zeno_water_device::HitMaskStripes;
+    auto* words=needsDetail?params.water.hits->detail:params.water.hits->waves;
+    atomicOr(&words[stripe],1ull<<slot);
+}
 __forceinline__ __device__ const zeno_water_device::Launch* object(unsigned& id) {
     const auto slot=id>>zeno_water_device::ObjectClusterBits;
     id&=zeno_water_device::ObjectClusterSpan-1;

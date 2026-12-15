@@ -47,6 +47,7 @@ struct Statistics {
     bool pending=false, qualityLimited=false, reusedTopology=false;
 };
 void validate(const Settings& settings);
+enum class Demand { None, Waves, Detail };
 class Runtime {
     struct Impl;
     std::unique_ptr<Impl> impl;
@@ -57,7 +58,8 @@ public:
     Runtime& operator=(const Runtime&)=delete;
     // One pending complete surface at most. Interactive frames retain the
     // previous complete surface while its replacement builds on another stream.
-    bool update(OptixDeviceContext context,uint32_t maxSbt,const std::vector<Settings>& surfaces,View view,bool interactive);
+    bool update(OptixDeviceContext context,uint32_t maxSbt,const std::vector<Settings>& surfaces,View view,
+                bool interactive,Demand demand=Demand::Detail);
     void rendered(cudaStream_t stream,bool auxiliary=false);
     static void resolveMotion(const SurfaceMotionInput&, Runtime* const* sources,
                               size_t count);

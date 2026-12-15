@@ -14,7 +14,12 @@ bool equal(const zeno_water_device::Launch& a,const zeno_water_device::Launch& b
 }
 }
 struct SceneRuntime::Impl {
-    struct Source {std::unique_ptr<Runtime> runtime;unsigned slot=0;bool visible=false;uint64_t nativeVersion=0,version=0,nativeContentVersion=0,contentVersion=0;};
+    struct Source {
+        std::unique_ptr<Runtime> runtime;
+        unsigned slot=0;
+        bool visible=false;
+        uint64_t nativeVersion=0,version=0,nativeContentVersion=0,contentVersion=0;
+    };
     std::map<std::string,Source> sources;
     std::vector<PublishedSurface> published;
     std::vector<zeno_water_device::Launch> directory;
@@ -22,6 +27,18 @@ struct SceneRuntime::Impl {
     zeno_water_device::Launch* upload=nullptr;
     cudaEvent_t copied{};
     bool haveCopy=false;
+    using HitMask=zeno_water_device::HitMask;
+    struct Feedback {
+        uint64_t detail=0,waves=0;
+        Demand demand(unsigned slot) const {
+            const auto bit=1ull<<slot;
+            return (detail&bit)?Demand::Detail:(waves&bit)?Demand::Waves:Demand::None;
+        }
+    };
+    Feedback previous{};
+    HitMask *deviceHits=nullptr,*hostHits=nullptr;
+    cudaEvent_t hitsReady{};
+    bool collecting=false,reading=false;
     uint64_t slots=0,nextVersion=0,nextContentVersion=0;
     Statistics stats;
     Impl() {
@@ -29,7 +46,12 @@ struct SceneRuntime::Impl {
             check(cudaHostAlloc(reinterpret_cast<void**>(&upload),sizeof(*upload)*zeno_water_device::MaxSceneSurfaces,cudaHostAllocDefault));
             check(cudaMallocAsync(reinterpret_cast<void**>(&deviceDirectory),sizeof(*deviceDirectory)*zeno_water_device::MaxSceneSurfaces,0));
             check(cudaEventCreateWithFlags(&copied,cudaEventDisableTiming));
+            check(cudaHostAlloc(reinterpret_cast<void**>(&hostHits),sizeof(HitMask),cudaHostAllocDefault));
+            check(cudaMallocAsync(reinterpret_cast<void**>(&deviceHits),sizeof(HitMask),0));
+            check(cudaEventCreateWithFlags(&hitsReady,cudaEventDisableTiming));
         } catch(...) {
+            if(hostHits)cudaFreeHost(hostHits);
+            if(deviceHits)cudaFreeAsync(deviceHits,0);
             if(upload)cudaFreeHost(upload);
             if(deviceDirectory)cudaFreeAsync(deviceDirectory,0);
             if(copied)cudaEventDestroy(copied);
@@ -38,10 +60,39 @@ struct SceneRuntime::Impl {
     }
     ~Impl() {
         sources.clear();
+        if(reading)cudaEventSynchronize(hitsReady);
+        if(hostHits)cudaFreeHost(hostHits);
+        if(deviceHits)cudaFreeAsync(deviceHits,0);
+        if(hitsReady)cudaEventDestroy(hitsReady);
         if(haveCopy)cudaEventSynchronize(copied);
         if(upload)cudaFreeHost(upload);
         if(deviceDirectory)cudaFreeAsync(deviceDirectory,0);
         if(copied)cudaEventDestroy(copied);
+    }
+    // One asynchronous readback per interactive launch. Missing or late
+    // feedback keeps all sources active, without waiting on the render stream.
+    Feedback beginFeedback(bool interactive) {
+        collecting=false;
+        constexpr Feedback full{~uint64_t(0),0};
+        Feedback hits=full;
+        if(reading) {
+            const auto status=cudaEventQuery(hitsReady);
+            if(status==cudaErrorNotReady)return full;
+            check(status);
+            reading=false;
+            hits={};
+            for(auto word:hostHits->detail)hits.detail|=word;
+            for(auto word:hostHits->waves)hits.waves|=word;
+        }
+        if(!interactive)return full;
+        // The renderer orders its ray stream after stream 0's resource updates.
+        check(cudaMemsetAsync(deviceHits,0,sizeof(HitMask),0));
+        collecting=true;
+        // Require two complete misses before lowering demand. A single hit
+        // raises it immediately, independently for each surface.
+        const Feedback recent{hits.detail|previous.detail,hits.waves|previous.waves};
+        previous=hits;
+        return recent;
     }
     unsigned allocateSlot() {
         for(unsigned slot=0;slot<zeno_water_device::MaxSceneSurfaces;++slot)if(!(slots&(1ull<<slot))) {
@@ -54,6 +105,7 @@ SceneRuntime::SceneRuntime():impl(std::make_unique<Impl>()){}
 SceneRuntime::~SceneRuntime()=default;
 bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::vector<SceneSurface>& surfaces,View view,bool interactive) {
     const auto begin=std::chrono::steady_clock::now();auto& p=*impl;bool changed=false;
+    const auto hits=p.beginFeedback(interactive);
     std::set<std::string> live;
     for(const auto& input:surfaces)if(!live.insert(input.key).second)throw std::runtime_error("Duplicate water resource: "+input.key);
     for(auto it=p.sources.begin();it!=p.sources.end();) {
@@ -68,7 +120,8 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
         if(input.visible) {
             if(!source.runtime)source.runtime=std::make_unique<Runtime>();
             auto settings=input.settings;settings.clusterIdBase=source.slot*zeno_water_device::ObjectClusterSpan;
-            source.runtime->update(context,maxSbt,{settings},view,interactive);
+            source.runtime->update(context,maxSbt,{settings},view,interactive,
+                                   sourceChanged?Demand::Detail:hits.demand(source.slot));
             const auto s=source.runtime->statistics();sourceChanged|=source.nativeVersion!=s.revision;
             contentChanged|=source.nativeContentVersion!=s.contentRevision;
             source.nativeContentVersion=s.contentRevision;
@@ -102,16 +155,24 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
         if(!directory.empty())check(cudaMemcpyAsync(p.deviceDirectory,p.upload,directory.size()*sizeof(*p.upload),cudaMemcpyHostToDevice,0));
         check(cudaEventRecord(p.copied,0));p.haveCopy=true;p.directory=std::move(directory);
     }
-    total.bytes+=sizeof(zeno_water_device::Launch)*zeno_water_device::MaxSceneSurfaces;
+    total.bytes+=sizeof(zeno_water_device::Launch)*zeno_water_device::MaxSceneSurfaces+sizeof(Impl::HitMask);
     total.revision=p.stats.revision+(changed?1:0);if(total.minDepth==~0u)total.minDepth=0;
     total.contentRevision=p.nextContentVersion;
     total.submitMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     p.stats=total;return changed;
 }
 void SceneRuntime::rendered(cudaStream_t stream,bool auxiliary) {
+    if(!auxiliary && impl->collecting) {
+        check(cudaMemcpyAsync(impl->hostHits,impl->deviceHits,sizeof(Impl::HitMask),cudaMemcpyDeviceToHost,stream));
+        check(cudaEventRecord(impl->hitsReady,stream));
+        impl->reading=true;
+        impl->collecting=false;
+    }
     for(auto& [_,source]:impl->sources)if(source.visible && source.runtime)source.runtime->rendered(stream,auxiliary);
 }
-zeno_water_device::SceneLaunch SceneRuntime::launch() const {return {impl->deviceDirectory,unsigned(impl->directory.size())};}
+zeno_water_device::SceneLaunch SceneRuntime::launch() const {
+    return {impl->deviceDirectory,unsigned(impl->directory.size()),impl->collecting?impl->deviceHits:nullptr};
+}
 void SceneRuntime::resolveMotion(const SurfaceMotionInput& input) {
     std::array<Runtime*, zeno_water_device::MaxSceneSurfaces> sources;
     size_t count = 0;
