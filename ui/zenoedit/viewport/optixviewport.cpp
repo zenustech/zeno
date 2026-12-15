@@ -276,6 +276,7 @@ void OptixWorker::updateFrame()
     if (m_bRecording)
         return;
     initializeCameraSessionFromEnvironment();
+    zeno::getSession().globalComm->requestPlaybackFrames();
 
     const char* timing=std::getenv("ZENO_OPTIX_RENDER_TIMING");
     const bool verbose=timing && timing[0]=='1';
@@ -329,7 +330,7 @@ void OptixWorker::updateFrame()
 
 void OptixWorker::onPlayToggled(bool bToggled)
 {
-    if(bToggled)zeno::getSession().globalComm->preloadPlaybackFrames();
+    if(bToggled)zeno::getSession().globalComm->requestPlaybackFrames();
     if (bToggled && !m_zenoVis->isPlaying()) {
         // Start animation with the same clean RR history as a preset switch,
         // instead of carrying reconstruction from a converged static view.

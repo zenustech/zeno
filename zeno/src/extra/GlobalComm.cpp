@@ -20,6 +20,10 @@
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/prettywriter.h>
 #include <rapidjson/document.h>
+#ifdef _WIN32
+#include <Windows.h>
+#undef GetObject
+#endif
 #include <zeno/types/IObjectXMacro.h>
 #include <zeno/core/Session.h>
 #include <zeno/funcs/ParseObjectFromUi.h>
@@ -80,7 +84,56 @@ ZENO_API GlobalComm::PlaybackCacheStats GlobalComm::playbackCacheStats() const {
     return m_playbackCache?m_playbackCache->stats:PlaybackCacheStats{};
 }
 
+namespace {
+size_t playbackRamBudget() {
+    constexpr uint64_t GiB=uint64_t(1024)*1024*1024;
+    uint64_t physical=0,available=0;
+#ifdef _WIN32
+    MEMORYSTATUSEX memory{};memory.dwLength=sizeof(memory);
+    if(GlobalMemoryStatusEx(&memory)){physical=memory.ullTotalPhys;available=memory.ullAvailPhys;}
+#elif defined(__linux__)
+    const auto pages=sysconf(_SC_PHYS_PAGES),freePages=sysconf(_SC_AVPHYS_PAGES),pageSize=sysconf(_SC_PAGESIZE);
+    if(pages>0 && freePages>0 && pageSize>0){physical=uint64_t(pages)*pageSize;available=uint64_t(freePages)*pageSize;}
+#endif
+    if(!physical)return size_t(4*GiB);
+    // This is pageable scene data, shared between prepared timeline frames.
+    return size_t(std::min({uint64_t(32*GiB),physical/4,available/3}));
+}
+}
+ZENO_API GlobalComm::~GlobalComm() {
+    {std::lock_guard lock(m_mtx);++m_cacheGeneration;}
+    if(m_playbackPrepare.valid())m_playbackPrepare.wait();
+}
+ZENO_API void GlobalComm::requestPlaybackFrames(size_t budgetBytes) {
+    std::lock_guard lock(m_mtx);
+    if(cacheFramePath.empty() || !maxCachedFrames || m_playbackCache ||
+       (m_playbackRequestedGeneration==m_cacheGeneration && m_playbackRequestedBudget==budgetBytes))return;
+    if(m_playbackPrepare.valid()) {
+        if(m_playbackPrepare.wait_for(std::chrono::seconds(0))!=std::future_status::ready)return;
+        m_playbackPrepare.get();
+    }
+    // Wait for a complete timeline. A single attempt owns its generation;
+    // frame changes never append more work to a growing request queue.
+    if(endFrameNumber<beginFrameNumber || m_frames.size()!=size_t(endFrameNumber-beginFrameNumber+1) ||
+       m_frames.size()<3 || std::any_of(m_frames.begin(),m_frames.end(),[](const auto& f){return f.frame_state!=FRAME_COMPLETED;}))return;
+    const auto generation=m_cacheGeneration;
+    m_playbackRequestedGeneration=generation;m_playbackRequestedBudget=budgetBytes;
+    try {
+        m_playbackPrepare=std::async(std::launch::async,[this,budgetBytes,generation] {
+            try{preparePlaybackFrames(budgetBytes,generation);}
+            catch(const std::exception& error){log_warn("Playback frame preparation failed: {}",error.what());}
+            catch(...){log_warn("Playback frame preparation failed");}
+        });
+    } catch(const std::exception& error) {log_warn("Cannot start playback preparation: {}",error.what());}
+}
 ZENO_API void GlobalComm::preloadPlaybackFrames(size_t budgetBytes) {
+    preparePlaybackFrames(budgetBytes,~uint64_t(0));
+}
+void GlobalComm::preparePlaybackFrames(size_t budgetBytes,uint64_t expectedGeneration) {
+    if(!budgetBytes){std::lock_guard lock(m_mtx);m_playbackCache.reset();++m_cacheGeneration;return;}
+    std::lock_guard prepareLock(m_playbackPrepareMutex);
+    const bool automatic=budgetBytes==~size_t(0);
+    if(automatic)budgetBytes=playbackRamBudget();
     const auto start=std::chrono::steady_clock::now();
     std::string path;
     int begin=0,end=0;
@@ -88,8 +141,10 @@ ZENO_API void GlobalComm::preloadPlaybackFrames(size_t budgetBytes) {
     std::vector<int> completed;
     {
         std::lock_guard lock(m_mtx);
+        if(expectedGeneration!=~uint64_t(0) && expectedGeneration!=m_cacheGeneration)return;
         if(cacheFramePath.empty() || !maxCachedFrames)return;
-        if(!budgetBytes){m_playbackCache.reset();++m_cacheGeneration;return;}
+        if(automatic && m_playbackCache)return;
+        if(!budgetBytes)return;
         if(m_playbackCache && m_playbackCache->stats.budgetBytes==budgetBytes)return;
         if(m_playbackCache){m_playbackCache.reset();++m_cacheGeneration;}
         path=cacheFramePath;begin=beginFrameNumber;end=endFrameNumber;generation=m_cacheGeneration;
@@ -104,6 +159,7 @@ ZENO_API void GlobalComm::preloadPlaybackFrames(size_t budgetBytes) {
     std::array<std::shared_ptr<const nlohmann::json>,2> topologies;
     int previous=-1;
     for(const auto frame:completed) {
+        {std::lock_guard lock(m_mtx);if(generation!=m_cacheGeneration)return;}
         const auto token=PlaybackCache::token(std::filesystem::u8path(path),frame);
         if(!token.valid)continue;
         const auto dir=std::filesystem::u8path(path)/std::to_string(1000000+frame).substr(1);
@@ -197,7 +253,7 @@ int secondLastColonIdx(const std::string& str) {
     return -1;
 }
 
-std::vector<std::filesystem::path> cachepath(4);
+
 void GlobalComm::toDisk(std::string cachedir, int frameid, GlobalComm::ViewObjects &objs, std::string runtype, bool balways, std::string fileName, bool isStampModeInit) {
     if (cachedir.empty()) return;
     m_playbackCache.reset();++m_cacheGeneration;
@@ -503,6 +559,7 @@ void GlobalComm::toDisk(std::string cachedir, int frameid, GlobalComm::ViewObjec
         }
     }
 
+    std::array<std::filesystem::path,4> cachepath;
     cachepath[0] = dir / "lightCameraObj.zencache";
     cachepath[1] = dir / "materialObj.zencache";
     cachepath[2] = dir / "matrixObj.zencache";
@@ -575,6 +632,7 @@ bool GlobalComm::fromDisk(std::string cachedir, int frameid, GlobalComm::ViewObj
     //    runtype = "RunAll";
     //}
 
+    std::array<std::filesystem::path,4> cachepath;
     cachepath[0] = dir / "lightCameraObj.zencache";
     cachepath[1] = dir / "materialObj.zencache";
     cachepath[2] = dir / "matrixObj.zencache";
@@ -833,6 +891,7 @@ std::shared_ptr<IObject> GlobalComm::fromDiskReadObject(std::string cachedir, in
 
     std::string runtype = std::get<0>(getRunType(dir));
 
+    std::array<std::filesystem::path,4> cachepath;
     cachepath[0] = dir / "lightCameraObj.zencache";
     cachepath[1] = dir / "materialObj.zencache";
     cachepath[2] = dir / "matrixObj.zencache";

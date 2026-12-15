@@ -3,6 +3,7 @@
 #include <zeno/core/IObject.h>
 #include <zeno/utils/PolymorphicMap.h>
 #include <memory>
+#include <future>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -16,6 +17,7 @@
 namespace zeno {
 using Json = nlohmann::json;
 struct GlobalComm {
+    ZENO_API ~GlobalComm();
     using ViewObjects = PolymorphicMap<std::map<std::string, std::shared_ptr<IObject>>>;
 
     enum FRAME_STATE {
@@ -62,7 +64,10 @@ struct GlobalComm {
         size_t frames=0, estimatedBytes=0, budgetBytes=0;
         double preparationMs=0;
     };
-    ZENO_API void preloadPlaybackFrames(size_t budgetBytes=size_t(4)*1024*1024*1024);
+    // The automatic RAM limit is bounded by physical and currently available
+    // memory. An explicit byte budget retains its existing meaning; zero clears.
+    ZENO_API void preloadPlaybackFrames(size_t budgetBytes=~size_t(0));
+    ZENO_API void requestPlaybackFrames(size_t budgetBytes=~size_t(0));
     ZENO_API PlaybackCacheStats playbackCacheStats() const;
     ZENO_API void clearState();
     ZENO_API void clearFrameState();
@@ -95,6 +100,11 @@ private:
     struct PlaybackCache;
     std::shared_ptr<PlaybackCache> m_playbackCache;
     uint64_t m_cacheGeneration=0;
+    std::mutex m_playbackPrepareMutex;
+    std::future<void> m_playbackPrepare;
+    uint64_t m_playbackRequestedGeneration=~uint64_t(0);
+    size_t m_playbackRequestedBudget=0;
+    void preparePlaybackFrames(size_t budgetBytes,uint64_t expectedGeneration);
     void releaseCachedFrame(int frameid);
     ViewObjects const *_getViewObjects(const int frameidm, uintptr_t sceneIdn, std::string& runtype, bool& hasStamp);
 };

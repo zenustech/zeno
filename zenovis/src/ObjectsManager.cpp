@@ -100,6 +100,12 @@ bool ObjectsManager::load_objects(std::map<std::string, std::shared_ptr<zeno::IO
         auto* primitive=dynamic_cast<zeno::PrimitiveObject*>(obj.get());
         if(primitive) {
             if(primitive->userData().get2<int>("isRealTimeObject",0))nextLights.emplace(key,obj);
+        } else if(dynamic_cast<const zeno::DummyObject*>(obj.get())) {
+            // Static cache stubs retain the last resolved value. Lights have
+            // their own frame map, including live edits that need not replace
+            // the ordinary static-object carrier.
+            const auto previous=lightObjects.find(key);
+            if(previous!=lightObjects.end())nextLights.emplace(key,previous->second);
         }
         if(!ins.may_emplace(key)) {
             if(materialOnly && shaderObject(obj.get()) && objects.m_next.m_curr.at(key)!=obj) {
