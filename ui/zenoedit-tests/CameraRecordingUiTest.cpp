@@ -4,6 +4,7 @@
 #include <zenoio/writer/zsgwriter.h>
 #include <zenovis/CameraSession.h>
 #include <QPushButton>
+#include <QToolButton>
 #include <QLabel>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -41,8 +42,13 @@ int runCameraRecordingUiTest(ZenoMainWindow &window) {
         auto model = graphs.openZsgFile(qEnvironmentVariable("ZENO_TEST_CAMERA_RECORDING_GRAPH"));
         check(model != nullptr, "Test graph could not be loaded");
         auto pane = std::make_unique<ZRayTracingPane>();
+        auto diagnostics = pane->findChild<QToolButton *>("streamingDiagnostics");
+        check(diagnostics && !diagnostics->isChecked(), "Streaming diagnostics should start collapsed");
+        diagnostics->click();
         auto button = pane->findChild<QPushButton *>("recordCameraSession");
-        check(button != nullptr, "Recording button is missing");
+        check(button && button->isVisibleTo(pane.get()), "Recording button is missing");
+        auto mark = pane->findChild<QPushButton *>("markCameraHitch");
+        check(mark && mark->isHidden(), "Hitch marker should only appear while recording");
         std::puts("[camera recording UI] clicking Start with loaded graph");
         std::fflush(stdout);
         button->click();
@@ -57,8 +63,7 @@ int runCameraRecordingUiTest(ZenoMainWindow &window) {
               "Snapshot provenance missing");
         check(readJson(folder + "/schema.json").value("version").toInt() == 1, "Recording schema missing");
         const auto markedLabel = ZRayTracingPane::tr("Mark hitch (%1)").arg(1);
-        auto mark = pane->findChild<QPushButton *>("markCameraHitch");
-        check(mark && mark->isEnabled(), "Hitch marker control is unavailable");
+        check(mark->isVisibleTo(pane.get()) && mark->isEnabled(), "Hitch marker control is unavailable");
         auto statusLabel = pane->findChild<QLabel *>("cameraRecordingStatus");
         check(statusLabel != nullptr, "Missing recording status");
         auto previousStatus = statusLabel->text();
@@ -91,12 +96,15 @@ int runCameraRecordingUiTest(ZenoMainWindow &window) {
         });
         worker.join();
         pane = std::make_unique<ZRayTracingPane>();
+        diagnostics = pane->findChild<QToolButton *>("streamingDiagnostics");
+        check(diagnostics && diagnostics->isChecked(), "Active recording controls must reopen expanded");
         button = pane->findChild<QPushButton *>("recordCameraSession");
         check(button && button->text() == ZRayTracingPane::tr("Stop camera recording"),
               "Reopened preferences lost recording state");
         mark = pane->findChild<QPushButton *>("markCameraHitch");
         check(mark && mark->text() == markedLabel, "Reopening preferences lost marker feedback");
         button->click();
+        check(mark->isHidden(), "Hitch marker stayed visible after recording stopped");
         s = cr::status();
         check(!s.active && s.frames == 8 && !s.droppedBatches && s.error.empty(),
               "Stop button did not finish recording");

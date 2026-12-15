@@ -20,7 +20,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QDateTime>
-#include <QStandardItemModel>
+#include <QToolButton>
 #include <algorithm>
 
 //Language Pane
@@ -202,22 +202,14 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
 
     m_pDenoise = new QCheckBox;
     m_pDenoise->setChecked(settingOr(zsRayTracingDenoise, false).toBool());
-    m_pDenoiserBackend = new QComboBox;
-    m_pDenoiserBackend->addItem(tr("OptiX"), "optix");
-    m_pDenoiserBackend->addItem(tr("DLSS-RR Preset D"), "dlss-d");
-    m_pDenoiserBackend->addItem(tr("DLSS-RR Preset E"), "dlss-e");
-    m_pDenoiserBackend->addItem(tr("DLSS-RR Preset F"), "dlss-f");
-    m_pDenoiserBackend->setCurrentIndex(m_pDenoiserBackend->findData(inst.rayTracingDenoiser()));
-    m_pDenoiserBackend->setToolTip(tr("DLSS denoises at viewport resolution. Unsupported GPUs, drivers, or cameras use OptiX."));
-    const bool dlssBuilt = zenovis::dlssAvailableInBuild();
-    auto* dlssBuildSupport = new QLabel(dlssBuilt ? tr("DLSS-RR support is included in this build.") :
-        tr("DLSS-RR is not included in this build. OptiX denoising will be used."));
-    dlssBuildSupport->setObjectName("dlssBuildSupport");
-    dlssBuildSupport->setWordWrap(true);
-    if (!dlssBuilt) {
-        if (auto* model = qobject_cast<QStandardItemModel*>(m_pDenoiserBackend->model()))
-            for (int i = 1; i < m_pDenoiserBackend->count(); ++i)
-                model->item(i)->setEnabled(false);
+    if (zenovis::dlssAvailableInBuild()) {
+        m_pDenoiserBackend = new QComboBox;
+        m_pDenoiserBackend->addItem(tr("OptiX"), "optix");
+        m_pDenoiserBackend->addItem(tr("DLSS-RR Preset D"), "dlss-d");
+        m_pDenoiserBackend->addItem(tr("DLSS-RR Preset E"), "dlss-e");
+        m_pDenoiserBackend->addItem(tr("DLSS-RR Preset F"), "dlss-f");
+        m_pDenoiserBackend->setCurrentIndex(m_pDenoiserBackend->findData(inst.rayTracingDenoiser()));
+        m_pDenoiserBackend->setToolTip(tr("DLSS denoises at viewport resolution. Unsupported GPUs, drivers, or cameras use OptiX."));
     }
 
     m_pMaxBounce = new QSpinBox;
@@ -324,14 +316,14 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
 
     m_pClasAdaptiveLod = new QCheckBox;
     m_pClasAdaptiveLod->setChecked(settingOr(zsClasAdaptiveLod,true).toBool());
-    m_pClasAdaptiveLod->setToolTip(tr("Adapt geometry quality to streaming pressure. Coarsen above 85% pool occupancy and recover below 70%. Off holds the requested error; insufficient budgets are reported in the status below."));
+    m_pClasAdaptiveLod->setToolTip(tr("Coarsen above 85% pool usage and recover below 70%. Turn off to hold the requested error. See Streaming diagnostics for the effective error and pool usage."));
     m_pClasPixelError = new QDoubleSpinBox;
     m_pClasPixelError->setDecimals(2);
     m_pClasPixelError->setRange(0.,1024.);
     m_pClasPixelError->setSingleStep(.25);
-    m_pClasPixelError->setSpecialValueText(tr("Use asset setting"));
+    m_pClasPixelError->setSpecialValueText(tr("Asset"));
     m_pClasPixelError->setValue(settingOr(zsClasPixelError,0.).toDouble());
-    m_pClasPixelError->setToolTip(tr("Requested geometric error in pixels. Smaller values request more detail. Zero uses the asset node's value. Changes apply without reloading the graph or cache."));
+    m_pClasPixelError->setToolTip(tr("Smaller values request more detail. Asset (0) uses each asset node's pixel error. Changes apply without reloading the graph or cache."));
     auto applyLod = [this]() {
         auto& settings = ZenoSettingsManager::GetInstance();
         settings.setValue(zsClasAdaptiveLod,m_pClasAdaptiveLod->isChecked());
@@ -342,22 +334,15 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
     };
     connect(m_pClasAdaptiveLod,&QCheckBox::toggled,this,[applyLod](bool){applyLod();});
     connect(m_pClasPixelError,QOverload<double>::of(&QDoubleSpinBox::valueChanged),this,[applyLod](double){applyLod();});
-    m_pClasLodStatus = new QLabel(tr("No CLAS asset"));
-    m_pClasLodStatus->setWordWrap(true);
-    auto refreshLod = [this]() {
-        QString status;
-        if(auto main=zenoApp->getMainWindow())
-            for(auto viewport:main->viewports())
-                if(viewport && viewport->isVisible() && !viewport->clasLodStatus().isEmpty()) {
-                    status=viewport->clasLodStatus();break;
-                }
-        m_pClasLodStatus->setText(status.isEmpty()?tr("No CLAS asset"):status);
-    };
-    auto lodTimer=new QTimer(this);
-    connect(lodTimer,&QTimer::timeout,this,refreshLod);
-    lodTimer->start(500);
-    refreshLod();
-    QGridLayout* pLayout = new QGridLayout(this);
+
+    auto scroll = new QScrollArea(this);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    auto page = new QVBoxLayout(this);
+    page->setContentsMargins(0, 0, 0, 0);
+    page->addWidget(scroll);
+    auto controls = new QWidget;
+    QGridLayout* pLayout = new QGridLayout(controls);
     pLayout->addWidget(new QLabel(tr("Enable Shift change FOV")), 0, 0);
     pLayout->addWidget(m_pEnableShiftChangeFOV, 0, 1);
     pLayout->addWidget(new QLabel(tr("Viewport Point Size scale")), 1, 0);
@@ -366,11 +351,10 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
     pLayout->addWidget(m_pViewportSampleNumber, 2, 1);
     pLayout->addWidget(new QLabel(tr("Denoise")), 3, 0);
     pLayout->addWidget(m_pDenoise, 3, 1);
-    pLayout->addWidget(new QLabel(tr("Denoiser")), 4, 0);
-    auto* denoiserLayout = new QVBoxLayout;
-    denoiserLayout->addWidget(m_pDenoiserBackend);
-    denoiserLayout->addWidget(dlssBuildSupport);
-    pLayout->addLayout(denoiserLayout, 4, 1);
+    if (m_pDenoiserBackend) {
+        pLayout->addWidget(new QLabel(tr("Denoiser")), 4, 0);
+        pLayout->addWidget(m_pDenoiserBackend, 4, 1);
+    }
     pLayout->addWidget(new QLabel(tr("Max Bounce")), 5, 0);
     pLayout->addWidget(m_pMaxBounce, 5, 1);
     pLayout->addWidget(new QLabel(tr("Enable SHARC")), 6, 0);
@@ -401,7 +385,7 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
     pLayout->addWidget(m_pClasHistoryLimit, 18, 1);
     pLayout->addWidget(new QLabel(tr("Two-sided imported opaque materials")), 19, 0);
     pLayout->addWidget(m_pClasTwoSidedOpaque, 19, 1);
-    pLayout->addWidget(new QLabel(tr("CLAS requested pixel error")),20,0);
+    pLayout->addWidget(new QLabel(tr("CLAS error (px)")),20,0);
     pLayout->addWidget(m_pClasPixelError,20,1);
     pLayout->addWidget(new QLabel(tr("Adaptive CLAS LOD")),21,0);
     pLayout->addWidget(m_pClasAdaptiveLod,21,1);
@@ -409,13 +393,44 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
     logUpdates->setObjectName(zsClasLogUpdates);
     logUpdates->setChecked(settingOr(zsClasLogUpdates, false).toBool());
     logUpdates->setToolTip(tr("Print CLAS residency and water build statistics when geometry updates. "
-                              "Warnings, errors and the live LOD status remain visible when disabled."));
+                              "Warnings, errors and Streaming diagnostics remain available when disabled."));
     connect(logUpdates, &QCheckBox::toggled, this, [](bool enabled) {
         ZenoSettingsManager::GetInstance().setValue(zsClasLogUpdates, enabled);
     });
     pLayout->addWidget(new QLabel(tr("Log CLAS and water updates")),22,0);
     pLayout->addWidget(logUpdates,22,1);
-    pLayout->addWidget(m_pClasLodStatus,23,0,1,2);
+    auto diagnosticsToggle = new QToolButton(this);
+    diagnosticsToggle->setObjectName("streamingDiagnostics");
+    diagnosticsToggle->setText(tr("Streaming diagnostics"));
+    diagnosticsToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    diagnosticsToggle->setArrowType(Qt::RightArrow);
+    diagnosticsToggle->setCheckable(true);
+    diagnosticsToggle->setAutoRaise(true);
+    diagnosticsToggle->setStyleSheet("QToolButton { background: transparent; border: none; padding: 3px; }"
+                                     "QToolButton:hover, QToolButton:focus { background: rgba(255,255,255,24); }");
+    pLayout->addWidget(diagnosticsToggle, 23, 0, 1, 2, Qt::AlignLeft);
+
+    auto diagnostics = new QWidget(this);
+    auto tools = new QVBoxLayout(diagnostics);
+    tools->setContentsMargins(0, 0, 0, 0);
+    pLayout->addWidget(diagnostics, 24, 0, 1, 2);
+    auto lodStatus = new QLabel(tr("No CLAS asset"), diagnostics);
+    lodStatus->setWordWrap(true);
+    tools->addWidget(lodStatus);
+    auto refreshLod = [lodStatus] {
+        if (auto main = zenoApp->getMainWindow()) {
+            for (auto viewport : main->viewports()) {
+                if (!viewport || !viewport->isVisible())
+                    continue;
+                const auto status = viewport->clasLodStatus();
+                if (!status.isEmpty()) {
+                    lodStatus->setText(status);
+                    return;
+                }
+            }
+        }
+        lodStatus->setText(tr("No CLAS asset"));
+    };
     auto clearTextures=new QPushButton(tr("Clear Texture Residency"),this);
     clearTextures->setObjectName("clearTextureResidency");
     clearTextures->setAutoDefault(false);
@@ -424,7 +439,7 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
         if(auto main=zenoApp->getMainWindow())
             for(auto viewport:main->viewports())if(viewport)viewport->clearTextureResidency();
     });
-    pLayout->addWidget(clearTextures,24,0,1,2);
+    tools->addWidget(clearTextures);
     auto cameraRecord=new QPushButton(this);cameraRecord->setObjectName("recordCameraSession");cameraRecord->setAutoDefault(false);
     cameraRecord->setToolTip(tr("Start before running the graph. Records the rendered camera, idle timing and frame settings so the complete streaming workload can be replayed. No screenshots or texture payloads are saved."));
     auto cameraMark=new QPushButton(tr("Mark hitch"),this);cameraMark->setObjectName("markCameraHitch");cameraMark->setAutoDefault(false);
@@ -432,14 +447,20 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
     auto cameraFolder=new QPushButton(tr("Open recording folder"),this);cameraFolder->setObjectName("openCameraRecording");cameraFolder->setAutoDefault(false);
     auto cameraStatus=new QLabel(this);cameraStatus->setWordWrap(true);cameraStatus->setTextInteractionFlags(Qt::TextSelectableByMouse);
     cameraStatus->setObjectName("cameraRecordingStatus");
-    auto refreshRecording=[=] {
-        const auto s=zenovis::camera_session::status();
-        cameraRecord->setText(s.active?tr("Stop camera recording"):tr("Start camera recording"));
-        cameraMark->setEnabled(s.active);cameraFolder->setEnabled(!s.directory.empty());
-        cameraMark->setText(s.markers?tr("Mark hitch (%1)").arg(qulonglong(s.markers)):tr("Mark hitch"));
-        cameraStatus->setText(!s.error.empty()?QString::fromStdString(s.error):
-            s.directory.empty()?tr("Camera recording is off."):
-            tr("%1 | %2 frames | %3 dropped batches | %4 hitch markers\n%5").arg(s.active?tr("Recording"):tr("Saved")).arg(qulonglong(s.frames)).arg(qulonglong(s.droppedBatches)).arg(qulonglong(s.markers)).arg(QString::fromStdString(s.directory)));
+    auto refreshRecording = [=] {
+        const auto s = zenovis::camera_session::status();
+        cameraRecord->setText(s.active ? tr("Stop camera recording") : tr("Start camera recording"));
+        cameraMark->setVisible(s.active);
+        cameraFolder->setVisible(!s.directory.empty());
+        cameraStatus->setVisible(!s.error.empty() || !s.directory.empty());
+        cameraMark->setText(s.markers ? tr("Mark hitch (%1)").arg(qulonglong(s.markers)) : tr("Mark hitch"));
+        if (!s.error.empty()) {
+            cameraStatus->setText(QString::fromStdString(s.error));
+        } else if (!s.directory.empty()) {
+            cameraStatus->setText(tr("%1 | %2 frames | %3 dropped batches | %4 hitch markers\n%5")
+                .arg(s.active ? tr("Recording") : tr("Saved")).arg(qulonglong(s.frames))
+                .arg(qulonglong(s.droppedBatches)).arg(qulonglong(s.markers)).arg(QString::fromStdString(s.directory)));
+        }
     };
     connect(cameraRecord,&QPushButton::clicked,this,[=] {
         if(zenovis::camera_session::active()){zenovis::camera_session::stop();refreshRecording();return;}
@@ -460,12 +481,44 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
     });
     connect(cameraMark,&QPushButton::clicked,this,[=]{zenovis::camera_session::mark();refreshRecording();});
     connect(cameraFolder,&QPushButton::clicked,this,[]{const auto s=zenovis::camera_session::status();if(!s.directory.empty())QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(s.directory)));});
-    auto recordTimer=new QTimer(this);connect(recordTimer,&QTimer::timeout,this,refreshRecording);recordTimer->start(1000);refreshRecording();
-    pLayout->addWidget(cameraRecord,25,0);pLayout->addWidget(cameraMark,25,1);
-    pLayout->addWidget(cameraFolder,26,0,1,2);pLayout->addWidget(cameraStatus,27,0,1,2);
-    QSpacerItem* pSpacerItem = new QSpacerItem(10, 10, QSizePolicy::Expanding);
-    pLayout->addItem(pSpacerItem, 0, 2, 28);
+    auto recordingButtons = new QHBoxLayout;
+    recordingButtons->addWidget(cameraRecord);
+    recordingButtons->addWidget(cameraMark);
+    tools->addLayout(recordingButtons);
+    tools->addWidget(cameraFolder);
+    tools->addWidget(cameraStatus);
+    diagnostics->hide();
+    // Wait for the layout to include newly visible rows before scrolling.
+    auto revealDiagnostics = [=] {
+        QTimer::singleShot(0, scroll, [=] { scroll->ensureWidgetVisible(diagnostics); });
+    };
+    connect(cameraRecord, &QPushButton::clicked, this, revealDiagnostics);
+    auto timer = new QTimer(diagnostics);
+    connect(timer, &QTimer::timeout, this, [=] {
+        if (!diagnostics->isVisible())
+            return;
+        refreshLod();
+        if (zenovis::camera_session::active() || cameraMark->isVisible())
+            refreshRecording();
+    });
+    connect(diagnosticsToggle, &QToolButton::toggled, this, [=](bool open) {
+        diagnosticsToggle->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
+        diagnostics->setVisible(open);
+        if (open) {
+            refreshLod();
+            refreshRecording();
+            timer->start(500);
+            revealDiagnostics();
+        } else {
+            timer->stop();
+        }
+    });
+    pLayout->setColumnStretch(2, 1);
     pLayout->setAlignment(Qt::AlignLeft | Qt::AlignTop);
+    scroll->setWidget(controls);
+    scroll->viewport()->setAutoFillBackground(false);
+    controls->setAutoFillBackground(false);
+    diagnosticsToggle->setChecked(zenovis::camera_session::active());
 }
 
 void ZRayTracingPane::saveValue()
@@ -485,9 +538,11 @@ void ZRayTracingPane::saveValue()
     inst.setValue(zsEnableShiftChangeFOV, m_pEnableShiftChangeFOV->checkState() == Qt::Checked);
     inst.setValue(zsViewportPointSizeScale, m_pViewportPointSizeScaleSpinBox->value());
     inst.setValue(zsRayTracingDenoise, m_pDenoise->isChecked());
-    const QString denoiser = m_pDenoiserBackend->currentData().toString();
-    inst.setValue(zsRayTracingDenoiser, denoiser);
-    inst.setValue(zsRayTracingDlss, denoiser != "optix");
+    if (m_pDenoiserBackend) {
+        const QString denoiser = m_pDenoiserBackend->currentData().toString();
+        inst.setValue(zsRayTracingDenoiser, denoiser);
+        inst.setValue(zsRayTracingDlss, denoiser != "optix");
+    }
     inst.setValue(zsRayTracingMaxBounce, m_pMaxBounce->value());
     inst.setValue(zsClasTwoSidedOpaque, m_pClasTwoSidedOpaque->isChecked());
     inst.setValue(zsEnableSharc, m_pEnableSharc->isChecked());
