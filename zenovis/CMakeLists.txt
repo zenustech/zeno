@@ -7,6 +7,10 @@ file(GLOB_RECURSE stbi_source CONFIGURE_DEPENDS stbi/include/*.h stbi/src/*.cpp 
 
 add_library(zenovis OBJECT ${source} ${glad_source} ${stbi_source})
 find_package(Threads REQUIRED)
+add_executable(zeno_camera_session_test EXCLUDE_FROM_ALL tests/CameraSessionTest.cpp src/CameraSession.cpp)
+target_include_directories(zeno_camera_session_test PRIVATE include ../zeno/include ../zeno/tpls/include)
+target_link_libraries(zeno_camera_session_test PRIVATE Threads::Threads)
+target_compile_features(zeno_camera_session_test PRIVATE cxx_std_17)
 target_link_libraries(zenovis PRIVATE ${CMAKE_DL_LIBS})
 target_link_libraries(zenovis PUBLIC zeno)
 target_include_directories(zenovis PUBLIC

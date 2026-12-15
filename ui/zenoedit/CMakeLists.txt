@@ -1,4 +1,11 @@
 find_package(Qt5 COMPONENTS Widgets OpenGL Network REQUIRED)
+find_package(Threads REQUIRED)
+
+add_executable(zeno_viewport_frame_mailbox_test EXCLUDE_FROM_ALL
+    ../zenoedit-tests/ViewportFrameMailboxTest.cpp)
+target_include_directories(zeno_viewport_frame_mailbox_test PRIVATE viewport)
+target_link_libraries(zeno_viewport_frame_mailbox_test PRIVATE Qt5::Core Qt5::Gui Threads::Threads)
+target_compile_features(zeno_viewport_frame_mailbox_test PRIVATE cxx_std_17)
 
 message(STATUS "Found Qt5 version ${Qt5_VERSION}: ${Qt5_DIR}")
 
@@ -30,6 +37,11 @@ if (ZENO_WIN32_RC)
 endif()
 
 add_executable(zenoedit ${source} ${WIN32_RESOURCES})
+option(ZENO_CAMERA_RECORDING_UI_TEST "Enable the camera recording integration test in zenoedit" OFF)
+if (ZENO_CAMERA_RECORDING_UI_TEST)
+    target_sources(zenoedit PRIVATE ../zenoedit-tests/CameraRecordingUiTest.cpp)
+    set_property(SOURCE main.cpp APPEND PROPERTY COMPILE_DEFINITIONS ZENO_CAMERA_RECORDING_UI_TEST)
+endif()
 # Add a dependency to ensure that the resource file is deleted before being regenerated
 
 # add_dependencies(zenoedit clean_resource_file)

@@ -674,6 +674,8 @@ bool OptixWorker::recordFrame_impl(VideoRecInfo recInfo, int frame)
                 if(script.value("logSteps",true))
                     zeno::log_info("[viewport script] begin {} reload={}",label.toStdString(),step.value("reload",false));
                 options.set2("optix-test-phase",stepIndex-1);
+                if (step.contains("pathSampler"))
+                    options.set2("optix-path-sampler", step.at("pathSampler").get<int>());
                 options.set2("optix-test-freeze-geometry",step.value("freezeGeometry",false));
                 options.set2("optix-test-freeze-textures",step.value("freezeTextures",false));
                 const int ticks = step.at("ticks").get<int>();
