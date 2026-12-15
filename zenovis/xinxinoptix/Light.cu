@@ -21,6 +21,21 @@ static __inline__ __device__ bool isTriangleLightGAS(uint instanceId) {
     return ( instanceId == 0 );
 }
 
+#ifdef ZENO_SPHERE_LIGHT_INTERSECTION
+extern "C" __global__ void __intersection__sphere_light() {
+    const uint index=params.firstSphereLightIdx+optixGetPrimitiveIndex();
+    if (index>=params.num_lights) return;
+    const auto& sphere=params.lights[index].sphere;
+    const float3 origin=optixGetObjectRayOrigin();
+    const float3 d=optixGetObjectRayDirection();
+    float t0,t1;
+    if (!sphere.Intersect(origin,d,t0,t1)) return;
+    // Rejected or previously visited entry hits must still allow the exit.
+    if (t0>optixGetRayTmin() && t0<optixGetRayTmax() && optixReportIntersection(t0,0)) return;
+    if (t1>optixGetRayTmin() && t1<optixGetRayTmax() && t1!=t0) optixReportIntersection(t1,0);
+}
+#endif
+
 extern "C" __global__ void __closesthit__radiance()
 {
     RadiancePRD* prd = getPRD();
@@ -47,7 +62,7 @@ extern "C" __global__ void __closesthit__radiance()
     uint light_index = 0;
     bool ignore = false;
     const auto pType = optixGetPrimitiveType();
-    if (pType == OptixPrimitiveType::OPTIX_PRIMITIVE_TYPE_SPHERE) {
+    if (instanceId == 2) {
         ignore = params.firstSphereLightIdx == UINT_MAX;
         light_index = primitiveIndex + params.firstSphereLightIdx;
 
@@ -78,7 +93,7 @@ extern "C" __global__ void __closesthit__radiance()
 
     vec3 light_normal {};
 
-    if (pType == OptixPrimitiveType::OPTIX_PRIMITIVE_TYPE_SPHERE) {
+    if (instanceId == 2) {
         light_normal = normalize(P - light.sphere.center);
     } else {
         light_normal = light.N;
@@ -307,7 +322,7 @@ extern "C" __global__ void __anyhit__shadow_cutout()
     bool ignore = false;
     const auto pType = optixGetPrimitiveType();
 
-    if (pType == OptixPrimitiveType::OPTIX_PRIMITIVE_TYPE_SPHERE) {
+    if (instanceId == 2) {
 
         ignore = params.firstSphereLightIdx == UINT_MAX;
         light_index = primitiveIdx + params.firstSphereLightIdx;

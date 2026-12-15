@@ -47,6 +47,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <optional>
 #include <cstring>
 
@@ -1242,41 +1244,31 @@ static void buildLightSpheresGAS( PathTracerState& state, std::vector<float4>& l
         return;
     }
 
-    const size_t sphere_count = lightSpheres.size(); 
-
-    OptixAccelBuildOptions accel_options {};
-    accel_options.operation  = OPTIX_BUILD_OPERATION_BUILD;
-    accel_options.buildFlags = OPTIX_BUILD_FLAG_ALLOW_COMPACTION | OPTIX_BUILD_FLAG_ALLOW_RANDOM_VERTEX_ACCESS | OPTIX_BUILD_FLAG_ALLOW_RANDOM_INSTANCE_ACCESS;
-
-    raii<CUdeviceptr> d_vertex_buffer{}; 
-   
-    {
-        auto data_length = sizeof( float4 ) * sphere_count;
-
-        CUDA_CHECK( cudaMallocAsync( reinterpret_cast<void**>( &d_vertex_buffer.reset() ), data_length, 0) );
-        CUDA_CHECK( cudaMemcpy( reinterpret_cast<void*>( (CUdeviceptr)d_vertex_buffer ), lightSpheres.data(),
-                                data_length, cudaMemcpyHostToDevice ) );
+    // Built-in OptiX spheres cull exit hits. Analytic custom spheres also
+    // support cameras/scattering points inside a two-sided emitter.
+    std::vector<OptixAabb> bounds;
+    bounds.reserve(lightSpheres.size());
+    const float infinity=std::numeric_limits<float>::infinity();
+    for (const auto& sphere : lightSpheres) {
+        const float r=std::abs(sphere.w);
+        // Round outward so small spheres keep conservative bounds far from zero.
+        bounds.push_back({std::nextafter(sphere.x-r,-infinity),std::nextafter(sphere.y-r,-infinity),std::nextafter(sphere.z-r,-infinity),
+                          std::nextafter(sphere.x+r, infinity),std::nextafter(sphere.y+r, infinity),std::nextafter(sphere.z+r, infinity)});
     }
-    CUdeviceptr d_radius_buffer = (CUdeviceptr) ( (char*)d_vertex_buffer.handle + 12u );  
-
+    raii<CUdeviceptr> d_bounds;
+    CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&d_bounds.reset()),bounds.size()*sizeof(OptixAabb),0));
+    CUDA_CHECK(cudaMemcpy(reinterpret_cast<void*>(d_bounds.handle),bounds.data(),bounds.size()*sizeof(OptixAabb),cudaMemcpyHostToDevice));
+    uint32_t flags=OPTIX_GEOMETRY_FLAG_NONE;
     OptixBuildInput sphere_input{};
-
-    sphere_input.type                      = OPTIX_BUILD_INPUT_TYPE_SPHERES;
-    sphere_input.sphereArray.numVertices   = sphere_count;
-    sphere_input.sphereArray.vertexBuffers = &d_vertex_buffer;
-    sphere_input.sphereArray.radiusBuffers = &d_radius_buffer;
-    sphere_input.sphereArray.singleRadius = false;
-    sphere_input.sphereArray.vertexStrideInBytes = 16;
-    sphere_input.sphereArray.radiusStrideInBytes = 16;
-    //sphere_input.sphereArray.primitiveIndexOffset = 0;
-
-    std::vector<uint> sphere_input_flags(1, OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL);
-    
-    sphere_input.sphereArray.flags         = sphere_input_flags.data();
-    sphere_input.sphereArray.numSbtRecords = 1;
-    sphere_input.sphereArray.sbtIndexOffsetBuffer = 0;
-    // sphere_input.sphereArray.sbtIndexOffsetSizeInBytes = sizeof(uint);
-    // sphere_input.sphereArray.sbtIndexOffsetStrideInBytes = sizeof(uint);
+    sphere_input.type=OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+    sphere_input.customPrimitiveArray.aabbBuffers=&d_bounds.handle;
+    sphere_input.customPrimitiveArray.numPrimitives=unsigned(bounds.size());
+    sphere_input.customPrimitiveArray.flags=&flags;
+    sphere_input.customPrimitiveArray.numSbtRecords=1;
+    OptixAccelBuildOptions accel_options{};
+    accel_options.operation=OPTIX_BUILD_OPERATION_BUILD;
+    accel_options.buildFlags=OPTIX_BUILD_FLAG_ALLOW_COMPACTION |
+        OPTIX_BUILD_FLAG_ALLOW_RANDOM_VERTEX_ACCESS | OPTIX_BUILD_FLAG_ALLOW_RANDOM_INSTANCE_ACCESS;
 
     buildXAS(OptixUtil::context, accel_options, sphere_input, bufferGas, handleGas);
 }
@@ -1777,9 +1769,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     if (requireSphereLight && (refresh || !findShaderCore(ShaderCoreKey{"Light.cu", ShaderMark::Sphere}))) {
         OptixUtil::_compile_group.run([&] () {
             auto shader_string = sutil::lookupIncFile("Light.cu");
-            auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
-            shaderCore->moduleIS = &OptixUtil::sphere_ism;
-            shaderCore->loadProgram(3);
+            auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout", "__intersection__sphere_light");
+            shaderCore->loadProgram(3, {"--define-macro=ZENO_SPHERE_LIGHT_INTERSECTION=1"});
             storeShaderCore(ShaderCoreKey{"Light.cu", ShaderMark::Sphere}, shaderCore);
         });
     }

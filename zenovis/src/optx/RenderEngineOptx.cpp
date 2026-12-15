@@ -2787,9 +2787,9 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 unsigned int usesPrimitiveTypeFlags = 0u;
                 if (requireTriangObj || requireTriangLight)
                     usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
-                if (requireSphereObj || requireSphereLight)
+                if (requireSphereObj)
                     usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE;
-                if (requireVolumeObj)
+                if (requireVolumeObj || requireSphereLight)
                     usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
                 if (usesCurveTypeFlags)
                     usesPrimitiveTypeFlags |= usesCurveTypeFlags;
