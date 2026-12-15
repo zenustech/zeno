@@ -9,6 +9,7 @@
 #include <zenoui/comctrl/zlabel.h>
 #include "viewport/displaywidget.h"
 #include <zenovis/DrawOptions.h>
+#include <zenovis/RenderCapabilities.h>
 #include <zenovis/CameraSession.h>
 #include <zenoio/writer/zsgwriter.h>
 #include <zenomodel/include/graphsmanagment.h>
@@ -19,6 +20,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QDateTime>
+#include <QStandardItemModel>
 #include <algorithm>
 
 //Language Pane
@@ -207,6 +209,16 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
     m_pDenoiserBackend->addItem(tr("DLSS-RR Preset F"), "dlss-f");
     m_pDenoiserBackend->setCurrentIndex(m_pDenoiserBackend->findData(inst.rayTracingDenoiser()));
     m_pDenoiserBackend->setToolTip(tr("DLSS denoises at viewport resolution. Unsupported GPUs, drivers, or cameras use OptiX."));
+    const bool dlssBuilt = zenovis::dlssAvailableInBuild();
+    auto* dlssBuildSupport = new QLabel(dlssBuilt ? tr("DLSS-RR support is included in this build.") :
+        tr("DLSS-RR is not included in this build. OptiX denoising will be used."));
+    dlssBuildSupport->setObjectName("dlssBuildSupport");
+    dlssBuildSupport->setWordWrap(true);
+    if (!dlssBuilt) {
+        if (auto* model = qobject_cast<QStandardItemModel*>(m_pDenoiserBackend->model()))
+            for (int i = 1; i < m_pDenoiserBackend->count(); ++i)
+                model->item(i)->setEnabled(false);
+    }
 
     m_pMaxBounce = new QSpinBox;
     m_pMaxBounce->setRange(1, 64);
@@ -355,7 +367,10 @@ ZRayTracingPane::ZRayTracingPane(QWidget* parent) : QWidget(parent)
     pLayout->addWidget(new QLabel(tr("Denoise")), 3, 0);
     pLayout->addWidget(m_pDenoise, 3, 1);
     pLayout->addWidget(new QLabel(tr("Denoiser")), 4, 0);
-    pLayout->addWidget(m_pDenoiserBackend, 4, 1);
+    auto* denoiserLayout = new QVBoxLayout;
+    denoiserLayout->addWidget(m_pDenoiserBackend);
+    denoiserLayout->addWidget(dlssBuildSupport);
+    pLayout->addLayout(denoiserLayout, 4, 1);
     pLayout->addWidget(new QLabel(tr("Max Bounce")), 5, 0);
     pLayout->addWidget(m_pMaxBounce, 5, 1);
     pLayout->addWidget(new QLabel(tr("Enable SHARC")), 6, 0);

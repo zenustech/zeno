@@ -1,4 +1,5 @@
 #include <zenovis/Scene.h>
+#include <zenovis/RenderCapabilities.h>
 #include <zenovis/Camera.h>
 #include <zeno/core/Session.h>
 #include <zeno/extra/GlobalComm.h>
@@ -14,12 +15,21 @@
 #include <zenovis/opengl/scope.h>
 #ifdef ZENO_ENABLE_OPTIX
     #include "../xinxinoptix/xinxinoptixapi.h"
+    #include "../xinxinoptix/DlssDenoiser.h"
 #endif
 //#include <magic_enum.hpp>
 #include <cstdlib>
 #include <map>
 
 namespace zenovis {
+
+bool dlssAvailableInBuild() {
+#ifdef ZENO_ENABLE_OPTIX
+    return xinxinoptix::DlssDenoiser::compiled();
+#else
+    return false;
+#endif
+}
 
 void Scene::loadGLAPI(void *procaddr) {
     int res = gladLoadGLLoader((GLADloadproc)procaddr);
