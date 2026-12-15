@@ -1,0 +1,13 @@
+{
+  "source": "https://github.com/electronicarts/fastnoise",
+  "commit": "2cf53e4bb510d07511fe63a312556d2a2e108c70",
+  "archive": "noise.zip",
+  "scalar": "noise/real/temporal/exp/real_uniform_gauss1_0_exp0101_separate05_{0..31}.png",
+  "vector2": "noise/vector2/temporal/exp/vector2_uniform_gauss1_0_exp0101_separate05_{0..31}.png",
+  "layout": "32 temporal slices of 128x128 pixels; scalar R8 and vector2 RG8, unmodified linear PNG channels in row-major order",
+  "filter": "Gaussian sigma 1 spatial, EMA alpha/beta 0.1, separate weighting 0.5",
+  "hashes": {
+    "fast-scalar.u8": "76471f8e2659ca0ff1e85173835a818c23c9a05d9dc89410c37934782bfb87a5",
+    "fast-vector2.u8": "15082e7d472df0f8c64304b13df4bb639c738d1a36a6b6571ddbc6ae9d137196"
+  }
+}
