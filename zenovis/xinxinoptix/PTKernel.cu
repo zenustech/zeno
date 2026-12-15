@@ -316,7 +316,7 @@ extern "C" __global__ void __raygen__rg()
     float&  result_b = aov[0].x;
 #endif
 
-#if DLSS_RAYGEN && !SHARC_UPDATE_PASS
+#if !SHARC_UPDATE_PASS && (DLSS_RAYGEN || (!DENOISE && !__AOV__))
     const unsigned launchSamples = Params::maxSamplesPerLaunch == 1 ? 1u : params.samples_per_launch;
 #else
     const unsigned launchSamples = params.samples_per_launch;
