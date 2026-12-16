@@ -35,6 +35,13 @@ namespace zeno {
 
 namespace pbrt {
 
+// PBRT divides each component; reciprocal multiplication can change the
+// quantized axis and the costs used to choose a light-tree split.
+inline Vector3f NormalizeLightBound(Vector3f v) {
+    const float length = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+    return Vector3f(v[0]/length, v[1]/length, v[2]/length);
+}
+
 struct Bounds3f {
 
 #ifndef __CUDACC_RTC__
@@ -165,7 +172,7 @@ struct DirectionCone {
 
     explicit DirectionCone(Vector3f w) : DirectionCone(w, 1) {}
 
-    DirectionCone(Vector3f w, float cosTheta) : w(normalize(w)), cosTheta(cosTheta) {}
+    DirectionCone(Vector3f w, float cosTheta) : w(NormalizeLightBound(w)), cosTheta(cosTheta) {}
      
     bool IsEmpty() const { return cosTheta == INFINITY; }
 
@@ -184,7 +191,7 @@ struct LightBounds {
     LightBounds() = default;
     LightBounds(const Bounds3f &b, Vector3f w, float phi, float cosTheta_o, float cosTheta_e, bool doubleSided, bool isLeaf=false) {
         this->bounds = b;
-        this->w = normalize(w); this->phi = phi;
+        this->w = NormalizeLightBound(w); this->phi = phi;
         this->cosTheta_o = cosTheta_o;
         this->cosTheta_e = cosTheta_e;
         this->doubleSided = doubleSided;
@@ -265,17 +272,36 @@ static DirectionCone Union(const DirectionCone &a, const DirectionCone &b) {
 
     // Find the merged cone's axis and return cone union
     float theta_r = theta_o - theta_a;
+#if 0
     Vector3f wr = cross(a.w, b.w);
+#endif
+    Vector3f wr {
+        DifferenceOfProducts(a.w[1], b.w[2], a.w[2], b.w[1]),
+        DifferenceOfProducts(a.w[2], b.w[0], a.w[0], b.w[2]),
+        DifferenceOfProducts(a.w[0], b.w[1], a.w[1], b.w[0])};
     
     if (lengthSquared(wr) == 0)
         return DirectionCone::EntireSphere(); 
-    //Vector3f w = Rotate(Degrees(theta_r), wr)(a.w);
-
+#if 0
+    // Original GLM rotation is mathematically correct.
     glm::mat4 rotate = glm::rotate(theta_r, *(glm::vec3*)wr.data());
     glm::vec4 tmp = glm::vec4(a.w[0], a.w[1], a.w[2], 0.0f); 
     tmp = rotate * tmp;
 
     Vector3f w {tmp.x, tmp.y, tmp.z};
+#else
+    // Match PBRT's Rotate(Degrees(theta_r), wr), including the radians
+    // round trip and matrix arithmetic. GLM uses a different operation order.
+    const Vector3f axis = NormalizeLightBound(wr);
+    const float angle = Radians(Degrees(theta_r)), s = sinf(angle), c = cosf(angle);
+    const float x = axis[0], y = axis[1], z = axis[2];
+    const float m00 = x*x + (1-x*x)*c, m01 = x*y*(1-c) - z*s, m02 = x*z*(1-c) + y*s;
+    const float m10 = x*y*(1-c) + z*s, m11 = y*y + (1-y*y)*c, m12 = y*z*(1-c) - x*s;
+    const float m20 = x*z*(1-c) - y*s, m21 = y*z*(1-c) + x*s, m22 = z*z + (1-z*z)*c;
+    Vector3f w {m00*a.w[0] + m01*a.w[1] + m02*a.w[2],
+                m10*a.w[0] + m11*a.w[1] + m12*a.w[2],
+                m20*a.w[0] + m21*a.w[1] + m22*a.w[2]};
+#endif
     return DirectionCone(w, cosf(theta_o));
 }
 

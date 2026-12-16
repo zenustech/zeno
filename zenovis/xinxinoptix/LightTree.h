@@ -30,7 +30,8 @@ struct OctahedralVector {
 
         auto& v = reinterpret_cast<float3&>(vvv);
 
-        v /= fabsf(v.x) + fabsf(v.y) + fabsf(v.z);
+        const float length = fabsf(v.x) + fabsf(v.y) + fabsf(v.z);
+        v.x /= length; v.y /= length; v.z /= length;
         if (v.z >= 0) {
             x = Encode(v.x);
             y = Encode(v.y);
@@ -53,7 +54,7 @@ struct OctahedralVector {
             v.y = (1 - fabsf(xo)) * Sign(v.y);
         }
 
-        return normalize(reinterpret_cast<Vector3f&>(v));
+        return NormalizeLightBound(reinterpret_cast<Vector3f&>(v));
     }
 
   private:
@@ -74,7 +75,7 @@ struct CompactLightBounds {
     // CompactLightBounds Public Methods
     CompactLightBounds() = default;
 
-    CompactLightBounds(const LightBounds &lb, const Bounds3f &allb) : w(normalize(lb.w)), phi(lb.phi)
+    CompactLightBounds(const LightBounds &lb, const Bounds3f &allb) : w(NormalizeLightBound(lb.w)), phi(lb.phi)
     {
         this->meta = {
             QuantizeCos(lb.cosTheta_o),

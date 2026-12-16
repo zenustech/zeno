@@ -9,10 +9,8 @@ namespace pbrt {
 LightTreeSampler::LightTreeSampler(std::vector<GenericLight> &lights) {
 
     lightBitTrails.resize(lights.size(), 0u);
-    nodes.reserve(lights.size());
-
     std::vector<std::pair<int, LightBounds>> bvhLights{};
-    bvhLights.reserve(lights.size() * 2);
+    bvhLights.reserve(lights.size());
 
     for (size_t i = 0; i < lights.size(); ++i) {
         
@@ -24,8 +22,10 @@ LightTreeSampler::LightTreeSampler(std::vector<GenericLight> &lights) {
             rootBounds = Union(rootBounds, lightBounds.bounds);
         }
     }
-    if (!bvhLights.empty())
+    if (!bvhLights.empty()) {
+        nodes.reserve(2 * bvhLights.size() - 1);
         buildTree(bvhLights, 0, bvhLights.size(), 0, 0);
+    }
 }
 
 std::pair<int, LightBounds> LightTreeSampler::buildTree(
@@ -73,12 +73,16 @@ std::pair<int, LightBounds> LightTreeSampler::buildTree(
         }
 
         // Compute costs for splitting lights after each bucket
+        // Reuse the left fold without changing PBRT's ascending merge order.
+        // Direction-cone union is not associative; retain the right-side order.
+        LightBounds prefix[nBuckets];
+        prefix[0] = bucketLightBounds[0];
+        for (int i = 1; i < nBuckets; ++i)
+            prefix[i] = Union(prefix[i-1], bucketLightBounds[i]);
         float cost[nBuckets - 1]{};
         for (int i = 0; i < (nBuckets - 1); ++i) {
             // Find _LightBounds_ for lights below and above bucket split
-            LightBounds b0, b1;
-            for (int j = 0; j <= i; ++j)
-                b0 = Union(b0, bucketLightBounds[j]);
+            LightBounds b0 = prefix[i], b1;
             for (int j = (i + 1); j < nBuckets; ++j)
                 b1 = Union(b1, bucketLightBounds[j]);
 
