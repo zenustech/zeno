@@ -21,6 +21,7 @@ struct Settings {
     float amplitude=.008f, period=12.f, windSpeed=3.f, depth=1.f;
     float time=0, loopDuration=0, edgePixels=2.f, boundaryWidth=.1f;
     uint32_t resolution=256, seed=42, maxClusters=8192, ellipse=0;
+    bool infinite=false;
     uint32_t sbt=0; // Resolved renderer binding; never part of the node descriptor.
     uint32_t clusterIdBase=0;
     std::array<float,12> objectToGeometry{1,0,0,0,0,1,0,0,0,0,1,0};

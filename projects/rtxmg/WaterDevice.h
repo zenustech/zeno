@@ -4,6 +4,9 @@ namespace zeno_water_device {
 constexpr unsigned GridSegments = 8;
 constexpr unsigned GridVertices = 81;
 constexpr unsigned MaxDepth = 12;
+// Ocean patches use a deeper dyadic lattice. Keep its coordinates integral
+// until after subtracting the midpoint (8 segments x 2^24 patches).
+constexpr unsigned OceanMaxDepth = 24;
 constexpr unsigned ObjectClusterBits = 18;
 constexpr unsigned ObjectClusterSpan = 1u << ObjectClusterBits;
 constexpr unsigned MaxSceneSurfaces = 64;
@@ -16,9 +19,13 @@ struct HitMask {
 struct Patch {
     unsigned int x, y, depth, coarseEdges, surface;
 };
+struct OceanDomain {
+    float x, z, width, fadeEnd; // width == 0 for a finite pool
+};
 struct Surface {
     const float4* field;
     float center[3], size[2];
+    OceanDomain ocean;
     float period, amplitude, boundaryWidth;
     unsigned int resolution, ellipse, sbt, clusterIdBase;
     float objectToGeometry[12],geometryToObject[12];

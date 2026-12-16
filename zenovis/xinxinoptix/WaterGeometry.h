@@ -68,7 +68,9 @@ __forceinline__ __device__ float3 debug(unsigned int mode) {
         return make_float3(.15f+.85f*(h&255u)/255.f,.15f+.85f*((h>>8)&255u)/255.f,.15f+.85f*((h>>16)&255u)/255.f);
     }
     if(mode==zeno_cluster_device::Lod) {
-        const float t=fminf(float(zeno_water_device::MaxDepth-patch.depth)/5.f,4.f);
+        const auto depth=o->surfaces[patch.surface].ocean.width>0.f?
+            zeno_water_device::OceanMaxDepth:zeno_water_device::MaxDepth;
+        const float t=fminf(float(depth-patch.depth)/5.f,4.f);
         return t<1?make_float3(0,t,1):t<2?make_float3(0,1,2-t):t<3?make_float3(t-2,1,0):make_float3(1,4-t,0);
     }
     float3 vertices[3];optixGetTriangleVertexData(vertices);

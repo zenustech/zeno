@@ -1,4 +1,5 @@
 #include "WaterSurface.h"
+#include "WaterOcean.h"
 #include "../../zenovis/xinxinoptix/SurfaceMotion.h"
 #include "WaterTessellation.h"
 #include "WaterSampling.h"
@@ -21,8 +22,8 @@
 
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
-    return std::tie(center,size,wind,amplitude,period,windSpeed,depth,time,loopDuration,edgePixels,boundaryWidth,resolution,seed,maxClusters,ellipse,sbt,clusterIdBase,objectToGeometry,poolToWorld,instanceTransforms)==
-        std::tie(b.center,b.size,b.wind,b.amplitude,b.period,b.windSpeed,b.depth,b.time,b.loopDuration,b.edgePixels,b.boundaryWidth,b.resolution,b.seed,b.maxClusters,b.ellipse,b.sbt,b.clusterIdBase,b.objectToGeometry,b.poolToWorld,b.instanceTransforms);
+    return std::tie(center,size,wind,amplitude,period,windSpeed,depth,time,loopDuration,edgePixels,boundaryWidth,resolution,seed,maxClusters,ellipse,infinite,sbt,clusterIdBase,objectToGeometry,poolToWorld,instanceTransforms)==
+        std::tie(b.center,b.size,b.wind,b.amplitude,b.period,b.windSpeed,b.depth,b.time,b.loopDuration,b.edgePixels,b.boundaryWidth,b.resolution,b.seed,b.maxClusters,b.ellipse,b.infinite,b.sbt,b.clusterIdBase,b.objectToGeometry,b.poolToWorld,b.instanceTransforms);
 }
 void validate(const Settings& s) {
     if(!mega::visible(s.objectToGeometry))throw std::runtime_error("Water transform must be nonsingular");
@@ -89,13 +90,15 @@ bool sameSpectrum(const Settings& a,const Settings& b) {
         a.depth==b.depth && a.resolution==b.resolution && a.seed==b.seed;
 }
 bool sameTopology(const Settings& a,const Settings& b) {
-    // Wave time, spectrum and shading do not change the projected patch bound.
-    // Amplitude does: selection uses a conservative height envelope.
-    return std::tie(a.center,a.size,a.amplitude,a.edgePixels,a.maxClusters,a.ellipse,a.objectToGeometry,a.poolToWorld,a.instanceTransforms)==
+    // The ocean selector uses the spectrum's slope and curvature. Advancing
+    // wave time alone still allows both kinds of water to reuse the cut.
+    return a.infinite==b.infinite && (!a.infinite || sameSpectrum(a,b)) &&
+        std::tie(a.center,a.size,a.amplitude,a.edgePixels,a.maxClusters,a.ellipse,a.objectToGeometry,a.poolToWorld,a.instanceTransforms)==
         std::tie(b.center,b.size,b.amplitude,b.edgePixels,b.maxClusters,b.ellipse,b.objectToGeometry,b.poolToWorld,b.instanceTransforms);
 }
 struct Spectrum {
     Settings settings;
+    float slopeRms=0, curvatureRms=0;
     Buffer initial,transform,workspace;
     Pinned<cufftComplex> source;
     cufftHandle plan=0;
@@ -105,7 +108,7 @@ struct Spectrum {
         source.reserve(count);std::vector<double> power(count);
         const double windLength=std::hypot(s.wind[0],s.wind[1]);
         const double wx=windLength>0?s.wind[0]/windLength:1.,wz=windLength>0?s.wind[1]/windLength:0.;
-        const double L=double(s.windSpeed)*s.windSpeed/9.81;double energy=0;
+        const double L=double(s.windSpeed)*s.windSpeed/9.81;double energy=0,slope=0,curvature=0;
         for(uint32_t y=0;y<n;++y)for(uint32_t x=0;x<n;++x) {
             const double kx=2.*3.14159265358979323846*(x<=n/2?int(x):int(x)-int(n))/s.period;
             const double kz=2.*3.14159265358979323846*(y<=n/2?int(y):int(y)-int(n))/s.period;
@@ -113,6 +116,11 @@ struct Spectrum {
             const double directional=k2>0?std::pow((kx*wx+kz*wz)/std::sqrt(k2),2):0;
             const double p=k2>0 && L>0?std::exp(-1./(k2*L*L))*directional*std::exp(-k2*.0004)/(k2*k2):0.;
             power[size_t(y)*n+x]=p;energy+=p;
+            slope+=p*k2;curvature+=p*k2*k2;
+        }
+        if(energy>0) {
+            slopeRms=float(s.amplitude*std::sqrt(slope/energy));
+            curvatureRms=float(s.amplitude*std::sqrt(curvature/energy));
         }
         const double normalization=energy>0?double(s.amplitude)*count/std::sqrt(2.*energy):0;
         for(uint32_t i=0;i<count;++i) {
@@ -197,8 +205,8 @@ __global__ void resolveWaterMotion(SurfaceMotionInput input,
     const auto& b = entry.previous[hit.face];
     const auto point=a.transformed?zeno_water_device::transformPoint(a.geometryToObject,hit.point):hit.point;
     const float x=b.center[0]+hit.uv.x*b.size[0],z=b.center[2]+hit.uv.y*b.size[1];
-    const float residual=point.y-a.center[1]-zeno_water_device::sample(a,point.x,point.z).height;
-    auto previousPoint=make_float3(x,b.center[1]+zeno_water_device::sample(b,x,z).height+residual,z);
+    const float residual=point.y-a.center[1]-zeno_water_device::geometryHeight(a,point.x,point.z);
+    auto previousPoint=make_float3(x,b.center[1]+zeno_water_device::geometryHeight(b,x,z)+residual,z);
     if(b.transformed)previousPoint=zeno_water_device::transformPoint(b.objectToGeometry,previousPoint);
     surfaceMotionWrite(input,pixel,hit,previousPoint);
 }
@@ -432,12 +440,30 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     if(!std::isfinite(view.projection)||view.projection<=0)throw std::runtime_error("Invalid water projection");
     if(settings.empty())return false;
     const size_t capacity=std::accumulate(settings.begin(),settings.end(),size_t(0),[](size_t n,const Settings& s){return n+s.maxClusters;});
-    if(capacity>262144 || settings.size()>64)throw std::runtime_error("Water exceeds the combined surface/cluster limit");
+    if(capacity>zeno_water_device::ObjectClusterSpan || settings.size()>zeno_water_device::MaxSceneSurfaces)
+        throw std::runtime_error("Water exceeds the combined surface/cluster limit");
+    std::array<zeno_water_device::OceanDomain,zeno_water_device::MaxSceneSurfaces> domains{};
+    for(size_t i=0;i<settings.size();++i)domains[i]=oceanDomain(settings[i],view);
     const bool sameBindings=p.active>=0 && p.banks[p.active].settings.size()==settings.size() &&
-        std::equal(settings.begin(),settings.end(),p.banks[p.active].settings.begin(),[](const auto& a,const auto& b){return a.sbt==b.sbt && a.clusterIdBase==b.clusterIdBase && a.objectToGeometry==b.objectToGeometry;});
+        std::equal(settings.begin(),settings.end(),p.banks[p.active].settings.begin(),[](const auto& a,const auto& b){return a.sbt==b.sbt && a.clusterIdBase==b.clusterIdBase && a.objectToGeometry==b.objectToGeometry && a.infinite==b.infinite;});
+    // Do not display an out-of-range bank after a camera cut, including a
+    // cut while the next asynchronous build is already in flight.
+    auto coversView=[&](int bank) {
+        if(bank<0)return true;
+        const auto& b=p.banks[bank];
+        if(b.settings.size()!=settings.size())return false;
+        for(size_t i=0;i<settings.size();++i)if(settings[i].infinite) {
+            const auto& d=domains[i];const auto& old=b.uploadSurfaces.data[i].ocean;
+            // A teleport can land on the planar outer tiles even though the
+            // horizon still covers the viewer. Require nearby waves too.
+            if(d.width>old.width*2.f || std::max(std::abs(d.x-old.x),std::abs(d.z-old.z))>old.fadeEnd*.5f)return false;
+        }
+        return true;
+    };
     // Publish a new binding together with its complete CLAS cut, even when the
     // largest SBT index stays the same (for example, swapping two materials).
-    const bool blocking=!interactive || !sameBindings || p.banks[p.active].maxSbt!=maxSbt;
+    const bool blocking=!interactive || !sameBindings || p.banks[p.active].maxSbt!=maxSbt ||
+        !coversView(p.active) || !coversView(p.pending) || !coversView(p.selection.bank);
     try {
     if(p.selection.bank>=0 && !p.finishSelection(ctx,blocking))return changed;
     if(p.pending>=0) {
@@ -446,9 +472,15 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         if(status==cudaErrorNotReady)check(cudaEventSynchronize(p.banks[p.pending].done.event));else check(status);
         p.publish();changed=true;
     }
+    bool movedDomain=false;
+    if(p.active>=0)for(size_t i=0;i<settings.size();++i)if(settings[i].infinite) {
+        if(i>=p.banks[p.active].settings.size()){movedDomain=true;break;}
+        const auto& a=domains[i];const auto& b=p.banks[p.active].uploadSurfaces.data[i].ocean;
+        movedDomain|=!sameDomain(a,b);
+    }
     // Drain existing work first. Always apply edits to placements, wave
     // settings, material bindings and cluster budgets.
-    if(!blocking && demand!=Demand::Detail && p.havePlan && p.banks[p.active].maxSbt==maxSbt &&
+    if(!blocking && !movedDomain && demand!=Demand::Detail && p.havePlan && p.banks[p.active].maxSbt==maxSbt &&
        std::equal(settings.begin(),settings.end(),p.banks[p.active].settings.begin(),p.banks[p.active].settings.end(),
         [](Settings requested,const Settings& active) {
             requested.time=active.time;
@@ -466,7 +498,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     const bool reuseTopology=sameView && p.plannedSettings.size()==settings.size() &&
         std::equal(settings.begin(),settings.end(),p.plannedSettings.begin(),sameTopology);
     const uint64_t candidateTopologyRevision=p.topologyRevision+(reuseTopology?0:1);
-    const bool canReuseCut=p.active>=0 && p.banks[p.active].settings==settings && p.banks[p.active].maxSbt==maxSbt;
+    const bool canReuseCut=!movedDomain && p.active>=0 && p.banks[p.active].settings==settings && p.banks[p.active].maxSbt==maxSbt;
     const auto submitStart=Clock::now();
     const std::lock_guard<std::recursive_mutex> submission(zeno::cluster::renderSubmissionMutex());
     const int next=p.active<0?0:1-p.active;auto& b=p.banks[next];
@@ -511,6 +543,13 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         std::copy(s.center.begin(),s.center.end(),t.center);std::copy(s.size.begin(),s.size.end(),t.size);std::copy(view.eye.begin(),view.eye.end(),t.eye);
         std::copy(view.right.begin(),view.right.end(),t.right);std::copy(view.up.begin(),view.up.end(),t.up);std::copy(view.front.begin(),view.front.end(),t.front);t.tanX=view.tanX;t.tanY=view.tanY;
         t.projection=view.projection;t.amplitude=s.amplitude;t.edgePixels=s.edgePixels;t.ellipse=s.ellipse;t.capacity=s.maxClusters;t.offset=offset;t.hashOffset=hashCapacity;
+        if(s.infinite) {
+            t.center[0]=domains[i].x;t.center[2]=domains[i].z;
+            t.size[0]=t.size[1]=domains[i].width;t.ellipse=0;
+            t.oceanFadeEnd=domains[i].fadeEnd;
+            t.slopeRms=p.spectra[i]->slopeRms;
+            t.curvatureRms=p.spectra[i]->curvatureRms;
+        }
         const auto world=mega::compose(s.poolToWorld,s.objectToGeometry);
         std::copy(world.begin(),world.end(),t.objectToWorld);
         t.transformed=world!=mega::Identity;
@@ -539,7 +578,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             packField<<<(size+255)/256,256,0,p.stream>>>(ptr<const float2>(spectrum.transform.p),ptr<float4>(b.fields[i]->p),size);
             b.fieldTimes[i]=s.time;b.fieldLoopDurations[i]=s.loopDuration;b.fieldGenerations[i]=p.generations[i];
         }
-        auto& d=b.uploadSurfaces.data[i];d={};d.field=ptr<const float4>(b.fields[i]->p);
+        auto& d=b.uploadSurfaces.data[i];d={};d.field=ptr<const float4>(b.fields[i]->p);d.ocean=domains[i];
         std::copy(s.center.begin(),s.center.end(),d.center);std::copy(s.size.begin(),s.size.end(),d.size);
         d.period=s.period;d.amplitude=s.amplitude;d.boundaryWidth=s.boundaryWidth;d.resolution=s.resolution;d.ellipse=s.ellipse;d.sbt=s.sbt;
         std::copy(s.objectToGeometry.begin(),s.objectToGeometry.end(),d.objectToGeometry);
@@ -621,15 +660,25 @@ void Runtime::resolveMotion(const SurfaceMotionInput& input, Runtime* const* sou
 void Runtime::commitMotion() {
     auto& p=*impl;if(p.motionActive<0)return;
     const auto& bank=p.banks[p.motionActive];
-    if(p.motionRevision==bank.stats.contentRevision)return;
+    const bool sameFields=p.motionRevision==bank.stats.contentRevision;
+    if(sameFields) {
+        // Snapping moves the outer displacement envelope even when wave
+        // time is paused. Keep the previous domain without copying the FFT.
+        bool moved=false;
+        for(size_t i=0;i<bank.settings.size();++i)if(bank.settings[i].infinite)
+            moved|=!sameDomain(p.motionUpload.data[i].ocean,bank.uploadSurfaces.data[i].ocean);
+        if(!moved)return;
+    }
     if(p.haveMotionCopy)check(cudaEventSynchronize(p.motionCopied.event));
     const auto count=unsigned(bank.settings.size());p.motionUpload.reserve(count);
     while(p.motionFields.size()<count)p.motionFields.push_back(std::make_unique<Buffer>());
     for(unsigned i=0;i<count;++i) {
         auto surface=bank.uploadSurfaces.data[i];
         const auto bytes=size_t(surface.resolution)*surface.resolution*sizeof(float4);
-        p.motionFields[i]->reserve(bytes,0);
-        check(cudaMemcpyAsync(ptr<void>(p.motionFields[i]->p),surface.field,bytes,cudaMemcpyDeviceToDevice,0));
+        if(!sameFields) {
+            p.motionFields[i]->reserve(bytes,0);
+            check(cudaMemcpyAsync(ptr<void>(p.motionFields[i]->p),surface.field,bytes,cudaMemcpyDeviceToDevice,0));
+        }
         surface.field=ptr<const float4>(p.motionFields[i]->p);p.motionUpload.data[i]=surface;
     }
     const auto bytes=size_t(count)*sizeof(zeno_water_device::Surface);

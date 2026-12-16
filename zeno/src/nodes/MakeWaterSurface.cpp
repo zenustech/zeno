@@ -37,7 +37,11 @@ struct MakeWaterSurface : INode {
         for(float value:center)if(!std::isfinite(value))throw std::runtime_error("Water center must be finite");
         for(float value:size)if(!std::isfinite(value))throw std::runtime_error("Water size must be finite");
         for(float value:wind)if(!std::isfinite(value))throw std::runtime_error("Water wind must be finite");
-        settings["ellipse"]=get_input2<bool>("ellipse")?1:0;
+        const auto shape=get_input2<std::string>("shape","Rectangle");
+        if(shape!="Rectangle" && shape!="Ellipse" && shape!="Infinite")
+            throw std::runtime_error("Water shape must be Rectangle, Ellipse or Infinite");
+        settings["ellipse"]=shape=="Ellipse"?1:0;
+        if(shape=="Infinite")settings["infinite"]=true;
         auto object=std::make_shared<PrimitiveObject>();
         object->userData().set2("ResourceType",std::string("WaterSurface"));
         object->userData().set2("ObjectName",get_input2<std::string>("objectName"));
@@ -46,7 +50,8 @@ struct MakeWaterSurface : INode {
     }
 };
 ZENDEFNODE(MakeWaterSurface,{
-    {{"vec3f","center","0,0,0"},{"vec2f","size","10,10"},{"bool","ellipse","0"},
+    {{"vec3f","center","0,0,0"},{"vec2f","size","10,10"},
+     {"enum Rectangle Ellipse Infinite","shape","Rectangle","Infinite follows the camera. Center Y sets sea level and size controls UV scale."},
      {"bool","animate","0"},{"float","time","0"},{"float","loopDuration","0"},
      {"float","amplitude","0.008"},{"float","period","12"},
      {"vec2f","windDirection","1,0"},{"float","windSpeed","3"},{"float","depth","1"},

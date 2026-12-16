@@ -5,6 +5,7 @@ namespace zeno::water {
 struct TessellationInput {
     float center[3],size[2],eye[3],projection,amplitude,edgePixels;
     float right[3],up[3],front[3],tanX,tanY;
+    float oceanFadeEnd,slopeRms,curvatureRms;
     unsigned int ellipse,capacity,offset,hashOffset,hashSize;
     float objectToWorld[12];
     unsigned int transformed;
@@ -19,6 +20,7 @@ struct TessellationStats {
 namespace tessellation {
 using zeno_water_device::Patch;
 using zeno_water_device::MaxDepth;
+using zeno_water_device::OceanMaxDepth;
 using Key=unsigned long long;
 __device__ Key key(unsigned int x,unsigned int y,unsigned int depth) {
     return (Key(depth)<<56 | Key(x)<<28 | y)+1;
@@ -28,13 +30,17 @@ __device__ unsigned int hash(Key k,unsigned int mask) {
     return unsigned(k)&mask;
 }
 __device__ unsigned int neighbor(Patch p,int direction,const Key* keys,const unsigned int* values,unsigned int mask) {
-    const int lattice=1<<MaxDepth,span=lattice>>p.depth,x=int(p.x)*span,y=int(p.y)*span;
+    const int lattice=1<<OceanMaxDepth,span=lattice>>p.depth,x=int(p.x)*span,y=int(p.y)*span;
     int qx=x+span/2,qy=y+span/2;
     if(direction==0)qy=y-1;else if(direction==1)qx=x+span;
     else if(direction==2)qy=y+span;else qx=x-1;
     if(qx<0 || qy<0 || qx>=lattice || qy>=lattice)return ~0u;
-    for(int depth=int(p.depth);depth>=0;--depth) {
-        const auto k=key(unsigned(qx)>>(MaxDepth-depth),unsigned(qy)>>(MaxDepth-depth),unsigned(depth));
+    // A coarser neighbor must have this edge on its own grid. An odd
+    // boundary, for example, cannot meet a coarser patch at any level.
+    const unsigned boundary=(direction&1)?p.x+(direction==1):p.y+(direction==2);
+    const int last=int(p.depth)-(__ffs(int(boundary))-1);
+    for(int depth=int(p.depth);depth>=last;--depth) {
+        const auto k=key(unsigned(qx)>>(OceanMaxDepth-depth),unsigned(qy)>>(OceanMaxDepth-depth),unsigned(depth));
         auto slot=hash(k,mask);
         while(keys[slot] && keys[slot]!=k)slot=(slot+1)&mask;
         if(keys[slot]==k)return values[slot];
@@ -45,6 +51,18 @@ __device__ float2 ellipseBounds(float lo,float hi,float a,float b) {
     const float closest=a<=0 && b>=0?0.f:fminf(fabsf(a),fabsf(b)),farthest=fmaxf(fabsf(a),fabsf(b));
     const float small=sqrtf(fmaxf(0.f,1.f-farthest*farthest*.5f)),large=sqrtf(fmaxf(0.f,1.f-closest*closest*.5f));
     return make_float2(lo*(lo<0?large:small),hi*(hi>0?large:small));
+}
+// Limit ocean refinement by the projected interpolation error as well as
+// projected edge length. Spectral moments are independent of wave phase, so
+// animation alone never changes the cut. For a square of side h, the maximum
+// barycentric second moment is h^2/2. Taylor's remainder contributes another
+// factor of 1/2. Use the slope estimate once the curvature estimate grows.
+__device__ float oceanRate(const TessellationInput& s,float step,float distance,bool visible,
+                           float horizontalScale=1.f,float verticalScale=1.f) {
+    const float error=fminf(2.f*s.amplitude,step*fminf(.707107f*s.slopeRms,.25f*step*s.curvatureRms));
+    const float magnification=1.f+s.tanX*s.tanX+s.tanY*s.tanY;
+    const float rate=fminf(step*horizontalScale,8.f*error*verticalScale);
+    return rate*s.projection*magnification/(fmaxf(.01f,distance)*(visible?1.f:8.f));
 }
 __device__ float projectedIdentity(const TessellationInput& s,Patch p) {
     const float span=ldexpf(1.f,-int(p.depth));
@@ -73,6 +91,8 @@ __device__ float projectedIdentity(const TessellationInput& s,Patch p) {
             if(upper<0){visible=false;break;}
         }
     }
+    if(s.oceanFadeEnd>0.f)
+        return oceanRate(s,s.size[0]*span/zeno_water_device::GridSegments,distance,visible);
     if(visible && s.tanX>0 && s.tanY>0) {
         const float stepX=(x.y-x.x)/zeno_water_device::GridSegments,stepZ=(z.y-z.x)/zeno_water_device::GridSegments;
         float rate=0;
@@ -118,6 +138,14 @@ __device__ float projectedWorld(const TessellationInput& s,Patch p) {
         }
         if(upper<0){visible=false;break;}
     }
+    if(s.oceanFadeEnd>0.f) {
+        float lengths[3]{};
+        for(int axis=0;axis<3;++axis)for(int row=0;row<3;++row) {
+            const float a=s.objectToWorld[row*4+axis];lengths[axis]+=a*a;
+        }
+        return oceanRate(s,s.size[0]*span/zeno_water_device::GridSegments,sqrtf(distance2),visible,
+                         sqrtf(fmaxf(lengths[0],lengths[2])),sqrtf(lengths[1]));
+    }
     const float step[2]{(x.y-x.x)/zeno_water_device::GridSegments,(z.y-z.x)/zeno_water_device::GridSegments};
     if(visible && s.tanX>0 && s.tanY>0) {
         float rate=0;
@@ -149,6 +177,15 @@ __device__ float projectedWorld(const TessellationInput& s,Patch p) {
     return 1.5f*longest*span*s.projection/(fmaxf(.01f,sqrtf(distance2))*zeno_water_device::GridSegments*(visible?1.f:16.f));
 }
 __device__ float projected(const TessellationInput& s,Patch p) {
+    if(s.oceanFadeEnd>0.f) {
+        const int half=1<<p.depth;
+        const float width=ldexpf(s.size[0],-int(p.depth));
+        const int ix=abs(int(2*p.x+1)-half)-1,iz=abs(int(2*p.y+1)-half)-1;
+        const float distance=.5f*width*max(ix,iz);
+        // Flat horizon tiles need only enough splits to meet the adjoining
+        // displaced grid. The same 2:1 balancing pass stitches both regions.
+        if(distance>=s.oceanFadeEnd)return 0.f;
+    }
     if(!s.instanceCount)return projectedWorld(s,p);
     float error=0;
     auto instance=s;instance.transformed=1;
@@ -168,11 +205,12 @@ __global__ void select(const TessellationInput* inputs,Patch* workA,Patch* workB
     auto* keys=hashKeys+s.hashOffset;auto* values=hashValues+s.hashOffset;const auto mask=s.hashSize-1;
     __shared__ unsigned int count,nextCount,overflow,changes,minDepth,maxDepth;
     float pixels=s.edgePixels;
+    const unsigned depthLimit=s.oceanFadeEnd>0.f?OceanMaxDepth:MaxDepth;
     for(unsigned int retry=0;retry<64;++retry,pixels*=1.5f) {
         a=workA+s.offset;b=workB+s.offset;
         if(!threadIdx.x){a[0]={0,0,0,0,surface};count=1;overflow=0;}
         __syncthreads();
-        for(unsigned int level=0;level<MaxDepth;++level) {
+        for(unsigned int level=0;level<depthLimit;++level) {
             if(!threadIdx.x){nextCount=0;changes=0;}
             __syncthreads();
             for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x) {
@@ -181,7 +219,7 @@ __global__ void select(const TessellationInput* inputs,Patch* workA,Patch* workB
                 // later levels. coarseEdges is scratch until balancing ends;
                 // avoid repeating its eight-corner projection at every level.
                 constexpr unsigned int accepted=1u<<31;
-                const bool refine=p.depth<MaxDepth && !(p.coarseEdges&accepted) && projected(s,p)>pixels;
+                const bool refine=p.depth<depthLimit && !(p.coarseEdges&accepted) && projected(s,p)>pixels;
                 const auto n=refine?4u:1u,j=atomicAdd(&nextCount,n);
                 if(j+n>s.capacity){atomicExch(&overflow,1u);continue;}
                 if(refine) {
@@ -197,7 +235,7 @@ __global__ void select(const TessellationInput* inputs,Patch* workA,Patch* workB
             if(!__syncthreads_or(changes!=0))break;
         }
         if(__syncthreads_or(overflow!=0))continue;
-        for(unsigned int pass=0;pass<=MaxDepth;++pass) {
+        for(unsigned int pass=0;pass<=depthLimit;++pass) {
             for(unsigned int i=threadIdx.x;i<s.hashSize;i+=blockDim.x)keys[i]=0;
             for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x)split[i]=0;
             if(!threadIdx.x){changes=0;nextCount=0;}
@@ -216,7 +254,7 @@ __global__ void select(const TessellationInput* inputs,Patch* workA,Patch* workB
             for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x)if(split[i])atomicAdd(&changes,1u);
             __syncthreads();
             if(!__syncthreads_or(changes!=0))break;
-            if(pass==MaxDepth){if(!threadIdx.x)overflow=1;__syncthreads();break;}
+            if(pass==depthLimit){if(!threadIdx.x)overflow=1;__syncthreads();break;}
             for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x) {
                 const auto p=a[i];const auto n=split[i]?4u:1u,j=atomicAdd(&nextCount,n);
                 if(j+n>s.capacity){atomicExch(&overflow,1u);continue;}
@@ -230,7 +268,7 @@ __global__ void select(const TessellationInput* inputs,Patch* workA,Patch* workB
             __syncthreads();
         }
         if(__syncthreads_or(overflow!=0))continue;
-        if(!threadIdx.x){minDepth=MaxDepth;maxDepth=0;}
+        if(!threadIdx.x){minDepth=depthLimit;maxDepth=0;}
         __syncthreads();
         for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x) {
             auto p=a[i];p.coarseEdges=0;
@@ -276,7 +314,7 @@ __global__ void compact(const TessellationInput* inputs,unsigned int surfaces,co
     for(unsigned int i=0;i<surface;++i)prefix+=stats[i].clusters;
     for(unsigned int i=threadIdx.x;i<stats[surface].clusters;i+=blockDim.x)output[prefix+i]=cut[inputs[surface].offset+i];
     if(!surface && !threadIdx.x) {
-        TessellationStats sum{0,MaxDepth,0,0,0};
+        TessellationStats sum{0,OceanMaxDepth,0,0,0};
         for(unsigned int i=0;i<surfaces;++i){const auto s=stats[i];sum.clusters+=s.clusters;sum.minDepth=min(sum.minDepth,s.minDepth);
             sum.maxDepth=max(sum.maxDepth,s.maxDepth);sum.limited|=s.limited;sum.effectivePixels=fmaxf(sum.effectivePixels,s.effectivePixels);}
         *total=sum;

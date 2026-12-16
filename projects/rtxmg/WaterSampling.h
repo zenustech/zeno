@@ -18,17 +18,23 @@ __device__ __forceinline__ void cubicWeights(float t,float* w) {
     w[0]=-.5f*t+t2-.5f*t3;w[1]=1.f-2.5f*t2+1.5f*t3;
     w[2]=.5f*t+2.f*t2-1.5f*t3;w[3]=-.5f*t2+.5f*t3;
 }
-__device__ __forceinline__ Sample sample(const Surface& s,float x,float z) {
-    if(!s.field || s.amplitude==0.f)return {0,0,0};
-    const float u=(x-s.center[0])/s.period*s.resolution,v=(z-s.center[2])/s.period*s.resolution;
-    const int ix=int(floorf(u)),iy=int(floorf(v)),mask=int(s.resolution)-1;
+__device__ __forceinline__ Sample sampleGrid(const float4* field,unsigned resolution,float u,float v) {
+    u*=resolution;v*=resolution;
+    const int ix=int(floorf(u)),iy=int(floorf(v)),mask=int(resolution)-1;
     float wx[4],wy[4];cubicWeights(u-floorf(u),wx);cubicWeights(v-floorf(v),wy);
     Sample out{};
     for(int j=0;j<4;++j)for(int i=0;i<4;++i) {
-        const auto f=s.field[((iy+j-1)&mask)*s.resolution+((ix+i-1)&mask)];
+        const auto f=field[((iy+j-1)&mask)*resolution+((ix+i-1)&mask)];
         const float w=wx[i]*wy[j];out.height+=w*f.x;out.dx+=w*f.y;out.dz+=w*f.z;
     }
-    if(s.boundaryWidth>0.f) {
+    return out;
+}
+__device__ __forceinline__ Sample sample(const Surface& s,float x,float z) {
+    if(!s.field || s.amplitude==0.f)return {0,0,0};
+    float u=(x-s.center[0])/s.period,v=(z-s.center[2])/s.period;
+    if(s.ocean.width>0.f){u-=floorf(u);v-=floorf(v);}
+    Sample out=sampleGrid(s.field,s.resolution,u,v);
+    if(s.ocean.width==0.f && s.boundaryWidth>0.f) {
         const float px=(x-s.center[0])/(s.size[0]*.5f),pz=(z-s.center[2])/(s.size[1]*.5f);
         float distance,dx=0,dz=0;
         if(s.ellipse) {
@@ -46,21 +52,40 @@ __device__ __forceinline__ Sample sample(const Surface& s,float x,float z) {
     }
     return out;
 }
-__device__ __forceinline__ float2 domain(const Patch& p,unsigned int i,unsigned int j) {
+__device__ __forceinline__ float geometryHeight(const Surface& s,float x,float z) {
+    if(s.ocean.width==0.f)return sample(s,x,z).height;
+    // A coordinate-based envelope is identical on both sides of a stitched
+    // edge. The material keeps sampling the underlying waves beyond it.
+    const float distance=fmaxf(fabsf(x-s.ocean.x),fabsf(z-s.ocean.z));
+    if(distance>=s.ocean.fadeEnd)return 0.f;
+    const float t=fminf(1.f,2.f*(1.f-distance/s.ocean.fadeEnd));
+    return sample(s,x,z).height*(t*t*(3.f-2.f*t));
+}
+__device__ __forceinline__ float2 domain(const Patch& p,unsigned int i,unsigned int j,bool ocean=false) {
     // A balanced neighbor is at most twice as coarse. Collapsing alternate
     // boundary samples gives both sides the exact same positions and heights.
     if((j==0 && (p.coarseEdges&1u)) || (j==GridSegments && (p.coarseEdges&4u)))i=((i+1)/2)*2;
     if((i==GridSegments && (p.coarseEdges&2u)) || (i==0 && (p.coarseEdges&8u)))j=((j+1)/2)*2;
     const float scale=ldexpf(1.f,-int(p.depth))/GridSegments;
+    if(ocean) {
+        const int midpoint=(GridSegments/2)<<p.depth;
+        return make_float2(float(int(p.x*GridSegments+i)-midpoint)*scale,
+                           float(midpoint-int(p.y*GridSegments+j))*scale);
+    }
     return make_float2(float(p.x*GridSegments+i)*scale,float(p.y*GridSegments+j)*scale);
 }
 __device__ __forceinline__ float3 position(const Surface& s,const Patch& p,unsigned int i,unsigned int j) {
     if(s.flipWinding){const auto swap=i;i=j;j=swap;}
-    const auto uv=domain(p,i,j);
-    float x=2.f*uv.x-1.f,z=1.f-2.f*uv.y;
-    if(s.ellipse){const float a=x;x*=sqrtf(fmaxf(0.f,1.f-z*z*.5f));z*=sqrtf(fmaxf(0.f,1.f-a*a*.5f));}
-    x=s.center[0]+x*s.size[0]*.5f;z=s.center[2]+z*s.size[1]*.5f;
-    const auto point=make_float3(x,s.center[1]+sample(s,x,z).height,z);
+    const auto uv=domain(p,i,j,s.ocean.width>0.f);
+    float x,z;
+    if(s.ocean.width>0.f) {
+        x=s.ocean.x+uv.x*s.ocean.width;z=s.ocean.z+uv.y*s.ocean.width;
+    } else {
+        x=2.f*uv.x-1.f;z=1.f-2.f*uv.y;
+        if(s.ellipse){const float a=x;x*=sqrtf(fmaxf(0.f,1.f-z*z*.5f));z*=sqrtf(fmaxf(0.f,1.f-a*a*.5f));}
+        x=s.center[0]+x*s.size[0]*.5f;z=s.center[2]+z*s.size[1]*.5f;
+    }
+    const auto point=make_float3(x,s.center[1]+geometryHeight(s,x,z),z);
     return s.transformed?transformPoint(s.objectToGeometry,point):point;
 }
 }
