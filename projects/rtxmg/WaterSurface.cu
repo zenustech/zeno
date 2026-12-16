@@ -22,8 +22,8 @@
 
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
-    return std::tie(center,size,wind,amplitude,period,windSpeed,depth,time,loopDuration,edgePixels,boundaryWidth,resolution,seed,maxClusters,ellipse,infinite,sbt,clusterIdBase,objectToGeometry,poolToWorld,instanceTransforms)==
-        std::tie(b.center,b.size,b.wind,b.amplitude,b.period,b.windSpeed,b.depth,b.time,b.loopDuration,b.edgePixels,b.boundaryWidth,b.resolution,b.seed,b.maxClusters,b.ellipse,b.infinite,b.sbt,b.clusterIdBase,b.objectToGeometry,b.poolToWorld,b.instanceTransforms);
+    return std::tie(center,size,wind,amplitude,period,windSpeed,depth,time,loopDuration,edgePixels,boundaryWidth,resolution,seed,maxClusters,ellipse,infinite,cascades,sbt,clusterIdBase,objectToGeometry,poolToWorld,instanceTransforms)==
+        std::tie(b.center,b.size,b.wind,b.amplitude,b.period,b.windSpeed,b.depth,b.time,b.loopDuration,b.edgePixels,b.boundaryWidth,b.resolution,b.seed,b.maxClusters,b.ellipse,b.infinite,b.cascades,b.sbt,b.clusterIdBase,b.objectToGeometry,b.poolToWorld,b.instanceTransforms);
 }
 void validate(const Settings& s) {
     if(!mega::visible(s.objectToGeometry))throw std::runtime_error("Water transform must be nonsingular");
@@ -41,6 +41,8 @@ void validate(const Settings& s) {
         throw std::runtime_error("Invalid water spectrum or tessellation parameter");
     if(s.resolution<32||s.resolution>2048||(s.resolution&(s.resolution-1))||!s.maxClusters||s.maxClusters>65536||s.ellipse>1)
         throw std::runtime_error("Water requires a power-of-two FFT from 32 to 2048, 1..65536 clusters, and a rectangle/ellipse footprint");
+    if(!s.cascades || s.cascades>zeno_water_device::MaxCascades)
+        throw std::runtime_error("Invalid water FFT cascade count");
 }
 namespace {
 using Clock=std::chrono::steady_clock;
@@ -87,7 +89,7 @@ uint32_t hash(uint32_t v){v^=v>>16;v*=0x7feb352du;v^=v>>15;v*=0x846ca68bu;return
 double uniform(uint32_t v){return (double(hash(v))+.5)/4294967296.;}
 bool sameSpectrum(const Settings& a,const Settings& b) {
     return a.amplitude==b.amplitude && a.period==b.period && a.windSpeed==b.windSpeed && a.wind==b.wind &&
-        a.depth==b.depth && a.resolution==b.resolution && a.seed==b.seed;
+        a.depth==b.depth && a.resolution==b.resolution && a.seed==b.seed && a.cascades==b.cascades;
 }
 bool sameTopology(const Settings& a,const Settings& b) {
     // The ocean selector uses the spectrum's slope and curvature. Advancing
@@ -96,50 +98,83 @@ bool sameTopology(const Settings& a,const Settings& b) {
         std::tie(a.center,a.size,a.amplitude,a.edgePixels,a.maxClusters,a.ellipse,a.objectToGeometry,a.poolToWorld,a.instanceTransforms)==
         std::tie(b.center,b.size,b.amplitude,b.edgePixels,b.maxClusters,b.ellipse,b.objectToGeometry,b.poolToWorld,b.instanceTransforms);
 }
+// The upper transition of one band is the complement of the lower
+// transition of the next, expressed in cycles per local FFT domain.
+double bandWeight(double cycles,unsigned n,unsigned band,unsigned bands) {
+    if(bands==1)return 1.;
+    auto highPass=[](double ratio) {
+        const double t=std::clamp((ratio-.75)*2.,0.,1.);
+        return t*t*(3.-2.*t);
+    };
+    const double crossover=n*.25; // four samples per wavelength
+    const double low=band?highPass(cycles*CascadeRatio/crossover):1.;
+    return low*(1.-highPass(cycles/crossover));
+}
 struct Spectrum {
     Settings settings;
-    float slopeRms=0, curvatureRms=0;
+    std::array<float3,MaxCascades> variance{};
     Buffer initial,transform,workspace;
     Pinned<cufftComplex> source;
     cufftHandle plan=0;
     ~Spectrum(){if(plan)cufftDestroy(plan);}
     void initialize(const Settings& s,cudaStream_t stream) {
         settings=s;const uint32_t n=s.resolution;const size_t count=size_t(n)*n;
-        source.reserve(count);std::vector<double> power(count);
+        const size_t total=count*s.cascades;
+        source.reserve(total);std::vector<double> power(total);
         const double windLength=std::hypot(s.wind[0],s.wind[1]);
         const double wx=windLength>0?s.wind[0]/windLength:1.,wz=windLength>0?s.wind[1]/windLength:0.;
-        const double L=double(s.windSpeed)*s.windSpeed/9.81;double energy=0,slope=0,curvature=0;
-        for(uint32_t y=0;y<n;++y)for(uint32_t x=0;x<n;++x) {
-            const double kx=2.*3.14159265358979323846*(x<=n/2?int(x):int(x)-int(n))/s.period;
-            const double kz=2.*3.14159265358979323846*(y<=n/2?int(y):int(y)-int(n))/s.period;
-            const double k2=kx*kx+kz*kz;
-            const double directional=k2>0?std::pow((kx*wx+kz*wz)/std::sqrt(k2),2):0;
-            const double p=k2>0 && L>0?std::exp(-1./(k2*L*L))*directional*std::exp(-k2*.0004)/(k2*k2):0.;
-            power[size_t(y)*n+x]=p;energy+=p;
-            slope+=p*k2;curvature+=p*k2*k2;
+        const double L=double(s.windSpeed)*s.windSpeed/9.81;
+        double energy=0;
+        std::array<double3,MaxCascades> moments{};
+        for(uint32_t band=0,scale=1;band<s.cascades;++band,scale*=CascadeRatio) {
+            const double period=double(s.period)/scale;
+            auto& m=moments[band];
+            for(uint32_t y=0;y<n;++y)for(uint32_t x=0;x<n;++x) {
+                const double fx=x<=n/2?int(x):int(x)-int(n),fz=y<=n/2?int(y):int(y)-int(n);
+                const double weight=bandWeight(std::sqrt(fx*fx+fz*fz),n,band,s.cascades);
+                if(!weight)continue;
+                const double kx=2.*3.14159265358979323846*fx/period;
+                const double kz=2.*3.14159265358979323846*fz/period;
+                const double k2=kx*kx+kz*kz;
+                const double directional=k2>0?std::pow((kx*wx+kz*wz)/std::sqrt(k2),2):0;
+                const double density=k2>0 && L>0?std::exp(-1./(k2*L*L))*directional*std::exp(-k2*.0004)/(k2*k2):0.;
+                // Integrate using each frequency cell's relative area dk^2.
+                // Normalize once so amplitude is the RMS height of the sum.
+                const double p=density*weight*scale*scale;
+                power[band*count+size_t(y)*n+x]=p;
+                m.x+=p;m.y+=p*k2;m.z+=p*k2*k2;
+            }
+            energy+=m.x;
         }
-        if(energy>0) {
-            slopeRms=float(s.amplitude*std::sqrt(slope/energy));
-            curvatureRms=float(s.amplitude*std::sqrt(curvature/energy));
+        const double gain=energy>0?double(s.amplitude)*s.amplitude/energy:0;
+        for(unsigned band=0;band<s.cascades;++band) {
+            const auto m=moments[band];
+            variance[band]={float(gain*m.x),float(gain*m.y),float(gain*m.z)};
         }
         const double normalization=energy>0?double(s.amplitude)*count/std::sqrt(2.*energy):0;
-        for(uint32_t i=0;i<count;++i) {
+        for(uint32_t i=0;i<total;++i) {
+            if(!power[i]){source.data[i]={0,0};continue;}
             const double radius=std::sqrt(-2.*std::log(uniform(i*2+s.seed)));
             const double angle=6.28318530717958647692*uniform(i*2+s.seed+1);
             const double scale=normalization*std::sqrt(power[i]*.5);
             source.data[i]={float(radius*std::cos(angle)*scale),float(radius*std::sin(angle)*scale)};
         }
-        initial.reserve(count*sizeof(cufftComplex),stream);transform.reserve(3*count*sizeof(cufftComplex),stream);
-        check(cudaMemcpyAsync(ptr<void>(initial.p),source.data,count*sizeof(cufftComplex),cudaMemcpyHostToDevice,stream));
+        initial.reserve(total*sizeof(cufftComplex),stream);transform.reserve(3*total*sizeof(cufftComplex),stream);
+        check(cudaMemcpyAsync(ptr<void>(initial.p),source.data,total*sizeof(cufftComplex),cudaMemcpyHostToDevice,stream));
         fftCheck(cufftCreate(&plan));fftCheck(cufftSetAutoAllocation(plan,0));
         int dimensions[2]{int(n),int(n)};size_t work=0;
-        fftCheck(cufftMakePlanMany(plan,2,dimensions,nullptr,1,int(count),nullptr,1,int(count),CUFFT_C2C,3,&work));
+        fftCheck(cufftMakePlanMany(plan,2,dimensions,nullptr,1,int(count),nullptr,1,int(count),CUFFT_C2C,3*s.cascades,&work));
         workspace.reserve(std::max<size_t>(work,1),stream);fftCheck(cufftSetWorkArea(plan,ptr<void>(workspace.p)));fftCheck(cufftSetStream(plan,stream));
     }
 };
 __device__ float2 multiply(float2 a,float2 b){return make_float2(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);}
 __global__ void evolve(const float2* initial,float2* output,uint32_t n,float period,float depth,float time,float loopDuration) {
     const uint32_t i=blockIdx.x*blockDim.x+threadIdx.x,count=n*n;if(i>=count)return;
+    // Layout is [height, dx, dz], each containing all grids contiguously.
+    // Hermitian pairing must stay within one grid.
+    initial+=blockIdx.y*count;
+    output+=blockIdx.y*count;
+    for(unsigned b=0;b<blockIdx.y;++b)period/=CascadeRatio;
     const uint32_t x=i%n,y=i/n;
     const float kx=6.28318530717958647692f*float(x<=n/2?int(x):int(x)-int(n))/period;
     const float kz=6.28318530717958647692f*float(y<=n/2?int(y):int(y)-int(n))/period;
@@ -156,11 +191,12 @@ __global__ void evolve(const float2* initial,float2* output,uint32_t n,float per
     const auto b=multiply(make_float2(mirror.x,-mirror.y),make_float2(cosine,-sine));
     const float2 h=make_float2(a.x+b.x,a.y+b.y);output[i]=h;
     const float dx=x==n/2?0.f:kx,dz=y==n/2?0.f:kz;
-    output[count+i]=make_float2(-h.y*dx,h.x*dx);output[2*count+i]=make_float2(-h.y*dz,h.x*dz);
+    const unsigned stride=count*gridDim.y;
+    output[stride+i]=make_float2(-h.y*dx,h.x*dx);output[2*stride+i]=make_float2(-h.y*dz,h.x*dz);
 }
-__global__ void packField(const float2* transformed,float4* field,uint32_t count) {
-    const auto i=blockIdx.x*blockDim.x+threadIdx.x;if(i<count)
-        field[i]=make_float4(transformed[i].x/count,transformed[count+i].x/count,transformed[2*count+i].x/count,0.f);
+__global__ void packField(const float2* transformed,float4* field,uint32_t count,uint32_t stride) {
+    const auto i=blockIdx.x*blockDim.x+threadIdx.x;if(i<stride)
+        field[i]=make_float4(transformed[i].x/count,transformed[stride+i].x/count,transformed[2*stride+i].x/count,0.f);
 }
 __global__ void fill(const Patch* patches,const Surface* surfaces,const TessellationStats* stats,float3* vertices,
                      const CUdeviceptr* templates,OptixClusterAccelBuildInputTemplatesArgs* arguments,
@@ -547,8 +583,8 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             t.center[0]=domains[i].x;t.center[2]=domains[i].z;
             t.size[0]=t.size[1]=domains[i].width;t.ellipse=0;
             t.oceanFadeEnd=domains[i].fadeEnd;
-            t.slopeRms=p.spectra[i]->slopeRms;
-            t.curvatureRms=p.spectra[i]->curvatureRms;
+            const auto& variance=p.spectra[i]->variance;
+            std::copy(variance.begin(),variance.end(),t.variance);
         }
         const auto world=mega::compose(s.poolToWorld,s.objectToGeometry);
         std::copy(world.begin(),world.end(),t.objectToWorld);
@@ -571,16 +607,17 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     b.begin.record(p.stream);
     for(size_t i=0;i<settings.size();++i) {
         const auto& s=settings[i];auto& spectrum=*p.spectra[i];const uint32_t size=s.resolution*s.resolution;
-        b.fields[i]->reserve(size*sizeof(float4),p.stream);
+        const uint32_t total=size*s.cascades;
+        b.fields[i]->reserve(total*sizeof(float4),p.stream);
         if(b.fieldTimes[i]!=s.time || b.fieldLoopDurations[i]!=s.loopDuration || b.fieldGenerations[i]!=p.generations[i]) {
-            evolve<<<(size+255)/256,256,0,p.stream>>>(ptr<const float2>(spectrum.initial.p),ptr<float2>(spectrum.transform.p),s.resolution,s.period,s.depth,s.time,s.loopDuration);
+            evolve<<<dim3((size+255)/256,s.cascades),256,0,p.stream>>>(ptr<const float2>(spectrum.initial.p),ptr<float2>(spectrum.transform.p),s.resolution,s.period,s.depth,s.time,s.loopDuration);
             fftCheck(cufftExecC2C(spectrum.plan,ptr<cufftComplex>(spectrum.transform.p),ptr<cufftComplex>(spectrum.transform.p),CUFFT_INVERSE));
-            packField<<<(size+255)/256,256,0,p.stream>>>(ptr<const float2>(spectrum.transform.p),ptr<float4>(b.fields[i]->p),size);
+            packField<<<(total+255)/256,256,0,p.stream>>>(ptr<const float2>(spectrum.transform.p),ptr<float4>(b.fields[i]->p),size,total);
             b.fieldTimes[i]=s.time;b.fieldLoopDurations[i]=s.loopDuration;b.fieldGenerations[i]=p.generations[i];
         }
         auto& d=b.uploadSurfaces.data[i];d={};d.field=ptr<const float4>(b.fields[i]->p);d.ocean=domains[i];
         std::copy(s.center.begin(),s.center.end(),d.center);std::copy(s.size.begin(),s.size.end(),d.size);
-        d.period=s.period;d.amplitude=s.amplitude;d.boundaryWidth=s.boundaryWidth;d.resolution=s.resolution;d.ellipse=s.ellipse;d.sbt=s.sbt;
+        d.period=s.period;d.amplitude=s.amplitude;d.boundaryWidth=s.boundaryWidth;d.resolution=s.resolution;d.cascades=s.cascades;d.ellipse=s.ellipse;d.sbt=s.sbt;
         std::copy(s.objectToGeometry.begin(),s.objectToGeometry.end(),d.objectToGeometry);
         const auto inverse=mega::inverse(s.objectToGeometry);std::copy(inverse.begin(),inverse.end(),d.geometryToObject);
         d.clusterIdBase=s.clusterIdBase;d.flipWinding=mega::determinant(s.objectToGeometry)<0.;
@@ -674,7 +711,7 @@ void Runtime::commitMotion() {
     while(p.motionFields.size()<count)p.motionFields.push_back(std::make_unique<Buffer>());
     for(unsigned i=0;i<count;++i) {
         auto surface=bank.uploadSurfaces.data[i];
-        const auto bytes=size_t(surface.resolution)*surface.resolution*sizeof(float4);
+        const auto bytes=size_t(surface.resolution)*surface.resolution*surface.cascades*sizeof(float4);
         if(!sameFields) {
             p.motionFields[i]->reserve(bytes,0);
             check(cudaMemcpyAsync(ptr<void>(p.motionFields[i]->p),surface.field,bytes,cudaMemcpyDeviceToDevice,0));

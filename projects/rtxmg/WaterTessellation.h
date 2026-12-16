@@ -5,7 +5,8 @@ namespace zeno::water {
 struct TessellationInput {
     float center[3],size[2],eye[3],projection,amplitude,edgePixels;
     float right[3],up[3],front[3],tanX,tanY;
-    float oceanFadeEnd,slopeRms,curvatureRms;
+    float oceanFadeEnd;
+    float3 variance[zeno_water_device::MaxCascades]; // height, slope, curvature
     unsigned int ellipse,capacity,offset,hashOffset,hashSize;
     float objectToWorld[12];
     unsigned int transformed;
@@ -56,12 +57,19 @@ __device__ float2 ellipseBounds(float lo,float hi,float a,float b) {
 // projected edge length. Spectral moments are independent of wave phase, so
 // animation alone never changes the cut. For a square of side h, the maximum
 // barycentric second moment is h^2/2. Taylor's remainder contributes another
-// factor of 1/2. Use the slope estimate once the curvature estimate grows.
+// factor of 1/2. Limit each band's error by its own slope and height before
+// summing variances. Tiny ripples must not force swell-sized displacements.
 __device__ float oceanRate(const TessellationInput& s,float step,float distance,bool visible,
                            float horizontalScale=1.f,float verticalScale=1.f) {
-    const float error=fminf(2.f*s.amplitude,step*fminf(.707107f*s.slopeRms,.25f*step*s.curvatureRms));
+    float error2=0;
+    const float h2=step*step;
+    #pragma unroll
+    for(unsigned band=0;band<zeno_water_device::MaxCascades;++band) {
+        const auto v=s.variance[band];
+        error2+=fminf(4.f*v.x,h2*fminf(.5f*v.y,.0625f*h2*v.z));
+    }
     const float magnification=1.f+s.tanX*s.tanX+s.tanY*s.tanY;
-    const float rate=fminf(step*horizontalScale,8.f*error*verticalScale);
+    const float rate=fminf(step*horizontalScale,8.f*sqrtf(error2)*verticalScale);
     return rate*s.projection*magnification/(fmaxf(.01f,distance)*(visible?1.f:8.f));
 }
 __device__ float projectedIdentity(const TessellationInput& s,Patch p) {

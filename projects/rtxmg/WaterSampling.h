@@ -32,8 +32,15 @@ __device__ __forceinline__ Sample sampleGrid(const float4* field,unsigned resolu
 __device__ __forceinline__ Sample sample(const Surface& s,float x,float z) {
     if(!s.field || s.amplitude==0.f)return {0,0,0};
     float u=(x-s.center[0])/s.period,v=(z-s.center[2])/s.period;
-    if(s.ocean.width>0.f){u-=floorf(u);v-=floorf(v);}
+    if(s.ocean.width>0.f || s.cascades>1){u-=floorf(u);v-=floorf(v);}
     Sample out=sampleGrid(s.field,s.resolution,u,v);
+    // Integer domain ratios preserve phase through wrapping. Slopes already
+    // use each band's physical wave numbers, so they add directly.
+    for(unsigned band=1;band<s.cascades;++band) {
+        u=(u-floorf(u))*CascadeRatio;v=(v-floorf(v))*CascadeRatio;
+        const auto a=sampleGrid(s.field+band*s.resolution*s.resolution,s.resolution,u,v);
+        out.height+=a.height;out.dx+=a.dx;out.dz+=a.dz;
+    }
     if(s.ocean.width==0.f && s.boundaryWidth>0.f) {
         const float px=(x-s.center[0])/(s.size[0]*.5f),pz=(z-s.center[2])/(s.size[1]*.5f);
         float distance,dx=0,dz=0;

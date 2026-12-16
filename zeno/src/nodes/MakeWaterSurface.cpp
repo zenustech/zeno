@@ -42,6 +42,9 @@ struct MakeWaterSurface : INode {
             throw std::runtime_error("Water shape must be Rectangle, Ellipse or Infinite");
         settings["ellipse"]=shape=="Ellipse"?1:0;
         if(shape=="Infinite")settings["infinite"]=true;
+        const int cascades=get_input2<int>("cascades",1);
+        if(cascades<1 || cascades>4)throw std::runtime_error("Water requires 1 to 4 FFT cascades");
+        if(cascades>1)settings["cascades"]=cascades;
         auto object=std::make_shared<PrimitiveObject>();
         object->userData().set2("ResourceType",std::string("WaterSurface"));
         object->userData().set2("ObjectName",get_input2<std::string>("objectName"));
@@ -56,7 +59,8 @@ ZENDEFNODE(MakeWaterSurface,{
      {"float","amplitude","0.008"},{"float","period","12"},
      {"vec2f","windDirection","1,0"},{"float","windSpeed","3"},{"float","depth","1"},
      {"int","resolution","256"},{"int","seed","42"},{"float","edgePixels","2"},{"int","maxClusters","8192"},
-     {"float","boundaryWidth","0.1"},{"string","objectName","Water"}},
+     {"float","boundaryWidth","0.1"},{"string","objectName","Water"},
+     {"int","cascades","1","Use 1 to 4 FFT grids. Period is the largest grid length. Each additional grid covers one eighth of the previous length."}},
     {"surface"},{},{"primitive"},
 });
 }

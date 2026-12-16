@@ -10,6 +10,8 @@ constexpr unsigned OceanMaxDepth = 24;
 constexpr unsigned ObjectClusterBits = 18;
 constexpr unsigned ObjectClusterSpan = 1u << ObjectClusterBits;
 constexpr unsigned MaxSceneSurfaces = 64;
+constexpr unsigned MaxCascades = 4;
+constexpr unsigned CascadeRatio = 8;
 // Stripe the bitset so a full-screen pond does not serialize every hit on one word.
 constexpr unsigned HitMaskStripes = 64;
 struct HitMask {
@@ -27,7 +29,7 @@ struct Surface {
     float center[3], size[2];
     OceanDomain ocean;
     float period, amplitude, boundaryWidth;
-    unsigned int resolution, ellipse, sbt, clusterIdBase;
+    unsigned int resolution, cascades, ellipse, sbt, clusterIdBase;
     float objectToGeometry[12],geometryToObject[12];
     unsigned int flipWinding,transformed;
 };

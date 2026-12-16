@@ -220,6 +220,7 @@ public:
         s.time=json.at("time");s.edgePixels=json.at("edgePixels");
         s.loopDuration=json.value("loopDuration",0.f);
         s.infinite=json.value("infinite",false);
+        s.cascades=json.value("cascades",1u);
         s.boundaryWidth=json.at("boundaryWidth");s.resolution=json.at("resolution");s.seed=json.at("seed");
         s.maxClusters=json.at("maxClusters");s.ellipse=json.at("ellipse");zeno::water::validate(s);
         // Graphics constructors can register several water nodes in parallel.
