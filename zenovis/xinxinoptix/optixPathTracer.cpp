@@ -2935,6 +2935,9 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
 
     state.params.max_bounce = static_cast<unsigned int>(std::clamp(
         ud.get2<int>("optix-max-bounce", 4), 1, 255));
+    const bool progressiveOcean = useDlss && !upscaleDlss && !debugView && defaultScene.water &&
+        defaultScene.water->hasChoppyOcean() && !viewMoving && !waterChanged && !megaSurfaceChanged &&
+        !cutChanged && !defaultScene.dlssSceneChanged && state.params.subframe_index != 0;
     if (useDlss) {
         state.params.dlss.reflectionMotion = state.dlss->reflectionMotionEnabled();
         state.dlssReset |= !defaultScene.prepareDlssMotion(state.params.cam,state.params.dlss);
@@ -2942,7 +2945,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         state.dlss->beginFrame(state.params.cam,
             state.dlssReset || state.dlssMaxBounce!=state.params.max_bounce,
             state.params.dlss,state.params.dlss_previous_camera,
-            bool(defaultScene.water || defaultScene.megaSurfaces));
+            bool(defaultScene.water || defaultScene.megaSurfaces), progressiveOcean);
         state.dlssReset=false;
         state.dlssMaxBounce=state.params.max_bounce;
     }
@@ -3260,7 +3263,8 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
             if (defaultScene.water && rr.historyValid && rr.surfaceHits && !state.params.cluster_debug_view &&
                 w==targetWidth && h==targetHeight) {
                 defaultScene.water->stabilizeOcean(rr.surfaceHits,rr.motion,rr.color,
-                    reinterpret_cast<float3*>(state.denoised_buffer.handle),w,h);
+                    reinterpret_cast<float3*>(state.denoised_buffer.handle),w,h,rr.frameIndex,
+                    progressiveOcean && historyStart != 0);
             }
             defaultScene.dlssMotion.commit();
             if(defaultScene.megaSurfaces)defaultScene.megaSurfaces->commitMotion();

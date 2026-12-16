@@ -138,13 +138,84 @@ __global__ void correct(Frame f, Grid grid, float3* output) {
     c.y *= gain;
     c.z *= gain;
 }
+// Only consecutive hits on one stationary ocean placement share a mean.
+// Keep RR's inputs and history untouched. Let the reconstructed estimate
+// dominate the first few frames, then converge to the sampled radiance.
+struct OceanPixel {
+    float3 color;
+    unsigned transform, count;
+};
+__global__ void integrateOcean(uint64_t slots, const SurfaceMotionHit* hits, const float4* raw,
+                               float3* output, OceanPixel* pixels, unsigned width, unsigned height, bool reset) {
+    const unsigned x = blockIdx.x*blockDim.x+threadIdx.x, y = blockIdx.y*blockDim.y+threadIdx.y;
+    if (x >= width || y >= height) return;
+    const unsigned i = y*width+x;
+    const auto& hit = hits[i];
+    auto& p = pixels[i];
+    const unsigned slot = hit.object ^ SurfaceMotionWater;
+    if (slot >= zeno_water_device::MaxSceneSurfaces || !(slots & (1ull << slot)) ||
+        hit.transform == SurfaceMotionInvalid) {
+        p.count = 0;
+        return;
+    }
+    // The RR input is top-down. The unpacked display image is bottom-up.
+    auto& c = output[(height-1-y)*width+x];
+    const float4 v = raw[i];
+    if (!isfinite(v.x+v.y+v.z) || !isfinite(c.x+c.y+c.z)) {
+        p.count = 0;
+        return;
+    }
+    if (reset || !p.count || p.transform != hit.transform) {
+        p = {c,hit.transform,1};
+        return;
+    }
+    // The incoming estimate is half raw after eight stable frames. The
+    // contribution of reconstruction bias tends to zero as samples accrue.
+    constexpr float crossover = 8.f;
+    const float t = float(p.count)/(float(p.count)+crossover);
+    const float w = 1.f/float(++p.count);
+    p.color.x += (c.x+t*(v.x-c.x)-p.color.x)*w;
+    p.color.y += (c.y+t*(v.y-c.y)-p.color.y)*w;
+    p.color.z += (c.z+t*(v.z-c.z)-p.color.z)*w;
+    c = p.color;
+}
+
 void check(cudaError_t result) {
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("Ocean reconstruction failed: ") + cudaGetErrorString(result));
 }
 }
 
-void WaterReconstruction::clear() noexcept {
+void WaterReconstruction::clearHistory() noexcept {
+    if (history) cudaFreeAsync(history,0);
+    history = nullptr;
+    historyBytes = 0;
+    previousWidth = 0;
+    previousFrame = ~0u;
+}
+
+void WaterReconstruction::accumulate(uint64_t slots, const SurfaceMotionHit* hits, const float4* raw, float3* output,
+                                     unsigned width, unsigned height, unsigned frame, bool stationary) {
+    if (!stationary || !slots || !hits || !raw || !output || !width || !height) {
+        previousFrame = ~0u;
+        return;
+    }
+    const size_t bytes = size_t(width)*height*sizeof(OceanPixel);
+    if (historyBytes != bytes) {
+        clearHistory();
+        check(cudaMallocAsync(&history,bytes,0));
+        historyBytes = bytes;
+    }
+    // Skipped frames include camera cuts, RR resets and non-native output.
+    const bool reset = previousWidth != width || previousFrame == ~0u || previousFrame+1 != frame;
+    integrateOcean<<<dim3((width+31)/32,(height+7)/8),dim3(32,8)>>>(slots,hits,raw,output,
+        static_cast<OceanPixel*>(history),width,height,reset);
+    check(cudaGetLastError());
+    previousWidth = width;
+    previousFrame = frame;
+}
+
+void WaterReconstruction::clearGrid() noexcept {
     if (storage) cudaFreeAsync(storage,0);
     storage = nullptr;
     capacity = 0;
@@ -156,7 +227,7 @@ void WaterReconstruction::apply(uint64_t slots, const SurfaceMotionHit* hits, co
     Grid grid{nullptr, (std::max(width,height)+AlongPixels-1)/AlongPixels+2};
     const size_t bytes = grid.count()*sizeof(Bin);
     if (capacity < 2*bytes) {
-        clear();
+        clearGrid();
         check(cudaMallocAsync(&storage,2*bytes,0));
         capacity = 2*bytes;
     }

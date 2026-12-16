@@ -46,7 +46,7 @@ class DlssDenoiser
     bool prepare(unsigned width, unsigned height, std::string &reason, unsigned preset = 5,
                  unsigned outputWidth = 0, unsigned outputHeight = 0);
     void beginFrame(const CameraInfo &camera, bool reset, DlssLaunchParameters &launch, CameraInfo &previous,
-                    bool proceduralMotion=false);
+                    bool proceduralMotion=false, bool progressiveJitter=false);
     bool evaluate(const CameraInfo &camera, const ushort4 *normal, float3 *output, std::string &reason);
     // Diagnostic readback of the three material textures submitted to RR.
     void readMaterialGuides(std::vector<float4> &diffuse, std::vector<float4> &specular, std::vector<float4> &normal) const;

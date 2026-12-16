@@ -26,8 +26,9 @@ public:
     bool update(OptixDeviceContext context,uint32_t maxSbt,const std::vector<SceneSurface>& surfaces,View view,bool interactive);
     void rendered(cudaStream_t stream,bool auxiliary=false);
     void resolveMotion(const SurfaceMotionInput&);
+    bool hasChoppyOcean() const;
     void stabilizeOcean(const SurfaceMotionHit* hits,const float2* motion,const float4* raw,
-                        float3* output,unsigned width,unsigned height);
+                        float3* output,unsigned width,unsigned height,unsigned frame,bool stationary);
     void commitMotion();
     void clearMotion();
     zeno_water_device::SceneLaunch launch() const;

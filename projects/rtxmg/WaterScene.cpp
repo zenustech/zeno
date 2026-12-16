@@ -42,7 +42,7 @@ struct SceneRuntime::Impl {
     bool collecting=false,reading=false;
     uint64_t slots=0,nextVersion=0,nextContentVersion=0;
     Statistics stats;
-    uint64_t stabilizedOceans=0;
+    uint64_t stabilizedOceans=0,choppyOceans=0;
     WaterReconstruction reconstruction;
     Impl() {
         try {
@@ -116,6 +116,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
         p.slots&=~(1ull<<it->second.slot);it=p.sources.erase(it);changed=true;
     }
     p.stabilizedOceans=0;
+    p.choppyOceans=0;
     Statistics total{};total.minDepth=~0u;total.reusedTopology=true;
     for(const auto& input:surfaces) {
         auto inserted=p.sources.try_emplace(input.key);auto& source=inserted.first->second;
@@ -124,6 +125,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
         if(input.visible) {
             if(!source.runtime)source.runtime=std::make_unique<Runtime>();
             auto settings=input.settings;settings.clusterIdBase=source.slot*zeno_water_device::ObjectClusterSpan;
+            if(settings.infinite && settings.choppiness>0.f)p.choppyOceans|=1ull<<source.slot;
             if(settings.infinite && settings.stabilizeRR)p.stabilizedOceans|=1ull<<source.slot;
             settings.stabilizeRR=false; // Changing this setting never invalidates geometry.
             source.runtime->update(context,maxSbt,{settings},view,interactive,
@@ -145,7 +147,8 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
         if(sourceChanged){source.version=++p.nextVersion;changed=true;}
         if(contentChanged)source.contentVersion=++p.nextContentVersion;
     }
-    if(!p.stabilizedOceans)p.reconstruction.clear();
+    if(!p.stabilizedOceans)p.reconstruction.clearGrid();
+    if(!p.choppyOceans)p.reconstruction.clearHistory();
     std::vector<zeno_water_device::Launch> directory;
     p.published.clear();p.published.reserve(p.sources.size());
     for(const auto& [key,source]:p.sources) {
@@ -188,10 +191,13 @@ void SceneRuntime::resolveMotion(const SurfaceMotionInput& input) {
             sources[count++] = source.runtime.get();
     Runtime::resolveMotion(input, sources.data(), count);
 }
+bool SceneRuntime::hasChoppyOcean() const { return impl->choppyOceans!=0; }
 void SceneRuntime::stabilizeOcean(const SurfaceMotionHit* hits,const float2* motion,const float4* raw,
-                                  float3* output,unsigned width,unsigned height) {
+                                  float3* output,unsigned width,unsigned height,unsigned frame,bool stationary) {
     if(impl->stabilizedOceans)
         impl->reconstruction.apply(impl->stabilizedOceans,hits,motion,raw,output,width,height);
+    if(impl->choppyOceans)
+        impl->reconstruction.accumulate(impl->choppyOceans,hits,raw,output,width,height,frame,stationary);
 }
 void SceneRuntime::commitMotion() {
     for(auto& [_,source]:impl->sources)if(source.visible && source.runtime)source.runtime->commitMotion();

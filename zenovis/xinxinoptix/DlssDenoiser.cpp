@@ -403,7 +403,7 @@ bool DlssDenoiser::reflectionMotionEnabled() const
 }
 
 void DlssDenoiser::beginFrame(const CameraInfo &c, bool reset, DlssLaunchParameters &launch,
-                              CameraInfo &previous,bool proceduralMotion)
+                              CameraInfo &previous,bool proceduralMotion, bool progressiveJitter)
 {
 #ifdef ZENO_WITH_DLSS
     auto &s = *impl;
@@ -422,7 +422,9 @@ void DlssDenoiser::beginFrame(const CameraInfo &c, bool reset, DlssLaunchParamet
     }
     s.reset |= reset;
     previous = s.hasPrevious && !s.reset ? s.previous : c;
-    s.jitter = {halton((s.frame % 32) + 1, 2) - .5f, halton((s.frame % 32) + 1, 3) - .5f};
+    // A short repeating cycle locks subpixel whitecaps to the same 32 samples.
+    const unsigned phase = (s.frame % (progressiveJitter ? 65536u : 32u)) + 1;
+    s.jitter = {halton(phase, 2) - .5f, halton(phase, 3) - .5f};
     launch.color = static_cast<float4 *>(s.color.staging);
     if (s.reflectionMotion)
         launch.diffuse = static_cast<ushort4 *>(s.diffuse.staging);

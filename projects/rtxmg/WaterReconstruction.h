@@ -9,14 +9,21 @@ namespace zeno::water {
 class WaterReconstruction {
     void* storage = nullptr;
     size_t capacity = 0;
+    void* history = nullptr;
+    size_t historyBytes = 0;
+    unsigned previousWidth = 0, previousFrame = ~0u;
 public:
     WaterReconstruction() = default;
     WaterReconstruction(const WaterReconstruction&) = delete;
     WaterReconstruction& operator=(const WaterReconstruction&) = delete;
     ~WaterReconstruction() { clear(); }
 
-    void clear() noexcept;
-    size_t bytes() const { return capacity; }
+    void clearGrid() noexcept;
+    void clearHistory() noexcept;
+    void clear() noexcept { clearGrid(); clearHistory(); }
+    size_t bytes() const { return capacity + historyBytes; }
+    void accumulate(uint64_t slots, const SurfaceMotionHit* hits, const float4* raw, float3* output,
+                    unsigned width, unsigned height, unsigned frame, bool stationary);
     void apply(uint64_t slots, const SurfaceMotionHit* hits, const float2* motion,
                const float4* raw, float3* output, unsigned width, unsigned height);
 };
