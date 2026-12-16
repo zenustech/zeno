@@ -418,6 +418,11 @@ extern "C" __global__ void __intersection__volume()
     const auto& box = reinterpret_cast<const nanovdb::BBox<nanovdb::Vec3f>&>(aabb);
 
     const auto* sbt_data = (HitGroupData*)( optixGetSbtDataPointer() );
+
+    const auto flags = optixGetRayFlags();
+    const bool anyhit = flags & OPTIX_RAY_FLAG_ENFORCE_ANYHIT;
+    const bool hetero = 0 < sbt_data->vol_depth;
+    auto prd = getPRD<CommonPRD>();
     
     const float3 ray_ori = optixGetObjectRayOrigin();
           float3 ray_dir = optixGetObjectRayDirection(); // not normalized
@@ -425,7 +430,10 @@ extern "C" __global__ void __intersection__volume()
     ray_dir = normalize(ray_dir);
 
     float t0 = optixGetRayTmin();
-    float t1 = optixGetRayTmax();
+    // A tentative hit may be an ellipse's rejected carrier-quad corner.
+    // Cache the full homogeneous interval; homoVolumeLight clips it to the
+    // final accepted surface hit. Shadow and heterogeneous rays stay bounded.
+    float t1 = !hetero && !anyhit ? prd->maxDistance : optixGetRayTmax();
 
     if (sbt_data->vol_depth==0)
         t0 = 0;
@@ -458,11 +466,6 @@ extern "C" __global__ void __intersection__volume()
         return;
     }
 
-    auto flags = optixGetRayFlags();
-    const bool anyhit = flags & OPTIX_RAY_FLAG_ENFORCE_ANYHIT;
-    const bool hetero = 0 < sbt_data->vol_depth;
-
-    auto prd = getPRD<CommonPRD>();
     t1 = fminf(prd->maxDistance, t1);
 
     if ( !hetero ) {
