@@ -222,6 +222,8 @@ public:
         s.infinite=json.value("infinite",false);
         s.stabilizeRR=json.value("stabilizeRR",false);
         s.choppiness=json.value("choppiness",0.f);
+        s.foamThreshold=json.value("foamThreshold",s.foamThreshold);
+        s.foamLifetime=json.value("foamLifetime",s.foamLifetime);
         s.cascades=json.value("cascades",1u);
         s.boundaryWidth=json.at("boundaryWidth");s.resolution=json.at("resolution");s.seed=json.at("seed");
         s.maxClusters=json.at("maxClusters");s.ellipse=json.at("ellipse");zeno::water::validate(s);

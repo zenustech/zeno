@@ -22,8 +22,8 @@
 
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
-    return std::tie(center,size,wind,amplitude,choppiness,period,windSpeed,depth,time,loopDuration,edgePixels,boundaryWidth,resolution,seed,maxClusters,ellipse,infinite,stabilizeRR,cascades,sbt,clusterIdBase,objectToGeometry,poolToWorld,instanceTransforms)==
-        std::tie(b.center,b.size,b.wind,b.amplitude,b.choppiness,b.period,b.windSpeed,b.depth,b.time,b.loopDuration,b.edgePixels,b.boundaryWidth,b.resolution,b.seed,b.maxClusters,b.ellipse,b.infinite,b.stabilizeRR,b.cascades,b.sbt,b.clusterIdBase,b.objectToGeometry,b.poolToWorld,b.instanceTransforms);
+    return std::tie(center,size,wind,amplitude,choppiness,foamThreshold,foamLifetime,period,windSpeed,depth,time,loopDuration,edgePixels,boundaryWidth,resolution,seed,maxClusters,ellipse,infinite,stabilizeRR,cascades,sbt,clusterIdBase,objectToGeometry,poolToWorld,instanceTransforms)==
+        std::tie(b.center,b.size,b.wind,b.amplitude,b.choppiness,b.foamThreshold,b.foamLifetime,b.period,b.windSpeed,b.depth,b.time,b.loopDuration,b.edgePixels,b.boundaryWidth,b.resolution,b.seed,b.maxClusters,b.ellipse,b.infinite,b.stabilizeRR,b.cascades,b.sbt,b.clusterIdBase,b.objectToGeometry,b.poolToWorld,b.instanceTransforms);
 }
 void validate(const Settings& s) {
     if(!mega::visible(s.objectToGeometry))throw std::runtime_error("Water transform must be nonsingular");
@@ -36,6 +36,8 @@ void validate(const Settings& s) {
     for(float v:s.wind)if(!std::isfinite(v))throw std::runtime_error("Water wind direction must be finite");
     if(!std::isfinite(s.time)||!std::isfinite(s.loopDuration)||s.loopDuration<0||!std::isfinite(s.amplitude)||s.amplitude<0||s.amplitude>100||
        !std::isfinite(s.choppiness)||s.choppiness<0.f||s.choppiness>2.f||
+       !std::isfinite(s.foamThreshold)||s.foamThreshold<0.f||s.foamThreshold>1.f||
+       !std::isfinite(s.foamLifetime)||s.foamLifetime<0.f||
        !std::isfinite(s.period)||s.period<=0||!std::isfinite(s.depth)||s.depth<=0||
        !std::isfinite(s.windSpeed)||s.windSpeed<0||s.windSpeed>100||
        !std::isfinite(s.edgePixels)||s.edgePixels<=0||!std::isfinite(s.boundaryWidth)||s.boundaryWidth<0)
@@ -89,7 +91,8 @@ template<class T>struct Pinned {
 uint32_t hash(uint32_t v){v^=v>>16;v*=0x7feb352du;v^=v>>15;v*=0x846ca68bu;return v^(v>>16);}
 double uniform(uint32_t v){return (double(hash(v))+.5)/4294967296.;}
 bool sameSpectrum(const Settings& a,const Settings& b) {
-    return a.amplitude==b.amplitude && (a.choppiness>0.f)==(b.choppiness>0.f) && a.period==b.period && a.windSpeed==b.windSpeed && a.wind==b.wind &&
+    return a.amplitude==b.amplitude && (a.choppiness>0.f)==(b.choppiness>0.f) &&
+        (a.foamLifetime>0.f)==(b.foamLifetime>0.f) && a.period==b.period && a.windSpeed==b.windSpeed && a.wind==b.wind &&
         a.depth==b.depth && a.resolution==b.resolution && a.seed==b.seed && a.cascades==b.cascades;
 }
 bool sameTopology(const Settings& a,const Settings& b) {
@@ -168,7 +171,7 @@ struct Spectrum {
             source.data[i]={float(radius*std::cos(angle)*scale),float(radius*std::sin(angle)*scale)};
         }
         initial.reserve(total*sizeof(cufftComplex),stream);
-        const unsigned planes=s.choppiness>0.f?4:3;
+        const unsigned planes=s.choppiness>0.f?(s.foamLifetime>0.f?6:4):3;
         transform.reserve(planes*total*sizeof(cufftComplex),stream);
         check(cudaMemcpyAsync(ptr<void>(initial.p),source.data,total*sizeof(cufftComplex),cudaMemcpyHostToDevice,stream));
         fftCheck(cufftCreate(&plan));fftCheck(cufftSetAutoAllocation(plan,0));
@@ -178,7 +181,7 @@ struct Spectrum {
     }
 };
 __device__ float2 multiply(float2 a,float2 b){return make_float2(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);}
-__global__ void evolve(const float2* initial,float2* output,uint32_t n,float period,float depth,float time,float loopDuration,bool horizontal) {
+__global__ void evolve(const float2* initial,float2* output,uint32_t n,float period,float depth,float time,float loopDuration,bool horizontal,float foamLifetime=0.f) {
     const uint32_t i=blockIdx.x*blockDim.x+threadIdx.x,count=n*n;if(i>=count)return;
     // Layout is [height, dx, dz], each containing all grids contiguously.
     // Hermitian pairing must stay within one grid.
@@ -215,9 +218,29 @@ __global__ void evolve(const float2* initial,float2* output,uint32_t n,float per
         output[stride+i]=make_float2(ih.x*dx-h.x*dx*inv,ih.y*dx-h.y*dx*inv);
         output[2*stride+i]=make_float2(ih.x*dz-h.x*dz*inv,ih.y*dz-h.y*dz*inv);
         output[3*stride+i]=make_float2(h.x*xz+ih.x*zz,h.y*xz+ih.y*zz);
+        if(foamLifetime>0.f) {
+            // Reconstruct four consecutive time averages of -div(D), the
+            // linear part of area compression at this material point. The
+            // sinc integrates each frequency over its time bin, avoiding
+            // strobing from short waves. No dependence on playback order.
+            const float angle=omega*(foamLifetime*.125f);
+            float sn,cs;sincosf(angle,&sn,&cs);
+            const float weight=-(xx+zz)*(angle>1.e-5f?sn/angle:1.f);
+            const float2 delta=make_float2(cs*cs-sn*sn,-2.f*sn*cs);
+            auto first=multiply(a,make_float2(cs,-sn));
+            auto second=multiply(b,make_float2(cs,sn));
+            #pragma unroll
+            for(int pair=0;pair<2;++pair) {
+                const float2 one=make_float2(first.x+second.x,first.y+second.y);
+                first=multiply(first,delta);second=multiply(second,make_float2(delta.x,-delta.y));
+                const float2 two=make_float2(first.x+second.x,first.y+second.y);
+                output[(4+pair)*stride+i]=make_float2((one.x-two.y)*weight,(one.y+two.x)*weight);
+                first=multiply(first,delta);second=multiply(second,make_float2(delta.x,-delta.y));
+            }
+        }
     }
 }
-__global__ void packField(const float2* transformed,float4* field,uint32_t count,uint32_t stride,bool horizontal) {
+__global__ void packField(const float2* transformed,float4* field,uint32_t count,uint32_t stride,bool horizontal,bool history=false) {
     const auto i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=stride)return;
     const auto h=transformed[i],dx=transformed[stride+i],dz=transformed[2*stride+i];
     const float2 mixed=horizontal?transformed[3*stride+i]:make_float2(0.f,0.f);
@@ -226,6 +249,10 @@ __global__ void packField(const float2* transformed,float4* field,uint32_t count
     if(horizontal) {
         field[i]=make_float4(h.x/count,dx.y/count,dz.y/count,mixed.x/count);
         field[stride+i]=make_float4(dx.x/count,dz.x/count,h.y/count,mixed.y/count);
+        if(history) {
+            const auto a=transformed[4*stride+i],b=transformed[5*stride+i];
+            field[2*stride+i]=make_float4(a.x/count,a.y/count,b.x/count,b.y/count);
+        }
     } else field[i]=make_float4(h.x/count,dx.x/count,dz.x/count,0.f);
 }
 __global__ void fill(const Patch* patches,const Surface* surfaces,const TessellationStats* stats,float3* vertices,
@@ -290,7 +317,7 @@ struct Runtime::Impl {
     struct Bank {
         Buffer patches,surfaces,arguments,clas,clasHandles,gas,gasHandle,gasArgs,tessellationInputs,tessellationStats,tessellationTotal,instanceTransforms;
         std::vector<std::unique_ptr<Buffer>> fields;
-        std::vector<float> fieldTimes,fieldLoopDurations;
+        std::vector<float> fieldTimes,fieldLoopDurations,fieldFoamLifetimes;
         std::vector<uint64_t> fieldGenerations;
         std::vector<Settings> settings;
         Pinned<zeno_water_device::Surface> uploadSurfaces;
@@ -582,7 +609,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     while(b.fields.size()<settings.size()) {
         b.fields.push_back(std::make_unique<Buffer>());
         b.fieldTimes.push_back(std::numeric_limits<float>::quiet_NaN());
-        b.fieldLoopDurations.push_back(0);b.fieldGenerations.push_back(0);
+        b.fieldLoopDurations.push_back(0);b.fieldFoamLifetimes.push_back(0);b.fieldGenerations.push_back(0);
     }
     for(size_t i=0;i<settings.size();++i) {
         if(!p.spectra[i] || !sameSpectrum(p.spectra[i]->settings,settings[i])) {
@@ -648,15 +675,19 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         const uint32_t total=size*s.cascades;
         const float strength=spectrum.strength(s.choppiness);
         const bool horizontal=strength>0.f;
-        b.fields[i]->reserve(total*sizeof(float4)*(horizontal?2:1),p.stream);
-        if(b.fieldTimes[i]!=s.time || b.fieldLoopDurations[i]!=s.loopDuration || b.fieldGenerations[i]!=p.generations[i]) {
-            evolve<<<dim3((size+255)/256,s.cascades),256,0,p.stream>>>(ptr<const float2>(spectrum.initial.p),ptr<float2>(spectrum.transform.p),s.resolution,s.period,s.depth,s.time,s.loopDuration,horizontal);
+        const float lifetime=horizontal?s.foamLifetime:0.f;
+        b.fields[i]->reserve(total*sizeof(float4)*(lifetime>0.f?3:horizontal?2:1),p.stream);
+        if(b.fieldTimes[i]!=s.time || b.fieldLoopDurations[i]!=s.loopDuration ||
+           b.fieldFoamLifetimes[i]!=lifetime || b.fieldGenerations[i]!=p.generations[i]) {
+            evolve<<<dim3((size+255)/256,s.cascades),256,0,p.stream>>>(ptr<const float2>(spectrum.initial.p),ptr<float2>(spectrum.transform.p),s.resolution,s.period,s.depth,s.time,s.loopDuration,horizontal,lifetime);
             fftCheck(cufftExecC2C(spectrum.plan,ptr<cufftComplex>(spectrum.transform.p),ptr<cufftComplex>(spectrum.transform.p),CUFFT_INVERSE));
-            packField<<<(total+255)/256,256,0,p.stream>>>(ptr<const float2>(spectrum.transform.p),ptr<float4>(b.fields[i]->p),size,total,horizontal);
+            packField<<<(total+255)/256,256,0,p.stream>>>(ptr<const float2>(spectrum.transform.p),ptr<float4>(b.fields[i]->p),size,total,horizontal,lifetime>0.f);
+            b.fieldFoamLifetimes[i]=lifetime;
             b.fieldTimes[i]=s.time;b.fieldLoopDurations[i]=s.loopDuration;b.fieldGenerations[i]=p.generations[i];
         }
         auto& d=b.uploadSurfaces.data[i];d={};d.field=ptr<const float4>(b.fields[i]->p);d.ocean=domains[i];
         std::copy(s.center.begin(),s.center.end(),d.center);std::copy(s.size.begin(),s.size.end(),d.size);
+        d.foamThreshold=s.foamThreshold;d.foamLifetime=lifetime;
         d.choppiness=strength;d.period=s.period;d.amplitude=s.amplitude;d.boundaryWidth=s.boundaryWidth;d.resolution=s.resolution;d.cascades=s.cascades;d.ellipse=s.ellipse;d.sbt=s.sbt;
         std::copy(s.objectToGeometry.begin(),s.objectToGeometry.end(),d.objectToGeometry);
         const auto inverse=mega::inverse(s.objectToGeometry);std::copy(inverse.begin(),inverse.end(),d.geometryToObject);
@@ -760,6 +791,7 @@ void Runtime::commitMotion() {
             p.motionFields[i]->reserve(bytes,0);
             check(cudaMemcpyAsync(ptr<void>(p.motionFields[i]->p),surface.field,bytes,cudaMemcpyDeviceToDevice,0));
         }
+        surface.foamLifetime=0.f; // Previous positions never sample whitecap history.
         surface.field=ptr<const float4>(p.motionFields[i]->p);p.motionUpload.data[i]=surface;
     }
     const auto bytes=size_t(count)*sizeof(zeno_water_device::Surface);

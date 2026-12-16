@@ -788,7 +788,10 @@ extern "C" __global__ void __closesthit__radiance()
 
     bool oceanInterface = false;
     if constexpr (structuredGeometry::water) {
-        if (prd->depth == 0 && mats.specTrans == 1.f && mats.metallic == 0.f &&
+        // A trace of foam must not abruptly turn off ocean reflection
+        // sampling or put direct-light shadow origins underwater.
+        const bool partialFoam=attrs.waterFoam>0.f && mats.specTrans>0.f;
+        if (prd->depth == 0 && (mats.specTrans == 1.f || partialFoam) && mats.metallic == 0.f &&
             mats.thin < .5f && mats.doubleSide < .5f && mats.subsurface == 0.f &&
             mats.clearcoat == 0.f && dot(ray_dir, prd->geometryNormal) < 0.f) {
             const auto* surface = waterGeometry::surface();
@@ -823,7 +826,7 @@ extern "C" __global__ void __closesthit__radiance()
                         auto& hit=params.dlss.surfaceHits[guideIndex];
                         const unsigned transform=motion?unsigned(motion-params.dlss.instances):SurfaceMotionInvalid;
                         structuredGeometry::motionHit(hit, objPos, transform, proceduralUVs);
-                        if (oceanInterface) hit.instance=zeno_water_device::OceanGlassHit;
+                        if (oceanInterface && mats.specTrans == 1.f) hit.instance=zeno_water_device::OceanGlassHit;
                     }
                     const auto previous=dlssPreviousPoint(*motion,objPos,params.dlss_previous_camera.eye);
                     params.dlss.motion[guideIndex]=make_float2(previous.x,previous.y);
@@ -1121,7 +1124,7 @@ extern "C" __global__ void __closesthit__radiance()
                 isSS,
                 isTrans,
                 prd->minSpecRough,
-                oceanInterface ? .75f : 0.f,
+                oceanInterface ? .75f * fminf(mats.specTrans,1.f) : 0.f,
                 branchWeight
                 )  == false)
         {

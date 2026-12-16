@@ -109,7 +109,7 @@ __device__ __forceinline__ float wavePhase(float origin,float direction,float t,
     const float wrapped=__fmaf_rn(-rintf(travel*inv),period,travel);
     return (offset+(wrapped+residual))*inv;
 }
-__device__ __forceinline__ Sample sample(const Surface& s,float x,float z,Horizontal* lateral=nullptr) {
+__device__ __forceinline__ Sample sample(const Surface& s,float x,float z,Horizontal* lateral=nullptr,float* shore=nullptr) {
     Sample out=sampleWaves(s,(x-s.center[0])/s.period,(z-s.center[2])/s.period,nullptr,lateral);
     if(s.ocean.width==0.f && (s.boundaryWidth>0.f || lateral)) {
         const float px=(x-s.center[0])/(s.size[0]*.5f),pz=(z-s.center[2])/(s.size[1]*.5f);
@@ -134,6 +134,7 @@ __device__ __forceinline__ Sample sample(const Surface& s,float x,float z,Horizo
             const float width=fmaxf(s.boundaryWidth,fmaxf(1.e-6f,8.f*s.amplitude*s.choppiness));
             const float t=fminf(1.f,fmaxf(0.f,distance/width));
             const float f=t*t*(3.f-2.f*t),g=6.f*t*(1.f-t)/width;
+            if(shore)*shore=f;
             auto& d=*lateral;
             d.xx=f*d.xx+g*d.x*dx;d.xz=f*d.xz+g*d.x*dz;
             d.zx=f*d.zx+g*d.z*dx;d.zz=f*d.zz+g*d.z*dz;
@@ -141,6 +142,43 @@ __device__ __forceinline__ Sample sample(const Surface& s,float x,float z,Horizo
         }
     }
     return out;
+}
+// The four trail ages share one bilinear lookup per cascade. Add bands
+// before applying the threshold so several small waves can break together.
+__device__ __forceinline__ float4 foamHistory(const Surface& s,float2 phase) {
+    const unsigned n=s.resolution,count=n*n,mask=n-1;
+    const float4* field=s.field+2*count*s.cascades;
+    float4 total{};
+    for(unsigned band=0;band<s.cascades;++band,field+=count) {
+        phase.x-=floorf(phase.x);phase.y-=floorf(phase.y);
+        const float u=phase.x*n,v=phase.y*n;
+        const unsigned x=unsigned(u),y=unsigned(v);
+        #pragma unroll
+        for(unsigned j=0;j<2;++j)for(unsigned i=0;i<2;++i) {
+            const auto q=field[((y+j)&mask)*n+((x+i)&mask)];
+            const float w=(i?u-x:1.f-(u-x))*(j?v-y:1.f-(v-y));
+            total.x+=w*q.x;total.y+=w*q.y;total.z+=w*q.z;total.w+=w*q.w;
+        }
+        phase.x*=CascadeRatio;phase.y*=CascadeRatio;
+    }
+    return total;
+}
+__device__ __forceinline__ float breaking(float compression,float threshold) {
+    const float a=fminf(1.f,fmaxf(0.f,(compression-threshold)*10.f));
+    return a*a*(3.f-2.f*a);
+}
+__device__ __forceinline__ float foamMask(const Surface& s,const Horizontal& d,float2 phase,float shore) {
+    const float J=(1.f+d.xx)*(1.f+d.zz)-d.xz*d.zx;
+    const float crest=breaking(1.f-J,s.foamThreshold);
+    if(s.foamLifetime<=0.f || crest>=1.f)return shore*crest;
+    // Sample in rest space so foam follows the same displaced water as the
+    // material UVs. Exponentially fading weights leave the current crest sharp.
+    const auto h=foamHistory(s,phase);
+    const float trail=.40f*breaking(s.choppiness*h.x,s.foamThreshold)
+                     +.24f*breaking(s.choppiness*h.y,s.foamThreshold)
+                     +.14f*breaking(s.choppiness*h.z,s.foamThreshold)
+                     +.08f*breaking(s.choppiness*h.w,s.foamThreshold);
+    return shore*(crest+(1.f-crest)*trail);
 }
 __device__ __forceinline__ float3 displaced(const Surface& s,float x,float z) {
     float fade=1.f;

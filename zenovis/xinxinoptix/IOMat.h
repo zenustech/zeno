@@ -90,6 +90,7 @@ __forceinline__ float3 transformNormal(float3 n, const float4* matrix) {
 
 struct MatInput {
     OptixPrimitiveType ptype;
+    float waterFoam=0.f;
     uint64_t gas;
     uint32_t sbtIdx;
     

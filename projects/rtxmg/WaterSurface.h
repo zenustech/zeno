@@ -23,7 +23,7 @@ struct Settings {
     uint32_t resolution=256, seed=42, maxClusters=8192, ellipse=0;
     bool infinite=false;
     bool stabilizeRR=false; // Scene-level postprocessing, independent of the FFT and GAS.
-    float choppiness=0.f;
+    float choppiness=0.f, foamThreshold=.24f, foamLifetime=0.f;
     uint32_t cascades=1; // period is the largest domain, resolution is per cascade
     uint32_t sbt=0; // Resolved renderer binding; never part of the node descriptor.
     uint32_t clusterIdBase=0;
