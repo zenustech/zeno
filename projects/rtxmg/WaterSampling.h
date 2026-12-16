@@ -29,18 +29,44 @@ __device__ __forceinline__ Sample sampleGrid(const float4* field,unsigned resolu
     }
     return out;
 }
-__device__ __forceinline__ Sample sample(const Surface& s,float x,float z) {
+// A pixel footprint suppresses short waves in the reconstruction guide.
+// Use a Gaussian with the pixel box's variance. The removed slope power
+// broadens the guide lobe. Rays and geometry still use the full spectrum.
+struct SlopeGuide {
+    float pixelVariance,dx,dz,variance;
+    __device__ __forceinline__ void add(Sample a,float2 moments) {
+        const float w=expf(-.5f*pixelVariance*moments.y);
+        dx+=w*a.dx;dz+=w*a.dz;variance+=(1.f-w*w)*moments.x;
+    }
+};
+__device__ __forceinline__ Sample sampleWaves(const Surface& s,float u,float v,SlopeGuide* guide=nullptr) {
     if(!s.field || s.amplitude==0.f)return {0,0,0};
-    float u=(x-s.center[0])/s.period,v=(z-s.center[2])/s.period;
     if(s.ocean.width>0.f || s.cascades>1){u-=floorf(u);v-=floorf(v);}
     Sample out=sampleGrid(s.field,s.resolution,u,v);
+    if(guide)guide->add(out,s.slopeMoments[0]);
     // Integer domain ratios preserve phase through wrapping. Slopes already
     // use each band's physical wave numbers, so they add directly.
     for(unsigned band=1;band<s.cascades;++band) {
         u=(u-floorf(u))*CascadeRatio;v=(v-floorf(v))*CascadeRatio;
         const auto a=sampleGrid(s.field+band*s.resolution*s.resolution,s.resolution,u,v);
+        if(guide)guide->add(a,s.slopeMoments[band]);
         out.height+=a.height;out.dx+=a.dx;out.dz+=a.dz;
     }
+    return out;
+}
+// Reduce each term before summing. At the horizon even one float ULP of
+// ray travel can exceed the period of the finest waves.
+__device__ __forceinline__ float wavePhase(float origin,float direction,float t,float center,float period) {
+    const float travel=__fmul_rn(direction,t);
+    const float residual=__fmaf_rn(direction,t,-travel);
+    const float inv=1.f/period;
+    const float offset=__fmaf_rn(-rintf(origin*inv),period,origin)
+                      -__fmaf_rn(-rintf(center*inv),period,center);
+    const float wrapped=__fmaf_rn(-rintf(travel*inv),period,travel);
+    return (offset+(wrapped+residual))*inv;
+}
+__device__ __forceinline__ Sample sample(const Surface& s,float x,float z) {
+    Sample out=sampleWaves(s,(x-s.center[0])/s.period,(z-s.center[2])/s.period);
     if(s.ocean.width==0.f && s.boundaryWidth>0.f) {
         const float px=(x-s.center[0])/(s.size[0]*.5f),pz=(z-s.center[2])/(s.size[1]*.5f);
         float distance,dx=0,dz=0;

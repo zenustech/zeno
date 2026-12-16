@@ -622,6 +622,10 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         const auto inverse=mega::inverse(s.objectToGeometry);std::copy(inverse.begin(),inverse.end(),d.geometryToObject);
         d.clusterIdBase=s.clusterIdBase;d.flipWinding=mega::determinant(s.objectToGeometry)<0.;
         d.transformed=s.objectToGeometry!=mega::Identity;
+        for(unsigned band=0;band<s.cascades;++band) {
+            const auto m=spectrum.variance[band];
+            d.slopeMoments[band]={m.y,m.y>0.f?m.z/m.y:0.f};
+        }
     }
     b.fftEnd.record(p.stream);
     unsigned int fillClusters=unsigned(capacity);

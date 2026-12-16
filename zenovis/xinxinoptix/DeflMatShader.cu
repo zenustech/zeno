@@ -105,9 +105,13 @@ constexpr bool water = false;
 using decoder::debug;
 using decoder::motionHit;
 
-__forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool shadow)
+__forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool shadow, float4* rrGuide=nullptr)
 {
+#if defined(ZENO_WATER_ONLY)
+    decoder::attributes(attrs, uv, rrGuide);
+#else
     decoder::attributes(attrs, uv);
+#endif
     // Character shadows use mesh winding. Water uses the wave normal to
     // identify the incident medium for both shadow and radiance rays.
     if ((!shadow || water) && dot(attrs.wldNorm, static_cast<float3>(attrs.N)) < 0.f) {
@@ -385,6 +389,7 @@ vec3 FMA(vec3 a, vec3 b, vec3 c) {
 
 extern "C" __global__ void __closesthit__radiance()
 {
+    float4 waterGuide{};
     const bool clusterHit = indexedClusterHit();
     RadiancePRD* prd = getPRD();
 #if defined(ZENO_WATER_ONLY)
@@ -622,7 +627,8 @@ extern "C" __global__ void __closesthit__radiance()
         }
         attrs.T={};
     } else if (structuredHit) {
-        structuredGeometry::attributes(attrs, proceduralUVs, false);
+        structuredGeometry::attributes(attrs, proceduralUVs, false,
+            params.dlss.enabled && prd->denoise && prd->depth==0 ? &waterGuide : nullptr);
     } else {
         let gas_ptr = (void**)optixGetGASPointerFromHandle(gas);
         let idx_ptr = reinterpret_cast<uint3*>(  *(gas_ptr-1) );
@@ -780,6 +786,16 @@ extern "C" __global__ void __closesthit__radiance()
         // Interpolated mesh normals need not be unit length; RR requires it.
         prd->denoiser_normal = denoiserPack3(normalize(shadingNorm));
         if (params.dlss.enabled) {
+            float3 guideNormal = normalize(shadingNorm);
+            float guideRoughness = mats.roughness;
+            if constexpr (structuredGeometry::water) {
+                if (waterGuide.w > 0.f && mats.specTrans == 1.f) {
+                    guideNormal = normalize(guideNormal + make_float3(waterGuide) - float3(attrs.N));
+                    const float alpha = mats.roughness * mats.roughness;
+                    guideRoughness = sqrtf(sqrtf(fminf(1.f,alpha*alpha+.5f*waterGuide.w)));
+                    prd->denoiser_normal = denoiserPack3(guideNormal);
+                }
+            }
             const auto pixel = optixGetLaunchIndex();
             const unsigned imageIndex = pixel.y * params.width + pixel.x;
             const unsigned guideIndex = (params.height - 1 - pixel.y) * params.width + pixel.x;
@@ -854,12 +870,12 @@ extern "C" __global__ void __closesthit__radiance()
             const float transmission=clamp(mats.specTrans,0.f,1.f);
             const vec3 base=clamp(mats.basecolor,0.f,1.f);
             const float3 f0=dlssDisneySpecularF0(base,metallic,mats.specular);
-            const float nv=clamp(fabsf(dot(normalize(shadingNorm),-ray_dir)),0.f,1.f);
+            const float nv=clamp(fabsf(dot(guideNormal,-ray_dir)),0.f,1.f);
             const float3 diffuse=clamp(mix(base,mats.sssColor,mats.subsurface)*
                 ((1.f-metallic)*(1.f-transmission)),0.f,1.f);
-            const float3 specular=dlssSpecularAlbedo(f0,mats.roughness,nv);
-            const auto guide=params.dlss.materialGuides ? dlssMaterialGuide(diffuse,specular,mats.roughness) :
-                DlssMaterialGuide{diffuse,specular,mats.roughness};
+            const float3 specular=dlssSpecularAlbedo(f0,guideRoughness,nv);
+            const auto guide=params.dlss.materialGuides ? dlssMaterialGuide(diffuse,specular,guideRoughness) :
+                DlssMaterialGuide{diffuse,specular,guideRoughness};
             if (params.dlss.reflectionMotion) {
                 const auto previousNx = params.dlss.diffuse[guideIndex].w;
                 const auto previousNy = params.dlss.specular[guideIndex].w;
@@ -1062,6 +1078,20 @@ extern "C" __global__ void __closesthit__radiance()
     if(prd->depth>1 && mats.roughness>0.4) mats.specular = 0.0f;
 
     mats.subsurface = prd->sssDepth>0?0:mats.subsurface;
+    // Over deep water most transmitted paths go dark. At one sample per
+    // pixel newly exposed ocean can otherwise go many frames without a sky
+    // reflection. Keep at least a quarter of the draws for transmission when
+    // raising the reflection probability (at most 4x transmission weight).
+    bool oceanInterface = false;
+    if constexpr (structuredGeometry::water) {
+        if (prd->depth == 0 && mats.specTrans == 1.f && mats.metallic == 0.f &&
+            mats.thin < .5f && mats.doubleSide < .5f && mats.subsurface == 0.f &&
+            mats.clearcoat == 0.f && dot(ray_dir, prd->geometryNormal) < 0.f) {
+            const auto* surface = waterGeometry::surface();
+            oceanInterface = surface && surface->ocean.width > 0.f;
+        }
+    }
+    float branchWeight = 1.f;
     while(DisneyBSDF::SampleDisney3(
                 prd->seed,
                 mats,
@@ -1082,7 +1112,9 @@ extern "C" __global__ void __closesthit__radiance()
                 isDiff,
                 isSS,
                 isTrans,
-                prd->minSpecRough
+                prd->minSpecRough,
+                oceanInterface ? .75f : 0.f,
+                branchWeight
                 )  == false)
         {
             isSS = false;
@@ -1102,6 +1134,7 @@ extern "C" __global__ void __closesthit__radiance()
     prd->samplePdf = fPdf;
     reflectance = fPdf>0?(reflectance/fPdf):vec3(0.0f);
     reflectance = clamp(reflectance, vec3(0),vec3(1));
+    reflectance *= branchWeight;
     prd->done = fPdf>0?prd->done:true;
     prd->isSS = isSS;
     pdf = 1.0;
@@ -1357,6 +1390,16 @@ extern "C" __global__ void __closesthit__radiance()
 
     shadowPRD.ShadowNormal = dot(wi, vec3(prd->geometryNormal)) > 0 ? prd->geometryNormal:-prd->geometryNormal;
 
+    // Select the side for a direct light independently of the continuation
+    // ray. Starting sky visibility below the water tints the sun a second time.
+    float3 backShadowOrigin;
+    if (oceanInterface) {
+        shadowPRD.ShadowNormal = prd->geometryNormal;
+        shadowPRD.origin = frontPos + float3(bezierOff);
+        backShadowOrigin = backPos + float3(bezierOff);
+    }
+    const auto* oppositeOrigin = oceanInterface ? &backShadowOrigin : nullptr;
+
     {
         //shadowPRD.radiance += (coming_out_from_sss==true && mats.thin<0.5)? float3(mats.basecolor * mats.subsurface) * 0.05f:make_float3(0,0,0);
         mats.subsurface = coming_out_from_sss?0:mats.subsurface;
@@ -1390,12 +1433,12 @@ extern "C" __global__ void __closesthit__radiance()
                 mneeRadiance = mneeIllumination * receiverBsdf;
                 return true;
             };
-            DirectLighting<true>(shadowPRD, shadingP, directRayDir, evalBxDF, &taskAux, &taskMnee);
+            DirectLighting<true>(shadowPRD, shadingP, directRayDir, evalBxDF, &taskAux, oppositeOrigin, &taskMnee);
         }
         else
 #endif
         {
-            DirectLighting<true>(shadowPRD, shadingP, directRayDir, evalBxDF, &taskAux);
+            DirectLighting<true>(shadowPRD, shadingP, directRayDir, evalBxDF, &taskAux, oppositeOrigin);
         }
 
         if(mats.shadowReceiver>0.0f && 0==prd->depth)

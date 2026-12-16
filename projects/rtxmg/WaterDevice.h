@@ -32,6 +32,7 @@ struct Surface {
     unsigned int resolution, cascades, ellipse, sbt, clusterIdBase;
     float objectToGeometry[12],geometryToObject[12];
     unsigned int flipWinding,transformed;
+    float2 slopeMoments[MaxCascades]; // slope variance, slope-weighted mean k^2
 };
 struct Launch {
     const Surface* surfaces;

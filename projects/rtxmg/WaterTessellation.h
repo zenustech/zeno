@@ -70,7 +70,12 @@ __device__ float oceanRate(const TessellationInput& s,float step,float distance,
     }
     const float magnification=1.f+s.tanX*s.tanX+s.tanY*s.tanY;
     const float rate=fminf(step*horizontalScale,8.f*sqrtf(error2)*verticalScale);
-    return rate*s.projection*magnification/(fmaxf(.01f,distance)*(visible?1.f:8.f));
+    // Even subpixel waves need accurate hit distances for their normals.
+    // A triangle spanning the horizon can dwarf the ray that hits it and
+    // quantize the sampled phase into rings. Keep the grid step within the
+    // distance to the patch, relaxing this bound on a cluster budget retry.
+    const float precision=s.amplitude>0.f?s.edgePixels*step*horizontalScale:0.f;
+    return fmaxf(rate*s.projection*magnification/(visible?1.f:8.f),precision)/fmaxf(.01f,distance);
 }
 __device__ float projectedIdentity(const TessellationInput& s,Patch p) {
     const float span=ldexpf(1.f,-int(p.depth));

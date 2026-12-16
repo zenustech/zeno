@@ -240,7 +240,8 @@ namespace detail {
 template<bool _MIS_, bool CHEAP_BXDF=false, typename TypeEvalBxDF, typename TypeAux = void, typename TypeMnee = void>
 static __forceinline__ __device__
 void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir, 
-                    TypeEvalBxDF& evalBxDF, TypeAux* taskAux=nullptr, TypeMnee* taskMnee=nullptr) {
+                    TypeEvalBxDF& evalBxDF, TypeAux* taskAux=nullptr, const float3* oppositeOrigin=nullptr,
+                    TypeMnee* taskMnee=nullptr) {
 
     const float3 wo = normalize(-ray_dir);
 
@@ -534,6 +535,8 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
         }
 
         lsr.p -= params.cam.eye;
+        if (oppositeOrigin && dot(lsr.dir, shadowPRD.ShadowNormal) < 0.f)
+            shadowPRD.origin = *oppositeOrigin;
         lsr.dist = length(lsr.p - shadowPRD.origin);
 
         if (!cihouMaxDistanceContinue(lsr, light)) { return; }
@@ -686,6 +689,8 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
 
         shadowPRD.attanuation = vec3(1.0);
         shadowPRD.maxDistance = FLT_MAX;
+        if (oppositeOrigin && dot(lsr.dir, shadowPRD.ShadowNormal) < 0.f)
+            shadowPRD.origin = *oppositeOrigin;
         traceOcclusion(params.handle, shadowPRD.origin, lsr.dir,
                         0, FLT_MAX,
                         &shadowPRD, ~LightMatMask & EverythingMask);

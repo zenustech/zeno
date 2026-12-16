@@ -1272,9 +1272,12 @@ namespace DisneyBSDF{
         bool& isDiff,
         bool& isSS,
         bool& isTrans,
-        float& minSpecRough
+        float& minSpecRough,
+        float minGlassReflection,
+        float& branchWeight
     )
     {
+        branchWeight = 1.f;
         vec3 w_eval;
         bool reflection_fromCC = false;
         auto woo = normalize(wo);
@@ -1506,7 +1509,12 @@ namespace DisneyBSDF{
           float F = BRDFBasics::DielectricFresnel(abs(dot(wm, woo)), entering?mat.ior:1.0f/mat.ior);
           float Fp = mix(mat.F0,1.0,F);
 
-          if(r5<Fp)//reflection
+          // Keep the original Fresnel PDF for the paired MIS weights. Only
+          // the branch draw changes, compensated after the throughput clamp.
+          const float probability = Fp > 0.f ? fmaxf(Fp, minGlassReflection) : Fp;
+          if (probability > Fp)
+              branchWeight = r5 < probability ? Fp / probability : (1.f - Fp) / (1.f - probability);
+          if (r5 < probability) // reflection
           {
             wi = normalize(reflect(-normalize(woo),wm));
           }else //refraction
