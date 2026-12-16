@@ -1512,9 +1512,20 @@ namespace DisneyBSDF{
           // Keep the original Fresnel PDF for the paired MIS weights. Only
           // the branch draw changes, compensated after the throughput clamp.
           const float probability = Fp > 0.f ? fmaxf(Fp, minGlassReflection) : Fp;
+          float branch = r5;
+          if (minGlassReflection > 0.f) {
+              // Conditional on selecting glass, the remapped lobe draw is
+              // uniform. Keep its stratum through a chain of wave reflections
+              // and jitter inside that stratum with each fresh lobe draw.
+              branch = fminf((r3 - p3) / (p4 - p3), 0x1.fffffep-1f);
+              if (prd->oceanStratum)
+                  branch = fminf((prd->oceanStratum - 1 + branch) / 255.f, 0x1.fffffep-1f);
+              if (branch < probability)
+                  prd->oceanStratum = 1 + min(254, int(255.f * branch / probability));
+          }
           if (probability > Fp)
-              branchWeight = r5 < probability ? Fp / probability : (1.f - Fp) / (1.f - probability);
-          if (r5 < probability) // reflection
+              branchWeight = branch < probability ? Fp / probability : (1.f - Fp) / (1.f - probability);
+          if (branch < probability) // reflection
           {
             wi = normalize(reflect(-normalize(woo),wm));
           }else //refraction

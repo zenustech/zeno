@@ -174,9 +174,11 @@ struct RadiancePRD : CommonPRD {
     bool fromDiff     : 1; 
     bool denoise      : 1;
     bool sharcQuery   : 1;
+    bool oceanReflection : 1;
     uint8_t hit_type  : 4;
 
     uint8_t _mask_ = EverythingMask;
+    uint8_t oceanStratum = 0; // Conditional reflection sample, 0 outside a wave chain.
     // Unwritten on a primary miss. A valid roughness is FP16 in [0, 1].
     static constexpr unsigned short noGuideRoughness = 0xffffu;
     unsigned short rrMaterialRoughness = noGuideRoughness;

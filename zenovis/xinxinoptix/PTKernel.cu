@@ -617,7 +617,9 @@ extern "C" __global__ void __raygen__rg()
                 break;
             }
 
-            if(prd.depth > 1){
+            // Ocean reflection sampling already compensates the throughput.
+            // Roulette here would discard most sky samples on grazing slopes.
+            if (prd.depth > 1 && !prd.oceanReflection) {
                 float RRprob = RgbToY(prd.attenuation);//max(max(prd.attenuation.x, prd.attenuation.y), prd.attenuation.z);
                 if (prd.volume_depth >= 4) {
                     RRprob = fminf(RRprob, 0.85f);
@@ -633,6 +635,9 @@ extern "C" __global__ void __raygen__rg()
                 }
             }
 
+            // Only the hit that produced this continuation can opt out.
+            if (!prd.oceanReflection) prd.oceanStratum = 0;
+            prd.oceanReflection = false;
             const uint8_t mark = prd.diffDepth>0? ~VolumeMaskAnalytics:EverythingMask;
 
             do {

@@ -791,7 +791,11 @@ extern "C" __global__ void __closesthit__radiance()
         // A trace of foam must not abruptly turn off ocean reflection
         // sampling or put direct-light shadow origins underwater.
         const bool partialFoam=attrs.waterFoam>0.f && mats.specTrans>0.f;
-        if (prd->depth == 0 && (mats.specTrans == 1.f || partialFoam) && mats.metallic == 0.f &&
+        // A grazing reflection can cross several wave fronts on its way
+        // to the sky. Apply the same compensated sampling to the next two
+        // surface hits, but leave diffuse and underwater paths alone.
+        const bool waveReflection = prd->depth <= 2 && cacheIncomingVacuum && !prd->diffDepth;
+        if ((prd->depth == 0 || waveReflection) && (mats.specTrans == 1.f || partialFoam) && mats.metallic == 0.f &&
             mats.thin < .5f && mats.doubleSide < .5f && mats.subsurface == 0.f &&
             mats.clearcoat == 0.f && dot(ray_dir, prd->geometryNormal) < 0.f) {
             const auto* surface = waterGeometry::surface();
@@ -1142,6 +1146,8 @@ extern "C" __global__ void __closesthit__radiance()
         return;
     }
 
+    if constexpr (structuredGeometry::water)
+        prd->oceanReflection = oceanInterface && prd->hit_type == SPECULAR_HIT && !isTrans;
     prd->samplePdf = fPdf;
     reflectance = fPdf>0?(reflectance/fPdf):vec3(0.0f);
     reflectance = clamp(reflectance, vec3(0),vec3(1));
