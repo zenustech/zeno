@@ -1,4 +1,5 @@
 #include "WaterScene.h"
+#include "WaterReconstruction.h"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -41,6 +42,8 @@ struct SceneRuntime::Impl {
     bool collecting=false,reading=false;
     uint64_t slots=0,nextVersion=0,nextContentVersion=0;
     Statistics stats;
+    uint64_t stabilizedOceans=0;
+    WaterReconstruction reconstruction;
     Impl() {
         try {
             check(cudaHostAlloc(reinterpret_cast<void**>(&upload),sizeof(*upload)*zeno_water_device::MaxSceneSurfaces,cudaHostAllocDefault));
@@ -112,6 +115,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
         if(live.count(it->first)){++it;continue;}
         p.slots&=~(1ull<<it->second.slot);it=p.sources.erase(it);changed=true;
     }
+    p.stabilizedOceans=0;
     Statistics total{};total.minDepth=~0u;total.reusedTopology=true;
     for(const auto& input:surfaces) {
         auto inserted=p.sources.try_emplace(input.key);auto& source=inserted.first->second;
@@ -120,6 +124,8 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
         if(input.visible) {
             if(!source.runtime)source.runtime=std::make_unique<Runtime>();
             auto settings=input.settings;settings.clusterIdBase=source.slot*zeno_water_device::ObjectClusterSpan;
+            if(settings.infinite && settings.stabilizeRR)p.stabilizedOceans|=1ull<<source.slot;
+            settings.stabilizeRR=false; // Changing this setting never invalidates geometry.
             source.runtime->update(context,maxSbt,{settings},view,interactive,
                                    sourceChanged?Demand::Detail:hits.demand(source.slot));
             const auto s=source.runtime->statistics();sourceChanged|=source.nativeVersion!=s.revision;
@@ -139,6 +145,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
         if(sourceChanged){source.version=++p.nextVersion;changed=true;}
         if(contentChanged)source.contentVersion=++p.nextContentVersion;
     }
+    if(!p.stabilizedOceans)p.reconstruction.clear();
     std::vector<zeno_water_device::Launch> directory;
     p.published.clear();p.published.reserve(p.sources.size());
     for(const auto& [key,source]:p.sources) {
@@ -181,12 +188,22 @@ void SceneRuntime::resolveMotion(const SurfaceMotionInput& input) {
             sources[count++] = source.runtime.get();
     Runtime::resolveMotion(input, sources.data(), count);
 }
+void SceneRuntime::stabilizeOcean(const SurfaceMotionHit* hits,const float2* motion,const float4* raw,
+                                  float3* output,unsigned width,unsigned height) {
+    if(impl->stabilizedOceans)
+        impl->reconstruction.apply(impl->stabilizedOceans,hits,motion,raw,output,width,height);
+}
 void SceneRuntime::commitMotion() {
     for(auto& [_,source]:impl->sources)if(source.visible && source.runtime)source.runtime->commitMotion();
 }
 void SceneRuntime::clearMotion() {
+    impl->reconstruction.clear();
     for(auto& [_,source]:impl->sources)if(source.runtime)source.runtime->clearMotion();
 }
 const std::vector<PublishedSurface>& SceneRuntime::publications() const {return impl->published;}
-Statistics SceneRuntime::statistics() const {return impl->stats;}
+Statistics SceneRuntime::statistics() const {
+    auto s=impl->stats;
+    s.bytes+=impl->reconstruction.bytes();
+    return s;
+}
 } // namespace zeno::water

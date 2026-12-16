@@ -22,8 +22,8 @@
 
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
-    return std::tie(center,size,wind,amplitude,period,windSpeed,depth,time,loopDuration,edgePixels,boundaryWidth,resolution,seed,maxClusters,ellipse,infinite,cascades,sbt,clusterIdBase,objectToGeometry,poolToWorld,instanceTransforms)==
-        std::tie(b.center,b.size,b.wind,b.amplitude,b.period,b.windSpeed,b.depth,b.time,b.loopDuration,b.edgePixels,b.boundaryWidth,b.resolution,b.seed,b.maxClusters,b.ellipse,b.infinite,b.cascades,b.sbt,b.clusterIdBase,b.objectToGeometry,b.poolToWorld,b.instanceTransforms);
+    return std::tie(center,size,wind,amplitude,period,windSpeed,depth,time,loopDuration,edgePixels,boundaryWidth,resolution,seed,maxClusters,ellipse,infinite,stabilizeRR,cascades,sbt,clusterIdBase,objectToGeometry,poolToWorld,instanceTransforms)==
+        std::tie(b.center,b.size,b.wind,b.amplitude,b.period,b.windSpeed,b.depth,b.time,b.loopDuration,b.edgePixels,b.boundaryWidth,b.resolution,b.seed,b.maxClusters,b.ellipse,b.infinite,b.stabilizeRR,b.cascades,b.sbt,b.clusterIdBase,b.objectToGeometry,b.poolToWorld,b.instanceTransforms);
 }
 void validate(const Settings& s) {
     if(!mega::visible(s.objectToGeometry))throw std::runtime_error("Water transform must be nonsingular");

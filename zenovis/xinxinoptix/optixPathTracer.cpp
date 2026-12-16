@@ -3240,6 +3240,14 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
             useDlss=false;
         }
         if (useDlss) {
+            // Only correct native RR display pixels. Keep the path accumulation,
+            // guides and the reconstruction history owned by NGX unchanged.
+            const auto& rr=state.params.dlss;
+            if (defaultScene.water && rr.historyValid && rr.surfaceHits && !state.params.cluster_debug_view &&
+                w==targetWidth && h==targetHeight) {
+                defaultScene.water->stabilizeOcean(rr.surfaceHits,rr.motion,rr.color,
+                    reinterpret_cast<float3*>(state.denoised_buffer.handle),w,h);
+            }
             defaultScene.dlssMotion.commit();
             if(defaultScene.megaSurfaces)defaultScene.megaSurfaces->commitMotion();
             if(defaultScene.water)defaultScene.water->commitMotion();

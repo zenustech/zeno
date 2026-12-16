@@ -118,7 +118,7 @@ target_include_directories(zeno_cluster_runtime PUBLIC
 target_link_libraries(zeno_cluster_runtime PUBLIC zeno_cluster_cache zeno_decoded_geometry_cache CUDA::cudart_static CUDA::cuda_driver)
 target_link_libraries(zeno_cluster_runtime PRIVATE OptiXToolkit::Memory)
 target_compile_definitions(zeno_cluster_runtime PUBLIC NOMINMAX)
-add_library(zeno_water_surface STATIC WaterSurface.cu WaterScene.cpp)
+add_library(zeno_water_surface STATIC WaterSurface.cu WaterScene.cpp WaterReconstruction.cu)
 target_compile_features(zeno_water_surface PUBLIC cxx_std_17)
 set_target_properties(zeno_water_surface PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
   CUDA_ARCHITECTURES "75-real;89-real;75-virtual")

@@ -1,6 +1,8 @@
 #pragma once
 #include "WaterSurface.h"
 
+struct SurfaceMotionHit;
+
 namespace zeno::water {
 struct SceneSurface {
     std::string key;
@@ -24,6 +26,8 @@ public:
     bool update(OptixDeviceContext context,uint32_t maxSbt,const std::vector<SceneSurface>& surfaces,View view,bool interactive);
     void rendered(cudaStream_t stream,bool auxiliary=false);
     void resolveMotion(const SurfaceMotionInput&);
+    void stabilizeOcean(const SurfaceMotionHit* hits,const float2* motion,const float4* raw,
+                        float3* output,unsigned width,unsigned height);
     void commitMotion();
     void clearMotion();
     zeno_water_device::SceneLaunch launch() const;

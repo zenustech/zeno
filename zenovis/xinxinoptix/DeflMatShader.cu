@@ -780,6 +780,16 @@ extern "C" __global__ void __closesthit__radiance()
 
     mats.roughness = clamp(mats.roughness, 0.00f,1.0f);
 
+    bool oceanInterface = false;
+    if constexpr (structuredGeometry::water) {
+        if (prd->depth == 0 && mats.specTrans == 1.f && mats.metallic == 0.f &&
+            mats.thin < .5f && mats.doubleSide < .5f && mats.subsurface == 0.f &&
+            mats.clearcoat == 0.f && dot(ray_dir, prd->geometryNormal) < 0.f) {
+            const auto* surface = waterGeometry::surface();
+            oceanInterface = surface && surface->ocean.width > 0.f;
+        }
+    }
+
     if (prd->denoise && prd->depth==0) {
 
         prd->denoiser_albedo = denoiserPack3(mats.basecolor);
@@ -807,6 +817,7 @@ extern "C" __global__ void __closesthit__radiance()
                         auto& hit=params.dlss.surfaceHits[guideIndex];
                         const unsigned transform=motion?unsigned(motion-params.dlss.instances):SurfaceMotionInvalid;
                         structuredGeometry::motionHit(hit, objPos, transform);
+                        if (oceanInterface) hit.instance=zeno_water_device::OceanGlassHit;
                     }
                     const auto previous=dlssPreviousPoint(*motion,objPos,params.dlss_previous_camera.eye);
                     params.dlss.motion[guideIndex]=make_float2(previous.x,previous.y);
@@ -1082,15 +1093,6 @@ extern "C" __global__ void __closesthit__radiance()
     // pixel newly exposed ocean can otherwise go many frames without a sky
     // reflection. Keep at least a quarter of the draws for transmission when
     // raising the reflection probability (at most 4x transmission weight).
-    bool oceanInterface = false;
-    if constexpr (structuredGeometry::water) {
-        if (prd->depth == 0 && mats.specTrans == 1.f && mats.metallic == 0.f &&
-            mats.thin < .5f && mats.doubleSide < .5f && mats.subsurface == 0.f &&
-            mats.clearcoat == 0.f && dot(ray_dir, prd->geometryNormal) < 0.f) {
-            const auto* surface = waterGeometry::surface();
-            oceanInterface = surface && surface->ocean.width > 0.f;
-        }
-    }
     float branchWeight = 1.f;
     while(DisneyBSDF::SampleDisney3(
                 prd->seed,
