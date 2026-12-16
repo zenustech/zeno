@@ -1,9 +1,19 @@
 #pragma once
 #include "WaterSampling.h"
+#include "StructuredTriangle.h"
 
 // Geometry decoding for structured water clusters. Materials are evaluated by
 // the same bound callable used by ordinary primitives.
 namespace waterGeometry {
+// A mixed scene still needs the per-surface test. For height-only scenes
+// omit the extra triangle decoding and Jacobian from the hit program.
+__forceinline__ __device__ bool horizontal(const zeno_water_device::Surface& s) {
+#ifdef ZENO_WATER_HEIGHT_ONLY
+    return false;
+#else
+    return s.choppiness>0.f;
+#endif
+}
 __forceinline__ __device__ void recordHit(bool needsDetail) {
     if(!params.water.hits)return;
     const unsigned slot=optixGetClusterId()>>zeno_water_device::ObjectClusterBits;
@@ -24,12 +34,38 @@ __forceinline__ __device__ const zeno_water_device::Surface* surface() {
     const auto index=o->patches[id].surface;
     return index<o->surfaceCount?o->surfaces+index:nullptr;
 }
+// Rebuild the rest triangle from the same lattice and stitching rules as
+// the CLAS fill kernel. Interpolate only displacement, so the distant ocean
+// retains the ray-based phase precision of the height-only path.
+__forceinline__ __device__ float2 restOffset(const zeno_water_device::Surface& s,
+                                              const float3* vertices,int vertex=-1,float2* rest=nullptr) {
+    using namespace zeno_water_device;
+    auto id=optixGetClusterId();const auto* o=object(id);
+    if(!o || id>=o->patchCount)return make_float2(0.f);
+    const auto p=o->patches[id];
+    const auto tri=structuredGeometry::triangle(optixGetPrimitiveIndex(),GridSegments);
+    const auto b=optixGetTriangleBarycentrics();
+    float2 delta=make_float2(0.f);
+    #pragma unroll
+    for(int i=0;i<3;++i) {
+        if(vertex>=0 && vertex!=i)continue;
+        const unsigned v=i==0?tri.x:i==1?tri.y:tri.z;
+        const auto r=restPosition(s,p,v%(GridSegments+1),v/(GridSegments+1));
+        if(rest)rest[i]=r;
+        const auto a=vertices[vertex<0?i:0];
+        const auto q=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,a):a;
+        const float weight=vertex>=0?1.f:i==0?1.f-b.x-b.y:i==1?b.x:b.y;
+        delta.x+=weight*(r.x-q.x);delta.y+=weight*(r.y-q.z);
+    }
+    return delta;
+}
 __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_device::Surface& s,
                                                             float3 position,const float4* worldToObject,
+                                                            float2 offset,zeno_water_device::Horizontal* d,
                                                             zeno_water_device::SlopeGuide* guide=nullptr) {
     if(!worldToObject || !s.ocean.width) {
         const auto local=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,position):position;
-        return zeno_water_device::sample(s,local.x,local.z);
+        return zeno_water_device::sample(s,local.x+offset.x,local.z+offset.y,d);
     }
     // A horizon triangle can span billions of metres. Interpolating its
     // vertices loses different low bits on either side of an edge. Evaluate
@@ -42,12 +78,22 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
     }
     const float t=optixGetRayTmax();
     return zeno_water_device::sampleWaves(s,
-        zeno_water_device::wavePhase(origin.x,dir.x,t,s.center[0],s.period),
-        zeno_water_device::wavePhase(origin.z,dir.z,t,s.center[2],s.period),guide);
+        zeno_water_device::wavePhase(origin.x,dir.x,t,s.center[0],s.period)+offset.x/s.period,
+        zeno_water_device::wavePhase(origin.z,dir.z,t,s.center[2],s.period)+offset.y/s.period,guide,d);
 }
-__forceinline__ __device__ float3 normal(float3 position,const float4* worldToObject=nullptr) {
+__forceinline__ __device__ float3 normal(float3 position,const float4* worldToObject=nullptr,int vertex=-1) {
     const auto* s=surface();if(!s)return make_float3(0,1,0);
-    const auto wave=waves(*s,position,worldToObject);
+    float2 offset=make_float2(0.f);
+    zeno_water_device::Horizontal d{};
+    if(horizontal(*s)) {
+        if(vertex>=0)offset=restOffset(*s,&position,vertex);
+        else {
+            float3 vertices[3];optixGetTriangleVertexData(vertices);
+            offset=restOffset(*s,vertices);
+        }
+    }
+    auto wave=waves(*s,position,worldToObject,offset,horizontal(*s)?&d:nullptr);
+    if(horizontal(*s))d.slopes(wave.dx,wave.dz);
     const auto n=make_float3(-wave.dx,1.f,-wave.dz);
     return normalize(s->transformed?zeno_water_device::transformNormal(s->geometryToObject,n):n);
 }
@@ -59,8 +105,19 @@ __forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float4* rr
         const float footprint=optixGetRayTmax()*params.cam.height/(params.height*params.cam.focal_length);
         filtered.pixelVariance=footprint*footprint/12.f;
     }
-    const auto wave=s?waves(*s,attrs.objPos,attrs.worldToObject,filtered.pixelVariance>0.f?&filtered:nullptr):zeno_water_device::Sample{};
-    const auto localNormal=make_float3(-wave.dx,1.f,-wave.dz),localTangent=make_float3(1.f,wave.dx,0.f);
+    const bool lateral=s && horizontal(*s);
+    zeno_water_device::Horizontal d{};
+    float2 rest[3];
+    const auto offset=lateral?restOffset(*s,attrs.vertices,-1,rest):make_float2(0.f);
+    auto wave=s?waves(*s,attrs.objPos,attrs.worldToObject,offset,lateral?&d:nullptr,
+                       filtered.pixelVariance>0.f?&filtered:nullptr):zeno_water_device::Sample{};
+    auto localTangent=make_float3(1.f,wave.dx,0.f);
+    if(lateral) {
+        localTangent=make_float3(1.f+d.xx,wave.dx,d.zx);
+        d.slopes(wave.dx,wave.dz);
+        filtered.horizontal.slopes(filtered.dx,filtered.dz);
+    }
+    const auto localNormal=make_float3(-wave.dx,1.f,-wave.dz);
     const auto n=s && s->transformed?zeno_water_device::transformNormal(s->geometryToObject,localNormal):localNormal;
     attrs.N=normalize(transformNormal(n,attrs.worldToObject));
     if(rrGuide && filtered.variance>0.f) {
@@ -73,11 +130,12 @@ __forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float4* rr
     attrs.B=cross(attrs.T,attrs.N);
     for(unsigned i=0;i<3;++i) {
         const auto p=s && s->transformed?zeno_water_device::transformPoint(s->geometryToObject,attrs.vertices[i]):attrs.vertices[i];
-        uv[i]=s?make_float2((p.x-s->center[0])/s->size[0]+.5f,(p.z-s->center[2])/s->size[1]+.5f):make_float2(0.f);
+        const auto r=lateral?rest[i]:make_float2(p.x,p.z);
+        uv[i]=s?make_float2((r.x-s->center[0])/s->size[0]+.5f,(r.y-s->center[2])/s->size[1]+.5f):make_float2(0.f);
     }
     attrs.proceduralTriangle=true;attrs.triangleUVs=uv;attrs.vertex_idx=make_uint3(0,1,2);
 }
-__device__ inline void motionHit(SurfaceMotionHit& hit,float3 point,unsigned transform) {
+__device__ inline void motionHit(SurfaceMotionHit& hit,float3 point,unsigned transform,const float2* uv) {
     auto id=optixGetClusterId();const unsigned slot=id>>zeno_water_device::ObjectClusterBits;
     const auto* o=object(id);
     if(!o || id>=o->patchCount){hit.object=SurfaceMotionInvalid;return;}
@@ -86,6 +144,11 @@ __device__ inline void motionHit(SurfaceMotionHit& hit,float3 point,unsigned tra
     const auto& s=o->surfaces[hit.face];
     const auto local=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,point):point;
     hit.object=SurfaceMotionWater|slot;hit.point=point;hit.transform=transform;hit.instance=0;
+    if(horizontal(s)) {
+        const auto b=optixGetTriangleBarycentrics();
+        hit.uv=uv[0]*(1.f-b.x-b.y)+uv[1]*b.x+uv[2]*b.y-make_float2(.5f);
+        return;
+    }
     hit.uv=make_float2((local.x-s.center[0])/s.size[0],(local.z-s.center[2])/s.size[1]);
 }
 __forceinline__ __device__ float3 debug(unsigned int mode) {

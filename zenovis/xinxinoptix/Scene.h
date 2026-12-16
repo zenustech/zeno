@@ -221,6 +221,7 @@ public:
         s.loopDuration=json.value("loopDuration",0.f);
         s.infinite=json.value("infinite",false);
         s.stabilizeRR=json.value("stabilizeRR",false);
+        s.choppiness=json.value("choppiness",0.f);
         s.cascades=json.value("cascades",1u);
         s.boundaryWidth=json.at("boundaryWidth");s.resolution=json.at("resolution");s.seed=json.at("seed");
         s.maxClusters=json.at("maxClusters");s.ellipse=json.at("ellipse");zeno::water::validate(s);

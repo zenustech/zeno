@@ -32,6 +32,7 @@ struct Surface {
     float center[3], size[2];
     OceanDomain ocean;
     float period, amplitude, boundaryWidth;
+    float choppiness; // positive if a horizontal field follows the height grid
     unsigned int resolution, cascades, ellipse, sbt, clusterIdBase;
     float objectToGeometry[12],geometryToObject[12];
     unsigned int flipWinding,transformed;

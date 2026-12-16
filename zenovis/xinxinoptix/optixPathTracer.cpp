@@ -1731,6 +1731,13 @@ using ShaderCoreBaseKey = std::tuple<std::string, ShaderMark, MegaGeometryKind>;
 using ShaderCoreKey = std::pair<ShaderCoreBaseKey, unsigned int>;
 inline std::map<ShaderCoreBaseKey, unsigned int> selectedShaderFeatures;
 inline std::optional<bool> compiledShaderSharcSupport;
+inline std::optional<bool> compiledHorizontalWater;
+
+static bool usesHorizontalWater()
+{
+    return std::any_of(defaultScene.waterSettings.begin(),defaultScene.waterSettings.end(),
+        [](const auto& water){return water.second.choppiness>0.f;});
+}
 
 static bool shaderSharcSupport()
 {
@@ -1743,7 +1750,8 @@ static bool shaderSharcSupport()
 
 bool shaderFeaturesNeedUpdate()
 {
-    return compiledShaderSharcSupport && *compiledShaderSharcSupport != shaderSharcSupport();
+    return (compiledShaderSharcSupport && *compiledShaderSharcSupport != shaderSharcSupport()) ||
+           (compiledHorizontalWater && *compiledHorizontalWater != usesHorizontalWater());
 }
 
 static ShaderCoreKey shaderCoreKey(std::string filename, ShaderMark mark,
@@ -1789,6 +1797,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
 
     const bool sharcSupport = shaderSharcSupport();
     compiledShaderSharcSupport = sharcSupport;
+    const bool horizontalWater = usesHorizontalWater();
+    compiledHorizontalWater = horizontalWater;
     // The first finite light (even a point) reserves Light.cu hit groups. Keep
     // local sampling while those slots exist: RunLightCamera can refill an empty
     // light tree without changing the shader set.
@@ -1801,6 +1811,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         if (!shader) continue;
         auto& features = selectedShaderFeatures[ShaderCoreBaseKey{shader->filename, shader->mark, shader->megaGeometry}];
         if (sharcSupport) features |= OptixUtil::ShaderFeatureSharc;
+        if (horizontalWater && shader->megaGeometry == MegaGeometryKind::Water)
+            features |= OptixUtil::ShaderFeatureHorizontalWater;
         if (localLights || shader->megaGeometry == MegaGeometryKind::None)
             features |= OptixUtil::ShaderFeatureLocalLights;
         if (!shader->parameters.empty()) {
@@ -1958,6 +1970,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             core->materialOcclusionClosestHit = variant.kind == MegaGeometryKind::Surface;
             std::vector<std::string> macros{"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=0"};
             if (variant.define) macros.emplace_back(variant.define);
+            if (variant.kind == MegaGeometryKind::Water && !(key.second & OptixUtil::ShaderFeatureHorizontalWater))
+                macros.emplace_back("--define-macro=ZENO_WATER_HEIGHT_ONLY=1");
             if (!core->loadProgram(variant.moduleIndex, macros, nullptr, key.second))
                 throw std::runtime_error("Triangle hit program failed to compile for module " +
                                          std::to_string(variant.moduleIndex));

@@ -5,7 +5,7 @@ namespace zeno::water {
 struct TessellationInput {
     float center[3],size[2],eye[3],projection,amplitude,edgePixels;
     float right[3],up[3],front[3],tanX,tanY;
-    float oceanFadeEnd;
+    float oceanFadeEnd, choppiness;
     float3 variance[zeno_water_device::MaxCascades]; // height, slope, curvature
     unsigned int ellipse,capacity,offset,hashOffset,hashSize;
     float objectToWorld[12];
@@ -69,7 +69,10 @@ __device__ float oceanRate(const TessellationInput& s,float step,float distance,
         error2+=fminf(4.f*v.x,h2*fminf(.5f*v.y,.0625f*h2*v.z));
     }
     const float magnification=1.f+s.tanX*s.tanX+s.tanY*s.tanY;
-    const float rate=fminf(step*horizontalScale,8.f*sqrtf(error2)*verticalScale);
+    // Horizontal displacement has the same total power as height.
+    const float lateral=s.choppiness*horizontalScale;
+    const float scale=lateral>0.f?sqrtf(verticalScale*verticalScale+lateral*lateral):verticalScale;
+    const float rate=fminf(step*horizontalScale,8.f*sqrtf(error2)*scale);
     // Even subpixel waves need accurate hit distances for their normals.
     // A triangle spanning the horizon can dwarf the ray that hits it and
     // quantize the sampled phase into rings. Keep the grid step within the
@@ -84,6 +87,9 @@ __device__ float projectedIdentity(const TessellationInput& s,Patch p) {
     if(s.ellipse){const auto a=ellipseBounds(x.x,x.y,z.x,z.y);z=ellipseBounds(z.x,z.y,x.x,x.y);x=a;}
     x=make_float2(s.center[0]+x.x*s.size[0]*.5f,s.center[0]+x.y*s.size[0]*.5f);
     z=make_float2(s.center[2]+z.x*s.size[1]*.5f,s.center[2]+z.y*s.size[1]*.5f);
+    // Expand visibility only. Padding camera distance would treat every
+    // patch inside the displacement radius as touching the eye.
+    const float pad=6.f*s.amplitude*s.choppiness;
     const float dx=fmaxf(0.f,fmaxf(x.x-s.eye[0],s.eye[0]-x.y));
     const float dz=fmaxf(0.f,fmaxf(z.x-s.eye[2],s.eye[2]-z.y));
     const float dy=fmaxf(0.f,fabsf(s.eye[1]-s.center[1])-8.f*s.amplitude);
@@ -91,7 +97,7 @@ __device__ float projectedIdentity(const TessellationInput& s,Patch p) {
     bool visible=true;
     if(s.tanX>0 && s.tanY>0) {
         const float3 center=make_float3((x.x+x.y)*.5f-s.eye[0],s.center[1]-s.eye[1],(z.x+z.y)*.5f-s.eye[2]);
-        const float3 extent=make_float3((x.y-x.x)*.5f,8.f*s.amplitude,(z.y-z.x)*.5f);
+        const float3 extent=make_float3((x.y-x.x)*.5f+pad,8.f*s.amplitude,(z.y-z.x)*.5f+pad);
         for(unsigned int plane=0;plane<5;++plane) {
             float n[3];
             for(unsigned int axis=0;axis<3;++axis) {
@@ -132,6 +138,9 @@ __device__ float projectedWorld(const TessellationInput& s,Patch p) {
     if(s.ellipse){const auto a=ellipseBounds(x.x,x.y,z.x,z.y);z=ellipseBounds(z.x,z.y,x.x,x.y);x=a;}
     x=make_float2(s.center[0]+x.x*s.size[0]*.5f,s.center[0]+x.y*s.size[0]*.5f);
     z=make_float2(s.center[2]+z.x*s.size[1]*.5f,s.center[2]+z.y*s.size[1]*.5f);
+    // Expand visibility only. Padding camera distance would treat every
+    // patch inside the displacement radius as touching the eye.
+    const float pad=6.f*s.amplitude*s.choppiness;
     const float localCenter[3]{(x.x+x.y)*.5f,s.center[1],(z.x+z.y)*.5f};
     const float localExtent[3]{(x.y-x.x)*.5f,8.f*s.amplitude,(z.y-z.x)*.5f};
     float center[3],extent[3],distance2=0;
@@ -139,6 +148,7 @@ __device__ float projectedWorld(const TessellationInput& s,Patch p) {
         center[r]=s.objectToWorld[r*4+3]-s.eye[r];extent[r]=0;
         for(unsigned c=0;c<3;++c){center[r]+=s.objectToWorld[r*4+c]*localCenter[c];extent[r]+=fabsf(s.objectToWorld[r*4+c])*localExtent[c];}
         const float d=fmaxf(0.f,fabsf(center[r])-extent[r]);distance2+=d*d;
+        extent[r]+=pad*(fabsf(s.objectToWorld[4*r])+fabsf(s.objectToWorld[4*r+2]));
     }
     bool visible=true;
     if(s.tanX>0 && s.tanY>0)for(unsigned plane=0;plane<5;++plane) {

@@ -18,6 +18,10 @@ struct MakeWaterSurface : INode {
             if(!std::isfinite(value))throw std::runtime_error(std::string("Nonfinite water parameter: ")+name);
             settings[name]=value;
         }
+        const float choppiness=get_input2<float>("choppiness",0.f);
+        if(!std::isfinite(choppiness)||choppiness<0.f||choppiness>2.f)
+            throw std::runtime_error("Water choppiness must be between 0 and 2");
+        if(choppiness>0.f)settings["choppiness"]=choppiness;
         const float loop=get_input2<float>("loopDuration",0.f);
         if(!std::isfinite(loop)||loop<0.f)throw std::runtime_error("Water loop duration must be finite and nonnegative");
         settings["loopDuration"]=loop;
@@ -64,7 +68,8 @@ ZENDEFNODE(MakeWaterSurface,{
      {"int","resolution","256"},{"int","seed","42"},{"float","edgePixels","2"},{"int","maxClusters","8192"},
      {"float","boundaryWidth","0.1"},{"string","objectName","Water"},
      {"int","cascades","1","Use 1 to 4 FFT grids. Period is the largest grid length. Each additional grid covers one eighth of the previous length."},
-     {"bool","stabilizeRR","0","Experimental. Reduce brightness seams on infinite water during camera movement at native DLSS-RR resolution."}},
+     {"bool","stabilizeRR","0","Experimental. Reduce brightness seams on infinite water during camera movement at native DLSS-RR resolution."},
+     {"float","choppiness","0","Move water toward wave crests. 0 disables horizontal motion, 1 is natural and 2 exaggerates crests. Steep spectra are limited."}},
     {"surface"},{},{"primitive"},
 });
 }

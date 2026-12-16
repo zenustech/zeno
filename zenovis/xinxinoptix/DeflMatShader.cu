@@ -103,7 +103,13 @@ constexpr bool water = false;
 #endif
 
 using decoder::debug;
-using decoder::motionHit;
+__forceinline__ __device__ void motionHit(SurfaceMotionHit& hit,float3 point,unsigned transform,const float2* uv) {
+#if defined(ZENO_WATER_ONLY)
+    decoder::motionHit(hit,point,transform,uv);
+#else
+    decoder::motionHit(hit,point,transform);
+#endif
+}
 
 __forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool shadow, float4* rrGuide=nullptr)
 {
@@ -123,9 +129,9 @@ __forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool sha
 __forceinline__ __device__ void normals(const MatInput& attrs, float3& a, float3& b, float3& c)
 {
     if constexpr (water) {
-        a = waterGeometry::normal(attrs.vertices[0]);
-        b = waterGeometry::normal(attrs.vertices[1]);
-        c = waterGeometry::normal(attrs.vertices[2]);
+        a = waterGeometry::normal(attrs.vertices[0],nullptr,0);
+        b = waterGeometry::normal(attrs.vertices[1],nullptr,1);
+        c = waterGeometry::normal(attrs.vertices[2],nullptr,2);
     } else {
         megaSurfaceGeometry::normals(a, b, c);
     }
@@ -816,7 +822,7 @@ extern "C" __global__ void __closesthit__radiance()
                     if(params.dlss.surfaceHits && structuredHit) {
                         auto& hit=params.dlss.surfaceHits[guideIndex];
                         const unsigned transform=motion?unsigned(motion-params.dlss.instances):SurfaceMotionInvalid;
-                        structuredGeometry::motionHit(hit, objPos, transform);
+                        structuredGeometry::motionHit(hit, objPos, transform, proceduralUVs);
                         if (oceanInterface) hit.instance=zeno_water_device::OceanGlassHit;
                     }
                     const auto previous=dlssPreviousPoint(*motion,objPos,params.dlss_previous_camera.eye);

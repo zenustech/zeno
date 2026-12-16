@@ -91,7 +91,8 @@ enum ShaderCompileFeature : unsigned int {
     ShaderFeatureSharc = 1u,
     ShaderFeatureCaustics = 2u,
     ShaderFeatureLocalLights = 4u,
-    ShaderFeaturesAll = ShaderFeatureSharc | ShaderFeatureCaustics | ShaderFeatureLocalLights
+    ShaderFeatureHorizontalWater = 8u,
+    ShaderFeaturesAll = ShaderFeatureSharc | ShaderFeatureCaustics | ShaderFeatureLocalLights | ShaderFeatureHorizontalWater
 };
 ////these are all material independent stuffs;
 inline raii<OptixDeviceContext>             context                  ;
