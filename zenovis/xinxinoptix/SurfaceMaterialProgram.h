@@ -11,6 +11,8 @@
 
 namespace xinxinoptix::surface {
 
+using ChannelInputs = std::map<std::string, unsigned>;
+
 // The graph stays in its direct callable. The shared hit shader reads fixed
 // BSDF slots from uniforms. Each slot contains either the exact float bits or
 // a lane index into the callable result. Only finite literals enter this path.
@@ -20,7 +22,7 @@ struct Program {
     std::string layout;
     std::string reduced;
     std::string channels;
-    std::string input;
+    ChannelInputs input;
     std::vector<unsigned> uniforms;
     bool retryFull = false;
 };
@@ -56,21 +58,30 @@ inline bool indexOf(std::string_view expr, std::string_view prefix, size_t& inde
     return result.ec == std::errc{} && result.ptr == end;
 }
 
-// A single ShaderInputAttr accessed via its generated cast can travel in
-// registers. Other graphs retain the texture table and full hit attributes.
-inline std::string_view singleInput(std::string_view graph)
+// Pass up to four components by value when all attribute reads are plain
+// generated casts. Sort by name so graph traversal order cannot change the ABI.
+inline ChannelInputs channelInputs(std::string_view graph)
 {
     if (graph.find("attrs") != graph.npos || graph.find("zenotex") != graph.npos ||
         graph.find("parallaxCall") != graph.npos || graph.find('#') != graph.npos) return {};
-    constexpr std::string_view cast = "float(";
-    const auto start = graph.find("att_");
-    if (start == graph.npos || start < cast.size() || graph.substr(start - cast.size(), cast.size()) != cast ||
-        graph.find("att_", start + 1) != graph.npos) return {};
     constexpr std::string_view identifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
-    if (start > cast.size() && identifier.find(graph[start - cast.size() - 1]) != identifier.npos) return {};
-    const auto end = graph.find_first_not_of(identifier, start);
-    if (end == graph.npos || graph[end] != ')') return {};
-    return graph.substr(start, end - start);
+    ChannelInputs inputs;
+    unsigned components = 0;
+    for (auto start = graph.find("att_"); start != graph.npos; start = graph.find("att_", start + 4)) {
+        const auto end = graph.find_first_not_of(identifier, start);
+        if (end == graph.npos || graph[end] != ')') return {};
+        auto cast = [&](std::string_view type) {
+            return start >= type.size() && graph.substr(start - type.size(), type.size()) == type &&
+                (start == type.size() || identifier.find(graph[start - type.size() - 1]) == identifier.npos);
+        };
+        const unsigned width = cast("float(") ? 1 : cast("vec3(") ? 3 : 0;
+        if (!width) return {};
+        const auto [it, added] = inputs.try_emplace(std::string(graph.substr(start, end - start)), width);
+        if (it->second != width) return {};
+        if (added) components += width;
+        if (components > 4) return {};
+    }
+    return inputs;
 }
 
 // Disable lobes only when the whole set of switches, scalar weights and
@@ -92,8 +103,8 @@ inline void splitOutputs(Program& result, std::string_view code, const std::vect
 {
     size_t pos = code.find("float mat_base = ");
     if (pos == std::string_view::npos) return;
+    const auto graph = code.substr(0, pos);
     std::vector<unsigned> uniforms(2); // switch bits, return width, then one word per component
-    const auto input = singleInput(code.substr(0, pos));
     std::string assignments, reduced;
     bool canReduce = true;
     std::vector<std::string> channels;
@@ -184,7 +195,7 @@ inline void splitOutputs(Program& result, std::string_view code, const std::vect
     const unsigned width = channels.empty() ? 0 : channels.size() <= 2 ? 2 :
                            channels.size() <= 4 ? 4 : channels.size() <= 8 ? 8 : 16;
     uniforms[1] = width;
-    result.input = input;
+    result.input = channelInputs(graph);
     // A zero-width material needs a valid SBT entry, but never calls it.
     const auto type = "MaterialChannels<" + std::to_string(width ? width : 2) + ">";
     std::string args;
@@ -196,10 +207,9 @@ inline void splitOutputs(Program& result, std::string_view code, const std::vect
     result.layout = std::move(assignments);
 }
 
-// Graphs can use the narrow argument ABI if they all read the same
-// scalar attribute. Otherwise retain the full hit attributes and textures.
+// Graphs sharing a decoder must agree on the argument list.
 struct ChannelGroup {
-    std::string input;
+    ChannelInputs input;
     unsigned capacity = 0;
     unsigned widths = 0; // supported widths are themselves powers of two
     void include(const Program& p) {
@@ -210,27 +220,36 @@ struct ChannelGroup {
         widths |= width;
         if (width > capacity) capacity = width;
     }
+    bool singleScalar() const { return input.size() == 1 && input.begin()->second == 1; }
     bool accepts(const Program& p) const {
         const unsigned width = p.uniforms[1];
-        return !width || (input.empty() ? (widths & width) != 0 : p.input == input);
+        return !width || ((singleScalar() || (widths & width)) && (input.empty() || p.input == input));
     }
 };
 
 inline void bindChannels(Program& p, const ChannelGroup& group)
 {
-    const auto& input = group.input;
-    if (!input.empty()) p.channels += "#define ZENO_CHANNEL_INPUT float " + input + "\n";
-    const std::string args = input.empty()
-        ? ", cudaTextureObject_t[], MatInput&>(binding->dc_index, binding->textures, attrs)"
-        : ", float>(binding->dc_index, float(" + input + "))";
+    std::string args = ", cudaTextureObject_t[], MatInput&>(binding->dc_index, binding->textures, attrs)";
+    if (!group.input.empty()) {
+        std::string parameters, types, values;
+        for (const auto& [name, width] : group.input) {
+            const std::string type = width == 1 ? "float" : "vec3";
+            if (!parameters.empty()) parameters += ", ";
+            parameters += type + " " + name;
+            types += ", " + type;
+            values += ", " + type + "(" + name + ")";
+        }
+        if (p.uniforms[1]) p.channels += "#define ZENO_CHANNEL_INPUT " + parameters + "\n";
+        args = types + ">(binding->dc_index" + values + ")";
+    }
     // Avoid paying for a callable and its stack in constant-only groups.
     // The scalar ABI can accommodate all widths without an attribute spill.
-    const unsigned capacity = input.empty() ? group.capacity : 16;
+    const unsigned capacity = group.singleScalar() ? 16 : group.capacity;
     std::string call = "MaterialChannels<" + std::to_string(capacity ? capacity : 2) + "> channels{};\n";
     if (capacity) {
         call += "switch (materialValues[1]) {\n";
         for (unsigned n = 2; n <= capacity; n *= 2) {
-            if (input.empty() && !(group.widths & n)) continue;
+            if (!group.singleScalar() && !(group.widths & n)) continue;
             const auto width = std::to_string(n);
             call += "case " + width + ": channels.load(optixDirectCall<MaterialChannels<" +
                     width + ">" + args + "); break;\n";
