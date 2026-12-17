@@ -497,7 +497,7 @@ struct LightTreeSampler {
 #ifndef __CUDACC_RTC__
 
     std::pair<int, LightBounds> buildTree(std::vector<std::pair<int, LightBounds>> &bvhLights,
-                                          int start, int end, uint32_t parentIndex);
+                                          int start, int end, int nodeIndex, uint32_t parentIndex);
 #endif
 
     static float childProbability(float a, float b) {

@@ -6,6 +6,8 @@
 #include <climits>
 #include <stdexcept>
 
+#include <tbb/parallel_invoke.h>
+
 namespace pbrt {
 // BVHLightSampler Method Definitions
 LightTreeSampler::LightTreeSampler(std::vector<GenericLight> &lights) {
@@ -28,22 +30,21 @@ LightTreeSampler::LightTreeSampler(std::vector<GenericLight> &lights) {
         }
     }
     if (!bvhLights.empty()) {
-        nodes.reserve(2 * bvhLights.size() - 1);
-        buildTree(bvhLights, 0, bvhLights.size(), UINT_MAX);
+        nodes.resize(2 * bvhLights.size() - 1);
+        buildTree(bvhLights, 0, bvhLights.size(), 0, UINT_MAX);
     }
 }
 
 std::pair<int, LightBounds> LightTreeSampler::buildTree(
             std::vector<std::pair<int, LightBounds>> &bvhLights, 
-            int start, int end, uint32_t parentIndex) {
+            int start, int end, int nodeIndex, uint32_t parentIndex) {
         
     DCHECK(start < end);
     // Initialize leaf node if only a single light remains
     if (end - start == 1) {
-        int nodeIndex = nodes.size();
         CompactLightBounds cb(bvhLights[start].second, rootBounds);
         int lightIndex = bvhLights[start].first;
-        nodes.push_back(LightTreeNode::MakeLeaf(lightIndex, cb));
+        nodes[nodeIndex] = LightTreeNode::MakeLeaf(lightIndex, cb);
         nodes[nodeIndex].parentOffset = parentIndex == UINT_MAX ? 0 : uint32_t(nodeIndex) - parentIndex;
 
         lightLeafIndices.at(lightIndex) = nodeIndex;
@@ -128,14 +129,22 @@ std::pair<int, LightBounds> LightTreeSampler::buildTree(
         DCHECK(mid > start && mid < end);
     }
 
-    // Allocate interior _LightBVHNode_ and recursively initialize children
-    int nodeIndex = nodes.size();
-    nodes.push_back(LightTreeNode());
-    std::pair<int, LightBounds> child0 =
-        buildTree(bvhLights, start, mid, nodeIndex);
+    // A subtree with n leaves has 2*n-1 nodes. Reserve disjoint preorder ranges
+    // so sibling tasks write the same indices as the serial builder.
+    const int rightIndex = nodeIndex + 2 * (mid - start);
+    std::pair<int, LightBounds> child0, child1;
+    auto buildLeft = [&] { child0 = buildTree(bvhLights, start, mid, nodeIndex + 1, nodeIndex); };
+    auto buildRight = [&] { child1 = buildTree(bvhLights, mid, end, rightIndex, nodeIndex); };
+    if (end - start >= 4096) {
+        // Propagate the caller's FP controls; never publish a cancelled partial tree.
+        tbb::task_group_context context(tbb::task_group_context::isolated,
+                                        tbb::task_group_context::fp_settings);
+        tbb::parallel_invoke(buildLeft, buildRight, context);
+    } else {
+        buildLeft();
+        buildRight();
+    }
     DCHECK(nodeIndex + 1 == child0.first);
-    std::pair<int, LightBounds> child1 =
-        buildTree(bvhLights, mid, end, nodeIndex);
 
     // Initialize interior node and return node index and bounds
     LightBounds lb = Union(child0.second, child1.second);
