@@ -28,7 +28,7 @@ public:
     void resolveMotion(const SurfaceMotionInput&);
     bool hasChoppyOcean() const;
     void stabilizeOcean(const SurfaceMotionHit* hits,const float2* motion,const float4* raw,
-                        float3* output,unsigned width,unsigned height,unsigned frame,bool stationary);
+                        float3* output,unsigned width,unsigned height,unsigned frame,cudaSurfaceObject_t image);
     void commitMotion();
     void clearMotion();
     zeno_water_device::SceneLaunch launch() const;

@@ -1,6 +1,7 @@
 #pragma once
 #include "DlssLaunchParameters.h"
 #include "RenderCamera.h"
+#include <surface_types.h>
 #include <memory>
 #include <string>
 #include <vector>
@@ -47,7 +48,10 @@ class DlssDenoiser
                  unsigned outputWidth = 0, unsigned outputHeight = 0);
     void beginFrame(const CameraInfo &camera, bool reset, DlssLaunchParameters &launch, CameraInfo &previous,
                     bool proceduralMotion=false, bool progressiveJitter=false);
-    bool evaluate(const CameraInfo &camera, const ushort4 *normal, float3 *output, std::string &reason);
+    // A caller requesting deferred output must unpack the borrowed surface on
+    // stream 0 before the next evaluation. This preserves the previous display.
+    bool evaluate(const CameraInfo &camera, const ushort4 *normal, float3 *output, std::string &reason,
+                  cudaSurfaceObject_t *deferredOutput = nullptr);
     // Diagnostic readback of the three material textures submitted to RR.
     void readMaterialGuides(std::vector<float4> &diffuse, std::vector<float4> &specular, std::vector<float4> &normal) const;
     void invalidate();

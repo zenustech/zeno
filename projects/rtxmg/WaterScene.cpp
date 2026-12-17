@@ -193,11 +193,9 @@ void SceneRuntime::resolveMotion(const SurfaceMotionInput& input) {
 }
 bool SceneRuntime::hasChoppyOcean() const { return impl->choppyOceans!=0; }
 void SceneRuntime::stabilizeOcean(const SurfaceMotionHit* hits,const float2* motion,const float4* raw,
-                                  float3* output,unsigned width,unsigned height,unsigned frame,bool stationary) {
-    if(impl->stabilizedOceans)
-        impl->reconstruction.apply(impl->stabilizedOceans,hits,motion,raw,output,width,height);
-    if(impl->choppyOceans)
-        impl->reconstruction.accumulate(impl->choppyOceans,hits,raw,output,width,height,frame,stationary);
+                                  float3* output,unsigned width,unsigned height,unsigned frame,cudaSurfaceObject_t image) {
+    impl->reconstruction.apply(impl->stabilizedOceans,impl->choppyOceans,hits,motion,raw,
+                               output,width,height,frame,image);
 }
 void SceneRuntime::commitMotion() {
     for(auto& [_,source]:impl->sources)if(source.visible && source.runtime)source.runtime->commitMotion();

@@ -3240,8 +3240,14 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     }
     if (denoise) {
         const auto w=state.params.width, h=state.params.height;
+        const auto& rr=state.params.dlss;
+        const bool nativeWater = useDlss && defaultScene.water && rr.historyValid && rr.surfaceHits &&
+            !state.params.cluster_debug_view && w==targetWidth && h==targetHeight;
+        // The stationary ocean pass fuses RR unpack with accumulation in the display buffer.
+        cudaSurfaceObject_t oceanImage = 0;
         if (useDlss && !state.dlss->evaluate(state.params.cam, state.params.normal_buffer,
-                reinterpret_cast<float3*>(state.denoised_buffer.handle),dlssReason)) {
+                reinterpret_cast<float3*>(state.denoised_buffer.handle),dlssReason,
+                nativeWater && progressiveOcean && historyStart != 0 ? &oceanImage : nullptr)) {
             zeno::log_warn("DLSS RR evaluation failed; falling back to OptiX: {}",dlssReason);
             state.dlssFailed=true;
             state.dlssReset=true;
@@ -3259,12 +3265,9 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         if (useDlss) {
             // Only correct native RR display pixels. Keep the path accumulation,
             // guides and the reconstruction history owned by NGX unchanged.
-            const auto& rr=state.params.dlss;
-            if (defaultScene.water && rr.historyValid && rr.surfaceHits && !state.params.cluster_debug_view &&
-                w==targetWidth && h==targetHeight) {
+            if (nativeWater) {
                 defaultScene.water->stabilizeOcean(rr.surfaceHits,rr.motion,rr.color,
-                    reinterpret_cast<float3*>(state.denoised_buffer.handle),w,h,rr.frameIndex,
-                    progressiveOcean && historyStart != 0);
+                    reinterpret_cast<float3*>(state.denoised_buffer.handle),w,h,rr.frameIndex,oceanImage);
             }
             defaultScene.dlssMotion.commit();
             if(defaultScene.megaSurfaces)defaultScene.megaSurfaces->commitMotion();

@@ -470,7 +470,8 @@ void DlssDenoiser::readMaterialGuides(std::vector<float4> &diffuse, std::vector<
     diffuse.clear(); specular.clear(); normal.clear();
 #endif
 }
-bool DlssDenoiser::evaluate(const CameraInfo &c, const ushort4 *normal, float3 *output, std::string &reason)
+bool DlssDenoiser::evaluate(const CameraInfo &c, const ushort4 *normal, float3 *output, std::string &reason,
+                            cudaSurfaceObject_t *deferredOutput)
 {
 #ifdef ZENO_WITH_DLSS
     try
@@ -512,7 +513,10 @@ bool DlssDenoiser::evaluate(const CameraInfo &c, const ushort4 *normal, float3 *
         if (const char *diagnostic = std::getenv("ZENO_DLSS_DIAGNOSTICS"); diagnostic && diagnostic[0] == '1')
             std::clog << "DLSS RR evaluated: frame=" << s.frame << " preset=" << s.preset << " reset=" << s.reset << " size=" << s.width
                       << 'x' << s.height << " jitter=" << s.jitter.x << ',' << s.jitter.y << '\n';
-        s.conversion->unpack(s.output.surface, output, s.outputWidth, s.outputHeight);
+        if (deferredOutput)
+            *deferredOutput = s.output.surface;
+        else
+            s.conversion->unpack(s.output.surface, output, s.outputWidth, s.outputHeight);
         s.previous = c;
         s.hasPrevious = true;
         s.reset = false;

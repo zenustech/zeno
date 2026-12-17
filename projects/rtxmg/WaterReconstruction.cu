@@ -29,6 +29,7 @@ struct Frame {
     const float2* motion;
     unsigned width, height;
     uint64_t slots;
+    cudaSurfaceObject_t image;
 };
 struct Location {
     float across, along, fade;
@@ -65,13 +66,17 @@ __device__ bool locate(const Frame& f, unsigned x, unsigned y, unsigned tiles, L
 __device__ float luminance(float3 c) {
     return fmaxf(0.f, .2126f*c.x + .7152f*c.y + .0722f*c.z);
 }
+__device__ float3 unpack(cudaSurfaceObject_t image, unsigned x, unsigned y) {
+    const float4 v = surf2Dread<float4>(image,x*sizeof(float4),y);
+    return make_float3(v.x,v.y,v.z);
+}
 __global__ void collect(Frame f, Grid grid, const float4* raw, const float3* output) {
     const unsigned x = blockIdx.x*blockDim.x+threadIdx.x, y = blockIdx.y*blockDim.y+threadIdx.y;
     Location z;
     if (!locate(f,x,y,grid.tiles,z)) return;
     const auto color = raw[y*f.width+x];
     const float a = luminance(make_float3(color.x,color.y,color.z));
-    const float b = luminance(output[(f.height-1-y)*f.width+x]);
+    const float b = luminance(f.image ? unpack(f.image,x,y) : output[(f.height-1-y)*f.width+x]);
     if (!isfinite(a+b)) return;
     auto& bin = grid.bins[z.base + int(z.along+.5f)*Across + int(z.across+.5f)];
     const auto owner = atomicCAS(&bin.owner, 0u, z.owner);
@@ -124,8 +129,7 @@ __device__ float lookup(const Bin* p, unsigned owner, float t) {
     const float b = p[1].owner == owner ? p[1].raw : 0.f;
     return a+(b-a)*t;
 }
-__global__ void correct(Frame f, Grid grid, float3* output) {
-    const unsigned x = blockIdx.x*blockDim.x+threadIdx.x, y = blockIdx.y*blockDim.y+threadIdx.y;
+__device__ void correct(const Frame& f, Grid grid, unsigned x, unsigned y, float3& c) {
     Location z;
     if (!locate(f,x,y,grid.tiles,z)) return;
     const int d = int(z.across), t = int(z.along);
@@ -133,40 +137,42 @@ __global__ void correct(Frame f, Grid grid, float3* output) {
     const float a = lookup(bins,z.owner,z.across-d);
     const float b = lookup(bins+Across,z.owner,z.across-d);
     const float gain = 1.f + z.fade*(a+(b-a)*(z.along-t));
-    auto& c = output[(f.height-1-y)*f.width+x];
     c.x *= gain;
     c.y *= gain;
     c.z *= gain;
+}
+__global__ void correctDisplay(Frame f, Grid grid, float3* output) {
+    const unsigned x = blockIdx.x*blockDim.x+threadIdx.x, y = blockIdx.y*blockDim.y+threadIdx.y;
+    if (x < f.width && y < f.height) correct(f,grid,x,y,output[(f.height-1-y)*f.width+x]);
 }
 // Only consecutive hits on one stationary ocean placement share a mean.
 // Keep RR's inputs and history untouched. Let the reconstructed estimate
 // dominate the first few frames, then converge to the sampled radiance.
 struct OceanPixel {
-    float3 color;
     unsigned transform, count;
 };
-__global__ void integrateOcean(uint64_t slots, const SurfaceMotionHit* hits, const float4* raw,
-                               float3* output, OceanPixel* pixels, unsigned width, unsigned height, bool reset) {
+__global__ void integrateOcean(Frame f, Grid grid, uint64_t slots, const float4* raw,
+                               float3* output, OceanPixel* pixels, bool reset) {
     const unsigned x = blockIdx.x*blockDim.x+threadIdx.x, y = blockIdx.y*blockDim.y+threadIdx.y;
-    if (x >= width || y >= height) return;
-    const unsigned i = y*width+x;
-    const auto& hit = hits[i];
+    if (x >= f.width || y >= f.height) return;
+    const unsigned i = y*f.width+x;
+    const auto& hit = f.hits[i];
     auto& p = pixels[i];
+    // The RR surface is top-down. The linear display image is bottom-up.
+    auto c = unpack(f.image,x,y);
+    if (grid.bins) correct(f,grid,x,y,c);
+    auto& mean = output[(f.height-1-y)*f.width+x];
     const unsigned slot = hit.object ^ SurfaceMotionWater;
-    if (slot >= zeno_water_device::MaxSceneSurfaces || !(slots & (1ull << slot)) ||
-        hit.transform == SurfaceMotionInvalid) {
-        p.count = 0;
-        return;
-    }
-    // The RR input is top-down. The unpacked display image is bottom-up.
-    auto& c = output[(height-1-y)*width+x];
     const float4 v = raw[i];
-    if (!isfinite(v.x+v.y+v.z) || !isfinite(c.x+c.y+c.z)) {
+    if (slot >= zeno_water_device::MaxSceneSurfaces || !(slots & (1ull << slot)) ||
+        hit.transform == SurfaceMotionInvalid || !isfinite(v.x+v.y+v.z) || !isfinite(c.x+c.y+c.z)) {
         p.count = 0;
+        mean = c;
         return;
     }
     if (reset || !p.count || p.transform != hit.transform) {
-        p = {c,hit.transform,1};
+        p = {hit.transform,1};
+        mean = c;
         return;
     }
     // The incoming estimate is half raw after eight stable frames. The
@@ -174,10 +180,9 @@ __global__ void integrateOcean(uint64_t slots, const SurfaceMotionHit* hits, con
     constexpr float crossover = 8.f;
     const float t = float(p.count)/(float(p.count)+crossover);
     const float w = 1.f/float(++p.count);
-    p.color.x += (c.x+t*(v.x-c.x)-p.color.x)*w;
-    p.color.y += (c.y+t*(v.y-c.y)-p.color.y)*w;
-    p.color.z += (c.z+t*(v.z-c.z)-p.color.z)*w;
-    c = p.color;
+    mean.x += (c.x+t*(v.x-c.x)-mean.x)*w;
+    mean.y += (c.y+t*(v.y-c.y)-mean.y)*w;
+    mean.z += (c.z+t*(v.z-c.z)-mean.z)*w;
 }
 
 void check(cudaError_t result) {
@@ -190,13 +195,45 @@ void WaterReconstruction::clearHistory() noexcept {
     if (history) cudaFreeAsync(history,0);
     history = nullptr;
     historyBytes = 0;
+    previousOutput = nullptr;
     previousWidth = 0;
     previousFrame = ~0u;
 }
 
-void WaterReconstruction::accumulate(uint64_t slots, const SurfaceMotionHit* hits, const float4* raw, float3* output,
-                                     unsigned width, unsigned height, unsigned frame, bool stationary) {
-    if (!stationary || !slots || !hits || !raw || !output || !width || !height) {
+void WaterReconstruction::clearGrid() noexcept {
+    if (storage) cudaFreeAsync(storage,0);
+    storage = nullptr;
+    capacity = 0;
+}
+
+void WaterReconstruction::apply(uint64_t stabilized, uint64_t progressive, const SurfaceMotionHit* hits,
+                                const float2* motion, const float4* raw, float3* output, unsigned width,
+                                unsigned height, unsigned frameIndex, cudaSurfaceObject_t image) {
+    const Frame frame{hits,motion,width,height,stabilized,image};
+    const dim3 block(32,8), blocks((width+31)/32,(height+7)/8);
+    Grid grid{nullptr, (std::max(width,height)+AlongPixels-1)/AlongPixels+2};
+    if (stabilized && motion) {
+        const size_t bytes = grid.count()*sizeof(Bin);
+        if (capacity < 2*bytes) {
+            clearGrid();
+            check(cudaMallocAsync(&storage,2*bytes,0));
+            capacity = 2*bytes;
+        }
+        grid.bins = static_cast<Bin*>(storage);
+        const unsigned groups = (grid.count()+127)/128;
+        check(cudaMemsetAsync(storage,0,bytes,0));
+        collect<<<blocks,block>>>(frame,grid,raw,output);
+        check(cudaGetLastError());
+        smooth<true><<<groups,128>>>(grid);
+        check(cudaGetLastError());
+        smooth<false><<<groups,128>>>(grid);
+        check(cudaGetLastError());
+        if (!image) {
+            correctDisplay<<<blocks,block>>>(frame,grid,output);
+            check(cudaGetLastError());
+        }
+    }
+    if (!image) {
         previousFrame = ~0u;
         return;
     }
@@ -206,43 +243,13 @@ void WaterReconstruction::accumulate(uint64_t slots, const SurfaceMotionHit* hit
         check(cudaMallocAsync(&history,bytes,0));
         historyBytes = bytes;
     }
-    // Skipped frames include camera cuts, RR resets and non-native output.
-    const bool reset = previousWidth != width || previousFrame == ~0u || previousFrame+1 != frame;
-    integrateOcean<<<dim3((width+31)/32,(height+7)/8),dim3(32,8)>>>(slots,hits,raw,output,
-        static_cast<OceanPixel*>(history),width,height,reset);
+    // Never read a recycled display buffer after a resize, camera cut or RR reset.
+    const bool reset = previousOutput != output || previousWidth != width ||
+                       previousFrame == ~0u || previousFrame+1 != frameIndex;
+    integrateOcean<<<blocks,block>>>(frame,grid,progressive,raw,output,static_cast<OceanPixel*>(history),reset);
     check(cudaGetLastError());
+    previousOutput = output;
     previousWidth = width;
-    previousFrame = frame;
-}
-
-void WaterReconstruction::clearGrid() noexcept {
-    if (storage) cudaFreeAsync(storage,0);
-    storage = nullptr;
-    capacity = 0;
-}
-
-void WaterReconstruction::apply(uint64_t slots, const SurfaceMotionHit* hits, const float2* motion,
-                                const float4* raw, float3* output, unsigned width, unsigned height) {
-    if (!width || !height || !slots || !hits || !motion || !raw || !output) return;
-    Grid grid{nullptr, (std::max(width,height)+AlongPixels-1)/AlongPixels+2};
-    const size_t bytes = grid.count()*sizeof(Bin);
-    if (capacity < 2*bytes) {
-        clearGrid();
-        check(cudaMallocAsync(&storage,2*bytes,0));
-        capacity = 2*bytes;
-    }
-    grid.bins = static_cast<Bin*>(storage);
-    const Frame frame{hits,motion,width,height,slots};
-    const dim3 block(32,8), blocks((width+31)/32,(height+7)/8);
-    const unsigned groups = (grid.count()+127)/128;
-    check(cudaMemsetAsync(storage,0,bytes,0));
-    collect<<<blocks,block>>>(frame,grid,raw,output);
-    check(cudaGetLastError());
-    smooth<true><<<groups,128>>>(grid);
-    check(cudaGetLastError());
-    smooth<false><<<groups,128>>>(grid);
-    check(cudaGetLastError());
-    correct<<<blocks,block>>>(frame,grid,output);
-    check(cudaGetLastError());
+    previousFrame = frameIndex;
 }
 } // namespace zeno::water
