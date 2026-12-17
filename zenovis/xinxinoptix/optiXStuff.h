@@ -84,6 +84,8 @@ static void context_log_cb( unsigned int level, const char* tag, const char* mes
 {
     std::cerr << "[" << std::setw( 2 ) << level << "][" << std::setw( 12 ) << tag << "]: " << message << "\n";
 }
+namespace xinxinoptix { void discardPendingSurfacePrograms(); }
+
 namespace OptixUtil
 {
     using namespace xinxinoptix;
@@ -293,6 +295,8 @@ inline bool configPipeline(OptixPrimitiveTypeFlags usesPrimitiveTypeFlags, bool 
 
     auto enough = (usesPrimitiveTypeFlags&CachedPrimitiveTypeFlags) == usesPrimitiveTypeFlags;
     if (CachedPrimitiveTypeFlags != UINT_MAX && enough && CachedClusteredGeometry==clusteredGeometry) { return false; }
+    // Spare hit programs read the pipeline options and built-in IS modules.
+    discardPendingSurfacePrograms();
     CachedPrimitiveTypeFlags = usesPrimitiveTypeFlags;
     CachedClusteredGeometry=clusteredGeometry;
 
@@ -675,7 +679,8 @@ inline bool createModule(
     const std::vector<std::string>& macros = {},
     tbb::task_group* _c_group = nullptr,
     std::string* compiled_ptx = nullptr,
-    unsigned int features = ShaderFeaturesAll)
+    unsigned int features = ShaderFeaturesAll,
+    bool background = false)
 {
     const auto module_kind = classifyCompileModule(name);
 
@@ -783,20 +788,15 @@ inline bool createModule(
         std::cerr << std::endl;
         return false;
     }
-    shader_module_build_counters.shader_count.fetch_add(1u, std::memory_order_relaxed);
-    shader_module_build_counters.shader_compile_time.add(
-        shader_compile_begin,
-        shader_compile_end);
-    if (compiled_ptx != nullptr) {
-        shader_module_build_counters.ptx_count.fetch_add(1u, std::memory_order_relaxed);
-        shader_module_build_counters.ptx_compile_time.add(
-            shader_compile_begin,
-            shader_compile_end);
-    } else {
-        shader_module_build_counters.optix_ir_count.fetch_add(1u, std::memory_order_relaxed);
-        shader_module_build_counters.optix_ir_compile_time.add(
-            shader_compile_begin,
-            shader_compile_end);
+    // Background work can finish during an unrelated RunMaterial update.
+    if (!background) {
+        auto& stats = shader_module_build_counters;
+        stats.shader_count.fetch_add(1u, std::memory_order_relaxed);
+        stats.shader_compile_time.add(shader_compile_begin, shader_compile_end);
+        auto& count = compiled_ptx ? stats.ptx_count : stats.optix_ir_count;
+        auto& time = compiled_ptx ? stats.ptx_compile_time : stats.optix_ir_compile_time;
+        count.fetch_add(1u, std::memory_order_relaxed);
+        time.add(shader_compile_begin, shader_compile_end);
     }
 
     std::string optix_ptx;
@@ -862,10 +862,10 @@ inline bool createModule(
     }
 
     const auto optix_module_end = std::chrono::steady_clock::now();
-    shader_module_build_counters.optix_module_count.fetch_add(1u, std::memory_order_relaxed);
-    shader_module_build_counters.optix_module_time.add(
-        optix_module_begin,
-        optix_module_end);
+    if (!background) {
+        shader_module_build_counters.optix_module_count.fetch_add(1u, std::memory_order_relaxed);
+        shader_module_build_counters.optix_module_time.add(optix_module_begin, optix_module_end);
+    }
 
     if (compiled_ptx != nullptr) {
         *compiled_ptx = std::move(compile_result.data);
@@ -1824,7 +1824,7 @@ struct OptixShaderCore {
     }
 
     bool loadProgram(uint idx, const std::vector<std::string> &macro_list = {}, tbb::task_group* _c_group = nullptr,
-                     unsigned int features = ShaderFeaturesAll)
+                     unsigned int features = ShaderFeaturesAll, bool background = false)
     {
         std::string tmp_name = "MatShader.cu";
         tmp_name = "$" + std::to_string(idx) + tmp_name;
@@ -1838,7 +1838,7 @@ struct OptixShaderCore {
             combined += _source;
         }
         const char* source = combined.empty() ? _source : combined.c_str();
-        if (createModule(module.reset(), context, source, tmp_name.c_str(), macro_list, _c_group, nullptr, features))
+        if (createModule(module.reset(), context, source, tmp_name.c_str(), macro_list, _c_group, nullptr, features, background))
         {
             // std::cout<<"module created"<<std::endl;
 
@@ -1855,7 +1855,7 @@ struct OptixShaderCore {
                 materialOcclusionClosestHit?"__closesthit__shadow_material":
                     opaqueOcclusionClosestHit?"__closesthit__shadow_opaque":nullptr);
 
-            markPipelineProgramGroupsDirty();
+            if (!background) markPipelineProgramGroupsDirty();
             //_c_group.wait();
             return true;
         }

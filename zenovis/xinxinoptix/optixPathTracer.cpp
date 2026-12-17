@@ -58,7 +58,9 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <future>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include "xinxinoptixapi.h"
 #include "optiXStuff.h"
@@ -1817,8 +1819,20 @@ inline std::map<ShaderCoreKey, std::shared_ptr<OptixUtil::OptixShaderCore>> shad
 inline std::map<ShaderCoreKey, surface::ChannelGroup> compiledChannelGroups;
 inline std::mutex shaderCoreLUTMutex;
 
+// Only the render thread owns these futures. A spare variant cannot change
+// the linked pipeline or enter the shader cache until a material selects it.
+using SurfaceCore = std::shared_ptr<OptixUtil::OptixShaderCore>;
+static std::map<ShaderCoreKey, std::future<SurfaceCore>> pendingSurfacePrograms;
+
+void discardPendingSurfacePrograms()
+{
+    for (auto& entry : pendingSurfacePrograms) entry.second.wait();
+    pendingSurfacePrograms.clear();
+}
+
 inline void clearShaderCoreLUT()
 {
+    discardPendingSurfacePrograms();
     std::lock_guard<std::mutex> lock(shaderCoreLUTMutex);
     shaderCoreLUT.clear();
     compiledChannelGroups.clear();
@@ -1835,6 +1849,15 @@ inline std::shared_ptr<OptixUtil::OptixShaderCore> findShaderCore(const ShaderCo
     std::lock_guard<std::mutex> lock(shaderCoreLUTMutex);
     auto it = shaderCoreLUT.find(key);
     return it == shaderCoreLUT.end() ? nullptr : it->second;
+}
+
+static SurfaceCore selectShaderCore(const ShaderCoreKey& key)
+{
+    auto pending = pendingSurfacePrograms.extract(key);
+    if (pending.empty()) return findShaderCore(key);
+    auto core = pending.mapped().get();
+    storeShaderCore(key, core);
+    return core;
 }
 
 static bool usesFallbackCallable(const std::string& id)
@@ -1990,14 +2013,28 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         if (!best || (program.layout == best->layout && !program.reduced.empty())) best = &program;
     }
 
-    // All layouts of a decoder share the exact same geometry/intersection
-    // settings. Keep the full callable available for larger or edited graphs.
+    // Warm the fallback and unrestricted BSDF for future edits without
+    // delaying the first frame. Mixed scenes may need all variants at once.
+    std::set<ShaderCoreKey> required;
+    if (refresh) {
+        for (size_t i = 0; i < shaders.size(); ++i) {
+            const auto& shader = *shaders[i];
+            auto key = shaderCoreKey(shader.filename, shader.mark, shader.megaGeometry);
+            const auto& program = programs[i];
+            if (!program.layout.empty() && selected.at(key.first)->layout == program.layout) {
+                key.second |= program.reduced.empty() ? OptixUtil::ShaderFeatureMaterialChannels
+                                                      : OptixUtil::ShaderFeatureReducedBsdf;
+            }
+            required.insert(std::move(key));
+        }
+    }
     auto queueSurface = [&](ShaderCoreKey key, unsigned index, std::vector<std::string> macros) {
-        if (!refresh && findShaderCore(key)) return;
+        if (!refresh && (pendingSurfacePrograms.count(key) || findShaderCore(key))) return;
         auto enqueue = [&](unsigned feature, std::string layout) {
             auto variant = key;
             variant.second |= feature;
-            OptixUtil::_compile_group.run([variant, index, macros, opaqueShadowProgram, layout = std::move(layout)] {
+            const bool background = refresh && !required.count(variant);
+            auto build = [variant, index, macros, opaqueShadowProgram, background, layout = std::move(layout)] {
                 auto core = std::make_shared<OptixUtil::OptixShaderCore>(
                     sutil::lookupIncFile("DeflMatShader.cu"), "__closesthit__radiance", "__anyhit__shadow_cutout");
                 const auto kind = std::get<2>(variant.first);
@@ -2006,12 +2043,19 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
                 core->opaqueOcclusionClosestHit = kind == MegaGeometryKind::Indexed && opaqueShadowProgram;
                 core->materialOcclusionClosestHit = kind == MegaGeometryKind::Surface;
                 core->materialLayout = layout;
-                if (!core->loadProgram(index, macros, nullptr, variant.second)) {
+                if (!core->loadProgram(index, macros, nullptr, variant.second, background)) {
                     if (layout.empty()) throw std::runtime_error("Surface hit program failed to compile");
                     core->materialLayout.clear();
                 }
-                storeShaderCore(variant, core);
-            });
+                return core;
+            };
+            if (background) {
+                pendingSurfacePrograms.emplace(variant, std::async(std::launch::async, std::move(build)));
+            } else {
+                OptixUtil::_compile_group.run([variant, build = std::move(build)] {
+                    storeShaderCore(variant, build());
+                });
+            }
         };
         enqueue(0, {});
         const auto it = selected.find(key.first);
@@ -2135,16 +2179,16 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         if (!programs[i].layout.empty() && !programs[i].reduced.empty()) {
             auto reduced = key;
             reduced.second |= OptixUtil::ShaderFeatureReducedBsdf;
-            auto core = findShaderCore(reduced);
+            auto core = selectShaderCore(reduced);
             if (core && core->materialLayout == programs[i].reduced) return core;
         }
         if (!programs[i].layout.empty()) {
             auto compact = key;
             compact.second |= OptixUtil::ShaderFeatureMaterialChannels;
-            auto core = findShaderCore(compact);
+            auto core = selectShaderCore(compact);
             if (core && core->materialLayout == programs[i].layout) return core;
         }
-        return findShaderCore(key);
+        return selectShaderCore(key);
     };
     if (!refresh) OptixUtil::_compile_group.wait();
     for (size_t i = 0; i < shaders.size(); ++i) {
@@ -2281,7 +2325,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         // Never mix ABIs when either half of a compact program was rejected.
         if (programs[i].retryFull || (binding.uniformOffset && binding.core && binding.core->materialLayout.empty())) {
             const auto& shader = *shaders[i];
-            binding.core = findShaderCore(shaderCoreKey(shader.filename, shader.mark, shader.megaGeometry));
+            binding.core = selectShaderCore(shaderCoreKey(shader.filename, shader.mark, shader.megaGeometry));
             binding.materialValues.resize(binding.uniformOffset);
             binding.uniformOffset = 0;
             binding.callable_src.erase(0, programs[i].channels.size());
@@ -3919,6 +3963,7 @@ void optixCleanup() {
 
 void optixDestroy() {
     using namespace OptixUtil;
+    discardPendingSurfacePrograms();
     try {
         CUDA_SYNC_CHECK();
     }
