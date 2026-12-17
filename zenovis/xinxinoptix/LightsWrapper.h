@@ -23,7 +23,7 @@ struct LightsWrapper {
     OptixTraversableHandle  lightTrianglesGas{};
     xinxinoptix::raii<CUdeviceptr> lightTrianglesGasBuffer{};
 
-    xinxinoptix::raii<CUdeviceptr> lightBitTrailsPtr;
+    xinxinoptix::raii<CUdeviceptr> lightLeafIndicesPtr;
     xinxinoptix::raii<CUdeviceptr> lightTreeNodesPtr;
     xinxinoptix::raii<CUdeviceptr> lightTreeDummyPtr;
 

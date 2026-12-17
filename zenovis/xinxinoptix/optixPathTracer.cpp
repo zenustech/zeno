@@ -1576,20 +1576,23 @@ void buildLightTree() {
     // BSDF-hit MIS must not walk an empty tree (including in SHARC update paths).
     if (lsampler.empty()) return;
 
-    raii<CUdeviceptr>& lightBitTrailsPtr = lightsWrapper.lightBitTrailsPtr;
+    raii<CUdeviceptr>& lightLeafIndicesPtr = lightsWrapper.lightLeafIndicesPtr;
     raii<CUdeviceptr>& lightTreeNodesPtr = lightsWrapper.lightTreeNodesPtr;
     raii<CUdeviceptr>& lightTreeDummyPtr = lightsWrapper.lightTreeDummyPtr;
 
-    lightBitTrailsPtr.reset(); lightTreeNodesPtr.reset(); 
-    lsampler.upload(lightBitTrailsPtr.handle, lightTreeNodesPtr.handle);
+    lightLeafIndicesPtr.reset(); lightTreeNodesPtr.reset();
+    lsampler.upload(lightLeafIndicesPtr.handle, lightTreeNodesPtr.handle);
 
     struct Dummy {
-        unsigned long long bitTrails;
+        unsigned long long leafIndices;
         unsigned long long treeNodes;
         pbrt::Bounds3f bounds;
+        uint32_t lightCount;
     };
 
-    Dummy dummy = { lightBitTrailsPtr.handle, lightTreeNodesPtr.handle, lsampler.bounds() };
+    static_assert(sizeof(Dummy) == 48, "Light-tree device view layout changed");
+    Dummy dummy = { lightLeafIndicesPtr.handle, lightTreeNodesPtr.handle, lsampler.bounds(),
+                    uint32_t(lightsWrapper.g_lights.size()) };
 
     {
         CUDA_CHECK( cudaMallocAsync(reinterpret_cast<void**>( &lightTreeDummyPtr.reset() ), sizeof( dummy ), 0) );

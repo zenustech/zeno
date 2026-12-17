@@ -3,12 +3,17 @@
 #include "optixPathTracer.h"
 
 #include <algorithm>
+#include <climits>
+#include <stdexcept>
 
 namespace pbrt {
 // BVHLightSampler Method Definitions
 LightTreeSampler::LightTreeSampler(std::vector<GenericLight> &lights) {
 
-    lightBitTrails.resize(lights.size(), 0u);
+    if (lights.size() > size_t(INT_MAX) / 2)
+        throw std::length_error("Too many lights for light-tree indices");
+    lightCount = uint32_t(lights.size());
+    lightLeafIndices.resize(lights.size(), UINT_MAX);
     std::vector<std::pair<int, LightBounds>> bvhLights{};
     bvhLights.reserve(lights.size());
 
@@ -24,13 +29,13 @@ LightTreeSampler::LightTreeSampler(std::vector<GenericLight> &lights) {
     }
     if (!bvhLights.empty()) {
         nodes.reserve(2 * bvhLights.size() - 1);
-        buildTree(bvhLights, 0, bvhLights.size(), 0, 0);
+        buildTree(bvhLights, 0, bvhLights.size(), UINT_MAX);
     }
 }
 
 std::pair<int, LightBounds> LightTreeSampler::buildTree(
             std::vector<std::pair<int, LightBounds>> &bvhLights, 
-            int start, int end, uint32_t bitTrail, int depth) {
+            int start, int end, uint32_t parentIndex) {
         
     DCHECK(start < end);
     // Initialize leaf node if only a single light remains
@@ -39,8 +44,9 @@ std::pair<int, LightBounds> LightTreeSampler::buildTree(
         CompactLightBounds cb(bvhLights[start].second, rootBounds);
         int lightIndex = bvhLights[start].first;
         nodes.push_back(LightTreeNode::MakeLeaf(lightIndex, cb));
+        nodes[nodeIndex].parentOffset = parentIndex == UINT_MAX ? 0 : uint32_t(nodeIndex) - parentIndex;
 
-        lightBitTrails.at(lightIndex) = bitTrail;
+        lightLeafIndices.at(lightIndex) = nodeIndex;
         return {nodeIndex, bvhLights[start].second};
     }
 
@@ -125,17 +131,17 @@ std::pair<int, LightBounds> LightTreeSampler::buildTree(
     // Allocate interior _LightBVHNode_ and recursively initialize children
     int nodeIndex = nodes.size();
     nodes.push_back(LightTreeNode());
-    DCHECK(depth < 64);
     std::pair<int, LightBounds> child0 =
-        buildTree(bvhLights, start, mid, bitTrail, depth + 1);
+        buildTree(bvhLights, start, mid, nodeIndex);
     DCHECK(nodeIndex + 1 == child0.first);
     std::pair<int, LightBounds> child1 =
-        buildTree(bvhLights, mid, end, bitTrail | (1u << depth), depth + 1);
+        buildTree(bvhLights, mid, end, nodeIndex);
 
     // Initialize interior node and return node index and bounds
     LightBounds lb = Union(child0.second, child1.second);
     CompactLightBounds cb(lb, rootBounds);
     nodes[nodeIndex] = LightTreeNode::MakeInterior(child1.first, cb);
+    nodes[nodeIndex].parentOffset = parentIndex == UINT_MAX ? 0 : uint32_t(nodeIndex) - parentIndex;
     return {nodeIndex, lb};
 }
 

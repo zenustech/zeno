@@ -262,10 +262,10 @@ struct CompactLightBounds {
     }
     
     inline float Weight(const Vector3f& p, const Vector3f& n, const Bounds3f &allb, float t=0) const {
-        if (t <= 0)
-            return Importance(p, n, allb);
-        else
-            return ImportanceVolume(p, n, allb, t);
+        const float importance = t <= 0 ? Importance(p, n, allb) : ImportanceVolume(p, n, allb, t);
+        // A large finite light can overflow the heuristic; keep branch weights
+        // finite. Nonpositive or NaN estimates do not define a sampling interval.
+        return importance > 0 ? fminf(importance, FLT_MAX) : 0.0f;
     }
 
   private:
@@ -288,11 +288,13 @@ struct CompactLightBounds {
     struct {
         unsigned int qCosTheta_o:15;
         unsigned int qCosTheta_e:15;
-        bool doubleSided:1;
-        bool isLeaf:1;
+        unsigned int doubleSided:1;
+        unsigned int isLeaf:1;
     } meta;
     uint16_t qb[2][3];
 };
+
+static_assert(sizeof(CompactLightBounds) == 24, "Host/device light-bound layout differs");
 
 // LightBVHNode Definition
 struct alignas(32) LightTreeNode {
@@ -313,7 +315,11 @@ struct alignas(32) LightTreeNode {
         unsigned int childOrLightIndex : 31;
         unsigned int isLeaf : 1;
     } meta;
+    // Distance to the parent in nodes; zero marks the root. Fits the 32-byte node.
+    uint32_t parentOffset = 0;
 };
+
+static_assert(sizeof(LightTreeNode) == 32, "Light-tree node storage changed");
 
 struct SelectedLight {
     uint32_t lightIdx;
@@ -330,21 +336,26 @@ struct LightTreeSampler {
 
     bool empty() const { return nodes.empty(); }
 
-    inline void upload(CUdeviceptr &lightBitTrailsPtr, CUdeviceptr &lightTreeNodesPtr) 
+    inline void upload(CUdeviceptr &lightLeafIndicesPtr, CUdeviceptr &lightTreeNodesPtr)
     {
         {
-            size_t byte_length = sizeof( lightBitTrails[0] ) * lightBitTrails.size();
-
-            CUDA_CHECK( cudaMallocAsync(reinterpret_cast<void**>( &lightBitTrailsPtr ), byte_length, 0) );
-            CUDA_CHECK( cudaMemcpy(reinterpret_cast<void*>( lightBitTrailsPtr ),
-                                   lightBitTrails.data(), byte_length, cudaMemcpyHostToDevice) );
+            size_t byte_length = sizeof( lightLeafIndices[0] ) * lightLeafIndices.size();
+            lightLeafIndicesPtr = 0;
+            if (byte_length) {
+                CUDA_CHECK( cudaMallocAsync(reinterpret_cast<void**>( &lightLeafIndicesPtr ), byte_length, 0) );
+                CUDA_CHECK( cudaMemcpy(reinterpret_cast<void*>( lightLeafIndicesPtr ),
+                                       lightLeafIndices.data(), byte_length, cudaMemcpyHostToDevice) );
+            }
         }
         {
             size_t byte_length = sizeof( nodes[0] ) * nodes.size();
 
-            CUDA_CHECK( cudaMallocAsync(reinterpret_cast<void**>( &lightTreeNodesPtr ), byte_length, 0) );
-            CUDA_CHECK( cudaMemcpy(reinterpret_cast<void*>( lightTreeNodesPtr ),
-                                   nodes.data(), byte_length, cudaMemcpyHostToDevice) );
+            lightTreeNodesPtr = 0;
+            if (byte_length) {
+                CUDA_CHECK( cudaMallocAsync(reinterpret_cast<void**>( &lightTreeNodesPtr ), byte_length, 0) );
+                CUDA_CHECK( cudaMemcpy(reinterpret_cast<void*>( lightTreeNodesPtr ),
+                                       nodes.data(), byte_length, cudaMemcpyHostToDevice) );
+            }
         }
     }
 
@@ -361,6 +372,7 @@ struct LightTreeSampler {
             if (nullptr == nodes) return SelectedLight();
         #endif
 
+        u = LightSelection::unitSample(u);
         int nodeIndex = 0;
         float pmf = 1.0f;
 
@@ -373,28 +385,19 @@ struct LightTreeSampler {
                 children[0] = &nodes[nodeIndex + 1];
                 children[1] = &nodes[node.meta.childOrLightIndex];
                 
-                float ci[3] = { 0.0f,
+                float ci[2] = {
                     children[0]->lightBounds.Weight(p, n, rootBounds, t),
                     children[1]->lightBounds.Weight(p, n, rootBounds, t) };
 
-                if (ci[1] <= 0 && ci[2] <= 0)
+                if (ci[0] <= 0 && ci[1] <= 0)
                     return {};
 
                 // Randomly sample light BVH child node
-                float nodePMF;
-
-                int child = [&u, &ci, &nodePMF]() {
-                    
-                    auto sum = ci[1] + ci[2];
-                    auto up = u * sum;
-
-                    int pick_idx = up<ci[1] ? 1:2;
-
-                    nodePMF = ci[pick_idx] / sum;
-                    u = (up - ci[pick_idx-1]) / ci[pick_idx];
-
-                    return pick_idx - 1;
-                }();
+                const float p0 = childProbability(ci[0], ci[1]);
+                const int child = (ci[1] <= 0 || u < p0) ? 0 : 1;
+                const float nodePMF = child == 0 ? p0 : 1 - p0;
+                if (!(nodePMF > 0)) return {};
+                u = LightSelection::unitSample((u - (child == 0 ? 0 : p0)) / nodePMF);
 
                 pmf *= nodePMF;
                 const auto& meta = children[child]->meta;
@@ -415,6 +418,7 @@ struct LightTreeSampler {
         return {};
     }
 
+#if 0
     float PMF(const Vector3f &p, const Vector3f &n, const uint32_t lightIdx) const {
         
         // Initialize local variables for BVH traversal for PMF computation
@@ -444,14 +448,76 @@ struct LightTreeSampler {
             bitTrail >>= 1;
         }
     }
+#else
+    float PMF(const Vector3f &p, const Vector3f &n, const uint32_t lightIdx, float t=0) const {
+#ifndef __CUDACC_RTC__
+        if (nodes.empty()) return 0;
+#else
+        if (nodes == nullptr || lightLeafIndices == nullptr) return 0;
+#endif
+        if (lightIdx >= lightCount) return 0;
+        const uint32_t leafIndex = lightLeafIndices[lightIdx];
+        if (leafIndex == UINT_MAX) return 0;
+        if (leafIndex == 0)
+            return nodes[0].lightBounds.Weight(p, n, rootBounds, t) > 0 ? 1.0f : 0.0f;
+
+        // Check the final branch first for early rejection; multiply it last
+        // to retain the forward sampler's accumulation order.
+        const uint32_t lastParentIndex = leafIndex - nodes[leafIndex].parentOffset;
+        const uint32_t lastRightIndex = nodes[lastParentIndex].meta.childOrLightIndex;
+        const float a = nodes[lastParentIndex + 1].lightBounds.Weight(p, n, rootBounds, t);
+        const float b = nodes[lastRightIndex].lightBounds.Weight(p, n, rootBounds, t);
+        if (!(a > 0 || b > 0)) return 0;
+        const float lastP0 = childProbability(a, b);
+        const float lastPMF = leafIndex == lastParentIndex + 1 ? lastP0 : 1 - lastP0;
+        if (!(lastPMF > 0)) return 0;
+
+        uint32_t nodeIndex = 0;
+        float pmf = 1.0f;
+        // Preorder storage puts the left subtree in [nodeIndex+1, rightIndex).
+        // Descend to the known parent, without a depth-limited bit trail.
+        while (nodeIndex != lastParentIndex) {
+            const uint32_t rightIndex = nodes[nodeIndex].meta.childOrLightIndex;
+            const float a = nodes[nodeIndex + 1].lightBounds.Weight(p, n, rootBounds, t);
+            const float b = nodes[rightIndex].lightBounds.Weight(p, n, rootBounds, t);
+            if (!(a > 0 || b > 0)) return 0;
+            const float p0 = childProbability(a, b);
+            const bool left = lastParentIndex < rightIndex;
+            const float nodePMF = left ? p0 : 1 - p0;
+            if (!(nodePMF > 0)) return 0;
+            pmf *= nodePMF;
+            nodeIndex = left ? nodeIndex + 1 : rightIndex;
+        }
+        return pmf * lastPMF;
+    }
+#endif
 
   private:
 
 #ifndef __CUDACC_RTC__
 
     std::pair<int, LightBounds> buildTree(std::vector<std::pair<int, LightBounds>> &bvhLights,
-                                          int start, int end, uint32_t bitTrail, int depth);
+                                          int start, int end, uint32_t parentIndex);
 #endif
+
+    static float childProbability(float a, float b) {
+        // Ordinary weights need one division. Beyond 2^126, CUDA fast
+        // division no longer handles finite denominators reliably.
+        const float sum = a + b;
+        if (sum > 0 && sum <= 0x1p126f)
+            return a < sum ? fminf(a / sum, 1.0f) : 1.0f;
+        // Scaling preserves the ratio without overflowing a+b.
+        const float scale = fmaxf(a, b);
+        if (!(scale > 0)) return 0;
+#ifdef __CUDACC_RTC__
+        // Fast-math reciprocal division can flush 1/scale to zero for HDR
+        // weights near FLT_MAX, even when a/scale should be one.
+        a = __fdiv_rn(a, scale); b = __fdiv_rn(b, scale);
+#else
+        a /= scale; b /= scale;
+#endif
+        return a / (a + b);
+    }
 
     float EvaluateCost(const LightBounds &b, const Bounds3f &bounds, int dim) const {
         // Evaluate direction bounds measure for _LightBounds_
@@ -471,13 +537,14 @@ struct LightTreeSampler {
 
 // BVHLightSampler Private Members
 #ifndef __CUDACC_RTC__    
-    std::vector<uint32_t> lightBitTrails{};
+    std::vector<uint32_t> lightLeafIndices{};
     std::vector<LightTreeNode>     nodes{};
 #else 
-    uint32_t *lightBitTrails;
+    uint32_t *lightLeafIndices;
     LightTreeNode     *nodes; 
 #endif
     Bounds3f rootBounds;
+    uint32_t lightCount = 0;
 };
 
 } // namespace
