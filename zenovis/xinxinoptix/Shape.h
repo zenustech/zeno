@@ -1102,27 +1102,27 @@ static Interval intersectFrustum(
     const float3& corner,
     const float3& axisX, const float& lenX,
     const float3& axisY, const float& lenY,
-    float theta_x, float theta_y)
+    float theta_x, float theta_y,
+    const float3& normal, float tmax)
 {
     auto DX = lenX * 0.5f;
     auto DY = lenY * 0.5f;
 
-    auto axisZ = cross(axisY, axisX);
-    auto DZ_X = tanf(fmaxf(0.5f * M_PIf - theta_x, 0.0f)) * DX;
-    auto DZ_Y = tanf(fmaxf(0.5f * M_PIf - theta_y, 0.0f)) * DY;
+    // The emission side is independent of UV-axis winding.
+    const auto& axisZ = normal;
+    const auto center = corner + axisX * DX + axisY * DY;
+    const auto o = ray_o - center;
+    float ox = dot(o, axisX), oy = dot(o, axisY), oz = dot(o, axisZ);
+    float dx = dot(ray_d, axisX), dy = dot(ray_d, axisY), dz = dot(ray_d, axisZ);
 
     float tmin = 0.0f;
-    float tmax = __FLT_MAX__;
 
     // f(t) = num + t*den ; we want f(t) <= 0 (inside the half-space)
     auto clip = [&](float num, float den) -> bool {
-        const float EPS = __FLT_EPSILON__;
-        if (fabs(den) < EPS) {
-            // ray direction parallel to plane normal: f is constant
-            return (num <= 0.0f); // if f(0) <= 0, ray is in that half-space for all t
+        if (den == 0.0f) {
+            return (num <= 0.0f);
         }
         float t = -num / den; // root where f(t) = 0
-        if (!isfinite(t)) return false;
         if (den > 0.0f) {
             // f increases with t → solution is t <= root → constrain tmax
             if (t < tmax) tmax = t;
@@ -1133,37 +1133,19 @@ static Interval intersectFrustum(
         return tmax > tmin;
     };
 
-    // --- Clamp with near plane ---
-    {
-        float3 n = -axisZ;                 // plane normal
-        float3 p = corner;               // point on near plane
-        float num = dot(ray_o - p, n);
-        float den = dot(ray_d, n);
-        if (!clip(num, den)) return {};
+    if (!clip(-oz, -dz)) return {};
+
+    // Direct plane equations avoid far-away apex cancellation at narrow spread.
+    if (theta_x < 0.5f * M_PIf) {
+        float tanx = tanf(fmaxf(theta_x, 0.0f));
+        if (!clip( ox - DX - oz * tanx,  dx - dz * tanx)) return {};
+        if (!clip(-ox - DX - oz * tanx, -dx - dz * tanx)) return {};
     }
 
-    float tanx = tanf(theta_x);
-    {
-        auto apex = corner + axisX * DX + axisY * DY - axisZ * DZ_X;
-        // local basis coords
-        float3 o = ray_o - apex;
-        float ox = dot(o, axisX), oy = dot(o, axisY), oz = dot(o, axisZ);
-        float dx = dot(ray_d, axisX), dy = dot(ray_d, axisY), dz = dot(ray_d, axisZ);
-
-        if (!clip( ox - oz * tanx,  dx - dz * tanx)) return {};
-        if (!clip(-ox - oz * tanx, -dx - dz * tanx)) return {};
-    }
-
-    float tany = tanf(theta_y);
-    {
-        auto apex = corner + axisX * DX + axisY * DY - axisZ * DZ_Y;
-        // local basis coords
-        float3 o = ray_o - apex;
-        float ox = dot(o, axisX), oy = dot(o, axisY), oz = dot(o, axisZ);
-        float dx = dot(ray_d, axisX), dy = dot(ray_d, axisY), dz = dot(ray_d, axisZ);
-
-        if (!clip( oy - oz * tany,  dy - dz * tany)) return {};
-        if (!clip(-oy - oz * tany, -dy - dz * tany)) return {};
+    if (theta_y < 0.5f * M_PIf) {
+        float tany = tanf(fmaxf(theta_y, 0.0f));
+        if (!clip( oy - DY - oz * tany,  dy - dz * tany)) return {};
+        if (!clip(-oy - DY - oz * tany, -dy - dz * tany)) return {};
     }
     
     return Interval {

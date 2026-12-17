@@ -201,6 +201,8 @@ static __inline__ __device__ float light_spread_attenuation(
 static void sampleEquiAngular( vec3 ray_ori, vec3 ray_dir, float tmin, float tmax, float xi,
                                vec3 lightPos, float& dt, float& pdf)
 {
+    assert(tmin < tmax);
+    assert(0.0f <= xi && xi < 1.0f);
     // get coord of closest point to light along (infinite) ray
     float delta = dot(lightPos - ray_ori, ray_dir);
     //if (delta<=0) return;
@@ -211,21 +213,23 @@ static void sampleEquiAngular( vec3 ray_ori, vec3 ray_dir, float tmin, float tma
     // get angle of endpoints
     float thetaA = atan2f(tmin - delta, D);
     float thetaB = atan2f(tmax - delta, D);
-    if (thetaB < thetaA) swap(thetaA, thetaB);
-
     float dTheta = thetaB - thetaA;
-    if (fabs(dTheta) < 1e-3f) {
+    if (D <= 0.0f || dTheta <= 1e-3f) {
         // fallback: uniform in [tmin, tmax]
         dt  = mix(tmin, tmax, xi);
-        pdf = 1.0f / fmaxf(tmax - tmin, 1e-5f);
+        pdf = 1.0f / (tmax - tmin);
         return;
     }
     
     // take sample
-    float theta = mix(thetaA, thetaB, xi);
+    float theta = thetaA + xi * dTheta;
     float t = D * tanf(theta);
-    dt = delta + t;
-    pdf = D/(dTheta * (D*D + t*t));
+    dt = clamp(delta + t, tmin, tmax);
+    // Scale before squaring to avoid overflow for distant lights.
+    float offset = dt - delta;
+    float scale = fmaxf(D, fabsf(offset));
+    float x = D / scale, y = offset / scale;
+    pdf = (x / (x*x + y*y)) / (dTheta * scale);
 };
 
 namespace detail {
@@ -321,29 +325,12 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             {
                 const auto rect = light.planar.frame(light.N);
                 
-                if (light.spreadMajor < 1.0f) {
-                    auto angle = light.spreadMajor * 0.5f * M_PIf;
-                    Interval I = intersectFrustum(shadowPRD.origin, ray_dir, rect.geometry.corner-params.cam.eye, rect.axisX, rect.lenX, rect.axisY, rect.lenY, angle, angle);
-                    if (!I.hit) return;
-
-                    t0 = fmaxf(I.t_in, 0.0f);
-                    t1 = fminf(I.t_out, shadowPRD.fog_tmax);
-                } else {
-                    auto diff = shadowPRD.origin - (rect.geometry.corner-params.cam.eye);
-                    auto vlen = dot(diff, rect.normal);
-                    auto step = dot(ray_dir, rect.normal);
-                    auto tt = fabs(vlen / step);
-
-                    if (vlen > 0) { // under light
-                        if (isfinite(tt) && step<0) // look up
-                            t1 = fminf(t1, tt);
-                    } else {        // above light
-                        if (isfinite(tt) && step>0) // look down
-                            t0 = fmaxf(t0, tt);
-                        else
-                            return;
-                    }
-                }
+                auto angle = light.spreadMajor * 0.5f * M_PIf;
+                Interval I = intersectFrustum(shadowPRD.origin, ray_dir, rect.geometry.corner-params.cam.eye,
+                    rect.axisX, rect.lenX, rect.axisY, rect.lenY, angle, angle, rect.normal, shadowPRD.fog_tmax);
+                if (!I.hit) return;
+                t0 = I.t_in;
+                t1 = I.t_out;
 
                 let center = rect.center() - params.cam.eye;
                 let& axisX = rect.axisX;
@@ -383,12 +370,12 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
                 lightPos = light.triangle.center() - params.cam.eye;
             }
 
+            if (!(t1 > t0)) return;
             sampleEquiAngular(shadowPRD.origin, ray_dir, t0, t1, shadowPRD.rndf(), lightPos, line_dt, line_pdf);
+            if (!(line_pdf > 0.0f) || !isfinite(line_pdf)) return;
 
             shadingP         += ray_dir * line_dt; // wolrd space
             shadowPRD.origin += ray_dir * line_dt; // camera space
-
-            if (!isfinite(line_pdf)) { return; }
 
             lightPickProb *= line_pdf;
             shadowPRD.fog_dt = line_dt;
