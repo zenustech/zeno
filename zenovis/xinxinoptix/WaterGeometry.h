@@ -108,7 +108,9 @@ __forceinline__ __device__ float3 normal(float3 position,const float4* worldToOb
     const auto n=make_float3(-wave.dx,1.f,-wave.dz);
     return normalize(s->transformed?zeno_water_device::transformNormal(s->geometryToObject,n):n);
 }
-__forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float4* rrGuide=nullptr) {
+// Specialize the wave lookup so height-only hits carry no lateral derivatives.
+template<bool lateral>
+__forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float4* rrGuide) {
     const auto* s=surface();
     // U follows +X and V follows +Z on the undisplaced surface.
     zeno_water_device::SlopeGuide filtered{};
@@ -116,7 +118,6 @@ __forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float4* rr
         const float footprint=optixGetRayTmax()*params.cam.height/(params.height*params.cam.focal_length);
         filtered.pixelVariance=footprint*footprint/12.f;
     }
-    const bool lateral=s && horizontal(*s);
     zeno_water_device::Horizontal d{};
     float2 rest[3];
     const auto offset=lateral?restOffset(*s,attrs.vertices,-1,rest):make_float2(0.f);
@@ -145,6 +146,11 @@ __forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float4* rr
         uv[i]=s?make_float2((r.x-s->center[0])/s->size[0]+.5f,(r.y-s->center[2])/s->size[1]+.5f):make_float2(0.f);
     }
     attrs.proceduralTriangle=true;attrs.triangleUVs=uv;attrs.vertex_idx=make_uint3(0,1,2);
+}
+__forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float4* rrGuide=nullptr) {
+    const auto* s=surface();
+    if(s && horizontal(*s)) return waveAttributes<true>(attrs,uv,rrGuide);
+    waveAttributes<false>(attrs,uv,rrGuide);
 }
 __device__ inline void motionHit(SurfaceMotionHit& hit,float3 point,unsigned transform,const float2* uv) {
     auto id=optixGetClusterId();const unsigned slot=id>>zeno_water_device::ObjectClusterBits;
