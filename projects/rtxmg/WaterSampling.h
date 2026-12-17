@@ -32,6 +32,7 @@ __device__ __forceinline__ void cubicWeights(float t,float* w) {
     w[0]=-.5f*t+t2-.5f*t3;w[1]=1.f-2.5f*t2+1.5f*t3;
     w[2]=.5f*t+2.f*t2-1.5f*t3;w[3]=-.5f*t2+.5f*t3;
 }
+template<bool PositionOnly=false>
 __device__ __forceinline__ Sample sampleGrid(const float4* field,unsigned resolution,float u,float v,
                                                unsigned stride=0,Horizontal* lateral=nullptr) {
     u*=resolution;v*=resolution;
@@ -44,10 +45,12 @@ __device__ __forceinline__ Sample sampleGrid(const float4* field,unsigned resolu
         const float w=wx[i]*wy[j];
         out.height+=w*f.x;
         if(lateral) {
-            const auto a=field[index+stride];
             lateral->x+=w*f.y;lateral->z+=w*f.z;
-            lateral->xx+=w*a.z;lateral->zz+=w*a.w;lateral->xz+=w*f.w;
-            out.dx+=w*a.x;out.dz+=w*a.y;
+            if(!PositionOnly) {
+                const auto a=field[index+stride];
+                lateral->xx+=w*a.z;lateral->zz+=w*a.w;lateral->xz+=w*f.w;
+                out.dx+=w*a.x;out.dz+=w*a.y;
+            }
         } else {
             out.dx+=w*f.y;out.dz+=w*f.z;
         }
@@ -67,6 +70,7 @@ struct SlopeGuide {
         dx+=w*a.dx;dz+=w*a.dz;variance+=(1.f-w*w)*moments.x;
     }
 };
+template<bool PositionOnly=false>
 __device__ __forceinline__ Sample sampleWaves(const Surface& s,float u,float v,SlopeGuide* guide=nullptr,
                                                 Horizontal* lateral=nullptr) {
     if(!s.field || s.amplitude==0.f)return {0,0,0};
@@ -90,7 +94,7 @@ __device__ __forceinline__ Sample sampleWaves(const Surface& s,float u,float v,S
     // already use each band's physical wave numbers.
     for(unsigned band=0;band<s.cascades;++band) {
         Horizontal d{};
-        const auto a=sampleGrid(s.field+band*count,s.resolution,u,v,count*s.cascades,&d);
+        const auto a=sampleGrid<PositionOnly>(s.field+band*count,s.resolution,u,v,count*s.cascades,&d);
         if(guide)guide->add(a,s.slopeMoments[band],&d,s.choppiness);
         lateral->add(d,s.choppiness);
         out.height+=a.height;out.dx+=a.dx;out.dz+=a.dz;
@@ -109,8 +113,9 @@ __device__ __forceinline__ float wavePhase(float origin,float direction,float t,
     const float wrapped=__fmaf_rn(-rintf(travel*inv),period,travel);
     return (offset+(wrapped+residual))*inv;
 }
+template<bool PositionOnly=false>
 __device__ __forceinline__ Sample sample(const Surface& s,float x,float z,Horizontal* lateral=nullptr,float* shore=nullptr) {
-    Sample out=sampleWaves(s,(x-s.center[0])/s.period,(z-s.center[2])/s.period,nullptr,lateral);
+    Sample out=sampleWaves<PositionOnly>(s,(x-s.center[0])/s.period,(z-s.center[2])/s.period,nullptr,lateral);
     if(s.ocean.width==0.f && (s.boundaryWidth>0.f || lateral)) {
         const float px=(x-s.center[0])/(s.size[0]*.5f),pz=(z-s.center[2])/(s.size[1]*.5f);
         float distance,dx=0,dz=0;
@@ -190,7 +195,7 @@ __device__ __forceinline__ float3 displaced(const Surface& s,float x,float z) {
         fade=t*t*(3.f-2.f*t);
     }
     Horizontal d{};
-    const auto wave=sample(s,x,z,s.choppiness>0.f?&d:nullptr);
+    const auto wave=sample<true>(s,x,z,s.choppiness>0.f?&d:nullptr);
     return make_float3(x+d.x*fade,s.center[1]+wave.height*fade,z+d.z*fade);
 }
 __device__ __forceinline__ float2 domain(const Patch& p,unsigned int i,unsigned int j,bool ocean=false) {

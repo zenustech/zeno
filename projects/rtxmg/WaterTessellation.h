@@ -59,7 +59,7 @@ __device__ float2 ellipseBounds(float lo,float hi,float a,float b) {
 // barycentric second moment is h^2/2. Taylor's remainder contributes another
 // factor of 1/2. Limit each band's error by its own slope and height before
 // summing variances. Tiny ripples must not force swell-sized displacements.
-__device__ float oceanRate(const TessellationInput& s,float step,float distance,bool visible,
+__host__ __device__ inline float oceanRate(const TessellationInput& s,float step,float distance,bool visible,
                            float horizontalScale=1.f,float verticalScale=1.f) {
     float error2=0;
     const float h2=step*step;
@@ -79,6 +79,23 @@ __device__ float oceanRate(const TessellationInput& s,float step,float distance,
     // distance to the patch, relaxing this bound on a cluster budget retry.
     const float precision=s.amplitude>0.f?s.edgePixels*step*horizontalScale:0.f;
     return fmaxf(rate*s.projection*magnification/(visible?1.f:8.f),precision)/fmaxf(.01f,distance);
+}
+// Bound allocation only when even the closest visible patch of width
+// fadeEnd cannot split. oceanRate is monotone in step and inverse distance.
+// For wider patches, projected() rejects all but the four touching the
+// domain center. Splitting all four at each depth already satisfies 2:1
+// balance, so stitching any subset cannot exceed this complete tree.
+inline unsigned clusterCapacity(const TessellationInput& s) {
+    if(!(s.oceanFadeEnd>0.f))return s.capacity;
+    if(s.amplitude==0.f)return 1;
+    if(s.transformed || s.instanceCount)return s.capacity;
+    const float gap=fabsf(s.eye[1]-s.center[1])-8.f*s.amplitude;
+    // Leave a margin for host/device rounding near the split threshold.
+    if(gap>.01f && oceanRate(s,s.oceanFadeEnd/zeno_water_device::GridSegments,gap,true)<.99f*s.edgePixels) {
+        constexpr unsigned limit=4+12*(zeno_water_device::OceanMaxDepth-1);
+        return s.capacity<limit?s.capacity:limit;
+    }
+    return s.capacity;
 }
 __device__ float projectedIdentity(const TessellationInput& s,Patch p) {
     const float span=ldexpf(1.f,-int(p.depth));
