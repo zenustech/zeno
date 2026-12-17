@@ -138,15 +138,25 @@ __forceinline__ __device__ void normals(const MatInput& attrs, float3& a, float3
 }
 } // namespace structuredGeometry
 
+#ifdef ZENO_MATERIAL_RESOLVE
+using SurfaceInput = WrapperInput;
+#else
+using SurfaceInput = MatInput;
+#endif
+
 static __forceinline__ __device__ MatOutput surfaceMaterial(
-    HitGroupData* data, MatInput& attrs,
+    HitGroupData* data, SurfaceInput& attrs,
     float coneWidth, float coneSpread, bool* missing = nullptr)
 {
+#ifdef ZENO_MATERIAL_RESOLVE
+    return resolveMaterial(data, attrs);
+#else
     if (structuredHit && !structuredGeometry::water && megaSurfaceGeometry::sourceMaterial()) {
         return megaSurfaceGeometry::evaluate(attrs, coneWidth + optixGetRayTmax() * coneSpread, missing);
     }
     return optixDirectCall<MatOutput, cudaTextureObject_t[], MatInput&>(
         data->dc_index, data->textures, attrs);
+#endif
 }
 
 static __forceinline__ __device__ bool indexedClusterHit()
@@ -202,7 +212,7 @@ __forceinline__ __device__ void evaluateShadowCutout()
     const float3 ray_dir  = optixGetWorldRayDirection();
     const float3 P = ray_orig + optixGetRayTmax() * ray_dir;
 
-    MatInput attrs {};
+    SurfaceInput attrs {};
     float2 proceduralUVs[3];
     attrs.ptype = optixGetPrimitiveType();
     attrs.gas = gas;
@@ -279,7 +289,7 @@ __forceinline__ __device__ void evaluateShadowCutout()
     shadingNorm = mats.nrm;
     shadingNorm = faceforward( shadingNorm, -ray_dir, shadingNorm );
 
-    if(mats.shadowReceiver > 0.0f) {
+    if(mats.shadowReceiver) {
         ignoreShadowIntersection<ClosestHit>(prd);
         return;
     }
@@ -308,9 +318,6 @@ __forceinline__ __device__ void evaluateShadowCutout()
     //mats.roughness = clamp(mats.roughness, 0.01f,0.99f);
 
     auto opacity = mats.opacity;
-    auto specTrans = mats.specTrans;
-    auto ior = mats.ior;
-    auto thin = mats.thin;
 
     //opacity = clamp(opacity, 0.0f, 0.99f);
     // Stochastic alpha test to get an alpha blend effect.
@@ -335,7 +342,7 @@ __forceinline__ __device__ void evaluateShadowCutout()
             ignoreShadowIntersection<ClosestHit>(prd);
             return;
         }else{
-          if(mats.isHair>0.5f)
+          if(mats.isHair)
           {
              vec3 extinction = exp( - DisneyBSDF::CalculateExtinction(mats.sssParam,1.0f) );
              if(p<min(min(extinction.x, extinction.y), extinction.z))
@@ -482,7 +489,7 @@ extern "C" __global__ void __closesthit__radiance()
 
     let rt_data = (HitGroupData*)optixGetSbtDataPointer();
 
-    MatInput attrs {};
+    SurfaceInput attrs {};
     attrs.ptype = optixGetPrimitiveType();
     attrs.gas = gas;
     attrs.priIdx = primIdx;
@@ -662,9 +669,8 @@ extern "C" __global__ void __closesthit__radiance()
     if(clusterHit) {
         // Keep the integrator's default transparency from MatOutput{}.
         mats.basecolor=vec3(0.5f);mats.roughness=0.7f;
-        mats.ior=1.5f;mats.F0=0.04f;mats.doubleSide=1.f;mats.smoothness=1.f;
-        mats.nrm=attrs.N;mats.metalColor=vec3(1.f);mats.transColor=vec3(1.f);mats.transTint=vec3(1.f);
-        mats.reflectance=attrs.reflectance;
+        mats.ior=1.5f;mats.F0=0.04f;mats.doubleSide=true;mats.smoothness=1.f;
+        mats.nrm=attrs.N;mats.transColor=vec3(1.f);mats.transTint=vec3(1.f);
         if(params.cluster_materials.materials && params.cluster_materials.diagnostics && prd->depth==0) {
             // Read-only probes along the image center line. These distinguish
             // absent source attributes and back faces from texture LOD loss.
@@ -694,7 +700,7 @@ extern "C" __global__ void __closesthit__radiance()
                                prd->depth == 0 ? &prd->primaryTextureMissing : nullptr);
     }
 
-    if(mats.shadowReceiver>0.0f && 1<=prd->depth)
+    if(mats.shadowReceiver && 1<=prd->depth)
     {
         prd->origin = ray_orig;
         prd->direction = ray_dir;
@@ -703,10 +709,13 @@ extern "C" __global__ void __closesthit__radiance()
         return;
     }
 
-    prd->mask_value = mats.mask_value;
+    if (params.needAOV) {
+        const auto rgb = rt_data->maskRGB;
+        prd->mask_value = vec3(rgb.x, rgb.y, rgb.z) * (1.f / 255.f);
+    }
     prd->geometryNormal = attrs.wldNorm;
     bool geoNormalFlipped = false;
-    if(mats.doubleSide>0.5f || mats.thin>0.5f) {
+    if(mats.doubleSide || mats.thin) {
         auto before = prd->geometryNormal;
         //mats.nrm = faceforward( mats.nrm, attrs.V, mats.nrm );
         prd->geometryNormal  = faceforward( prd->geometryNormal , -ray_dir, prd->geometryNormal  );
@@ -717,7 +726,7 @@ extern "C" __global__ void __closesthit__radiance()
         prd->alphaHit = true;
         float travel_dist = optixGetRayTmax() - prd->_tmin_;
         prd->_tmin_ = optixGetRayTmax();
-        prd->alphaDepth += mats.emissionOnly>0.5?1:0;
+        prd->alphaDepth += mats.emissionOnly;
 
 
 
@@ -796,7 +805,7 @@ extern "C" __global__ void __closesthit__radiance()
         // surface hits, but leave diffuse and underwater paths alone.
         const bool waveReflection = prd->depth <= 2 && cacheIncomingVacuum && !prd->diffDepth;
         if ((prd->depth == 0 || waveReflection) && (mats.specTrans == 1.f || partialFoam) && mats.metallic == 0.f &&
-            mats.thin < .5f && mats.doubleSide < .5f && mats.subsurface == 0.f &&
+            !mats.thin && !mats.doubleSide && mats.subsurface == 0.f &&
             mats.clearcoat == 0.f && dot(ray_dir, prd->geometryNormal) < 0.f) {
             const auto* surface = waterGeometry::surface();
             oceanInterface = surface && surface->ocean.width > 0.f;
@@ -805,7 +814,7 @@ extern "C" __global__ void __closesthit__radiance()
 
     if (prd->denoise && prd->depth==0) {
 
-        prd->denoiser_albedo = denoiserPack3(mats.basecolor);
+        prd->denoiser_albedo = denoiserPack3(vec3(mats.basecolor));
         // Interpolated mesh normals need not be unit length; RR requires it.
         prd->denoiser_normal = denoiserPack3(normalize(shadingNorm));
         if (params.dlss.enabled) {
@@ -981,13 +990,13 @@ extern "C" __global__ void __closesthit__radiance()
 
     const float3 sharcMaterialDemodulation = zenoSharcMaterialDemodulation(mats, params.sharc);
 
-    if(prd->depth==0&&mats.flatness>0.5)
+    if(prd->depth==0&&mats.flatness)
     {
         prd->radiance = make_float3(0.0f);
         prd->done = true;
         return;
     }
-    if(mats.emissionOnly > 0.5f){
+    if(mats.emissionOnly){
         if (prd->curMatIdx > 0) {
           vec3 sigma_t, ss_alpha;
           //vec3 sigma_t, ss_alpha;
@@ -1021,7 +1030,7 @@ extern "C" __global__ void __closesthit__radiance()
     const bool sharcQueryEligible =
         prd->sharcQuery && !prd->done &&
         (prd->depth > 0u || sharcDebugMode) && cacheIncomingVacuum &&
-        mats.flatness <= 0.5f && mats.isHair <= 0.5f && mats.subsurface <= 0.0f;
+        !mats.flatness && !mats.isHair && mats.subsurface <= 0.0f;
     if (sharcQueryEligible && zenoSharcIsPass(params.sharc, SharcPass::Query)) {
         const SharcParameters sharcParameters = zenoSharcBuildParameters(params.sharc, params.cam.eye);
         const SharcHitData hit = zenoSharcHitData(wldPos + params.cam.eye, attrs.wldNorm, sharcMaterialDemodulation, -normalize(ray_dir), 0.0f);
@@ -1101,7 +1110,7 @@ extern "C" __global__ void __closesthit__radiance()
 
     if(prd->depth>1 && mats.roughness>0.4) mats.specular = 0.0f;
 
-    mats.subsurface = prd->sssDepth>0?0:mats.subsurface;
+    if (prd->sssDepth > 0) mats.subsurface = 0.f;
     // Over deep water most transmitted paths go dark. At one sample per
     // pixel newly exposed ocean can otherwise go many frames without a sky
     // reflection. Keep at least a quarter of the draws for transmission when
@@ -1115,7 +1124,7 @@ extern "C" __global__ void __closesthit__radiance()
                 N,
                 prd->geometryNormal,
                 -normalize(ray_dir),
-                mats.thin>0.5f,
+                mats.thin,
                 next_ray_is_going_inside,
                 wi,
                 reflectance,
@@ -1166,15 +1175,14 @@ extern "C" __global__ void __closesthit__radiance()
     bool outToIn = false;
 
     bool istransmission = dot(vec3(prd->geometryNormal), vec3(wi)) * dot(vec3(prd->geometryNormal), vec3(-normalize(ray_dir)))<0;
-    //istransmission = (istransmission && thin<0.5 && mats.doubleSide==false);
     if(istransmission || flag == DisneyBSDF::diracEvent) {
     //if(flag == DisneyBSDF::transmissionEvent || flag == DisneyBSDF::diracEvent) {
         next_ray_is_going_inside = dot(vec3(prd->geometryNormal),vec3(wi))<=0;
     }
-    coming_out_from_sss =  ((mats.thin<0.5f) && mats.subsurface>0 && isSS==false && istransmission);
+    coming_out_from_sss = !mats.thin && mats.subsurface > 0.f && !isSS && istransmission;
     prd->sssDepth+=coming_out_from_sss?1:0;
 
-    if(mats.thin>0.5f || mats.doubleSide>0.5f)
+    if(mats.thin || mats.doubleSide)
     {
         if (prd->curMatIdx > 0) {
             vec3 sigma_t, ss_alpha;
@@ -1223,7 +1231,7 @@ extern "C" __global__ void __closesthit__radiance()
                         prd->pushMat(extinction);
                         prd->isSS = false;
                         prd->scatterDistance = mats.scatterDistance;
-                        prd->maxDistance = mats.scatterStep>0.5f? DisneyBSDF::SampleDistance(prd->seed, prd->scatterDistance) : 1e16f;
+                        prd->maxDistance = mats.scatterStep ? DisneyBSDF::SampleDistance(prd->seed, prd->scatterDistance) : 1e16f;
                     } else {
                         prd->sssAttenBegin = prd->attenuation;
                         prd->sssDirBegin = -ray_dir;
@@ -1245,9 +1253,6 @@ extern "C" __global__ void __closesthit__radiance()
                         prd->isSS = true;
                         prd->scatterDistance = mats.scatterDistance;
                     }
-
-
-                    prd->scatterStep = mats.scatterStep;
             }
             else{
 
@@ -1315,7 +1320,7 @@ extern "C" __global__ void __closesthit__radiance()
                     else if (ss_alpha.x<0.0f) { // Glass
                         trans = DisneyBSDF::Transmission(sigma_t, optixGetRayTmax());
                         vec3 channelPDF = vec3(1.0f/3.0f);
-                        prd->maxDistance = mats.scatterStep>0.5f? DisneyBSDF::SampleDistance2(prd->seed, sigma_t, sigma_t, channelPDF) : 1e16f;
+                        prd->maxDistance = mats.scatterStep ? DisneyBSDF::SampleDistance2(prd->seed, sigma_t, sigma_t, channelPDF) : 1e16f;
                     } else { // SSS
                         trans = DisneyBSDF::Transmission2(sigma_t * ss_alpha, sigma_t, prd->channelPDF, optixGetRayTmax(), true);
                         //prd->maxDistance = DisneyBSDF::SampleDistance2(prd->seed, vec3(prd->attenuation/prd->sssAttenBegin) * ss_alpha, sigma_t, prd->channelPDF);
@@ -1337,7 +1342,7 @@ extern "C" __global__ void __closesthit__radiance()
 
     prd->medium = next_ray_is_going_inside?DisneyBSDF::PhaseFunctions::isotropic : (prd->curMatIdx==0?DisneyBSDF::PhaseFunctions::vacuum : DisneyBSDF::PhaseFunctions::isotropic);
     prd->attenuation *= reflectance;
-    if(mats.subsurface>0 && (mats.thin>0.5 || mats.doubleSide>0.5) && istransmission){
+    if(mats.subsurface>0 && (mats.thin || mats.doubleSide) && istransmission){
         CUR_TOTAL_TRANS *= reflectance;
     }
 
@@ -1353,11 +1358,8 @@ extern "C" __global__ void __closesthit__radiance()
         auto& rd = reinterpret_cast<vec3&>(prd->aov[0]);
         auto& rs = reinterpret_cast<vec3&>(prd->aov[1]);
         auto& rt = reinterpret_cast<vec3&>(prd->aov[2]);
-        mats.subsurface = coming_out_from_sss?0:mats.subsurface;
-        mats.specular = coming_out_from_sss?0:mats.specular;
-        mats.basecolor = coming_out_from_sss?vec3(1.0):mats.basecolor;
         float3 lbrdf = DisneyBSDF::EvaluateDisney3(vec3(1.0f), mats, L, V, T, B, N,prd->geometryNormal,
-            mats.thin > 0.5f, flag == DisneyBSDF::transmissionEvent ? inToOut : next_ray_is_going_inside, thisPDF, rrPdf,
+            mats.thin, flag == DisneyBSDF::transmissionEvent ? inToOut : next_ray_is_going_inside, thisPDF, rrPdf,
             dot(N, L), rd, rs, rt);
 
         return lbrdf;
@@ -1377,7 +1379,7 @@ extern "C" __global__ void __closesthit__radiance()
     shadowPRD.textureConeWidth=prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread;
     shadowPRD.textureConeSpread=prd->textureConeSpread;
     shadowPRD.attanuation = make_float3(1.0f, 1.0f, 1.0f);
-    shadowPRD.nonThinTransHit = (mats.thin < 0.5f && mats.specTrans > 0) ? 1 : 0;
+    shadowPRD.nonThinTransHit = (!mats.thin && mats.specTrans > 0) ? 1 : 0;
 
     float3 frontPos, backPos;
     float3 sfrontPos, sbackPos;
@@ -1389,13 +1391,13 @@ extern "C" __global__ void __closesthit__radiance()
     }
 
     shadowPRD.origin = dot(wi, vec3(prd->geometryNormal)) > 0 ? frontPos : backPos;
-    shadowPRD.origin = (isSS&&istransmission&&mats.thin<0.5&&mats.subsurface>0)?frontPos : shadowPRD.origin;
+    shadowPRD.origin = (isSS&&istransmission&&!mats.thin&&mats.subsurface>0)?frontPos : shadowPRD.origin;
 #if _P_TYPE_==2
-    shadowPRD.origin = (mats.isHair>0.5)?backPos : shadowPRD.origin;
+    shadowPRD.origin = mats.isHair ? backPos : shadowPRD.origin;
 #endif
     shadowPRD.origin = shadowPRD.origin + float3(bezierOff);
     auto shadingP = frontPos + params.cam.eye; // world space
-    if(mats.subsurface>0 && (mats.thin>0.5 || mats.doubleSide>0.5) && istransmission){
+    if(mats.subsurface>0 && (mats.thin || mats.doubleSide) && istransmission){
         shadingP = backPos + params.cam.eye;
     }
 
@@ -1418,9 +1420,11 @@ extern "C" __global__ void __closesthit__radiance()
     const auto* oppositeOrigin = oceanInterface ? &backShadowOrigin : nullptr;
 
     {
-        //shadowPRD.radiance += (coming_out_from_sss==true && mats.thin<0.5)? float3(mats.basecolor * mats.subsurface) * 0.05f:make_float3(0,0,0);
-        mats.subsurface = coming_out_from_sss?0:mats.subsurface;
-        mats.specular = coming_out_from_sss?0:mats.specular;
+        if (coming_out_from_sss) {
+            mats.subsurface = 0.f;
+            mats.specular = 0.f;
+            mats.basecolor = vec3(1.f);
+        }
         auto vdir = dot(prd->sssDirBegin,prd->geometryNormal)>0?prd->sssDirBegin:prd->direction;
         const float3 directRayDir = coming_out_from_sss ? -vdir : ray_dir;
 #if !defined(ZENO_SHADER_MNEE) || ZENO_SHADER_MNEE
@@ -1458,7 +1462,7 @@ extern "C" __global__ void __closesthit__radiance()
             DirectLighting<true>(shadowPRD, shadingP, directRayDir, evalBxDF, &taskAux, oppositeOrigin);
         }
 
-        if(mats.shadowReceiver>0.0f && 0==prd->depth)
+        if(mats.shadowReceiver && 0==prd->depth)
         {
             prd->origin = ray_orig;
             prd->direction = ray_dir;
@@ -1499,8 +1503,8 @@ extern "C" __global__ void __closesthit__radiance()
             ? 1.0f - fminf(fmaxf(mats.roughness, 0.0f), 1.0f) : 0.0f;
     prd->radianceCache.event = static_cast<uint8_t>(RadianceCacheEvent::Surface);
     prd->radianceCache.queryEligible =
-        cacheIncomingVacuum && mats.emissionOnly <= 0.5f &&
-        mats.flatness <= 0.5f && mats.isHair <= 0.5f && mats.subsurface <= 0.0f;
+        cacheIncomingVacuum && !mats.emissionOnly &&
+        !mats.flatness && !mats.isHair && mats.subsurface <= 0.0f;
     prd->depth++;
 
     prd->volume_depth = 0;

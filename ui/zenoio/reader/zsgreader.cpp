@@ -543,6 +543,19 @@ void ZsgReader::_parseBySocketKeys(const QString& id, const rapidjson::Value& ob
     pAcceptor->setSocketKeys(id, socketKeys);
 }
 
+// Preserve pre-checkbox ShaderFinalize cutoffs before the generic bool
+// conversion interprets every nonzero number as true.
+static const rapidjson::Value& socketDefault(const QString& node, const QString& input,
+                                             const rapidjson::Value& value)
+{
+    if (node != "ShaderFinalize" || !value.IsNumber()) return value;
+    if (input != "thin" && input != "doubleSide" && input != "isHair" &&
+        input != "flatness" && input != "emission_only" && input != "scatterStep" &&
+        input != "shadowReceiver") return value;
+    static const rapidjson::Value on(true), off(false);
+    return value.GetDouble() > (input == "shadowReceiver" ? 0.0 : 0.5) ? on : off;
+}
+
 void ZsgReader::_parseInputs(const QString& id, const QString& nodeName, const NODE_DESCS& legacyDescs, const rapidjson::Value& inputs, IAcceptor* pAcceptor)
 {
     if (nodeName == "MegaGeometryAsset" &&
@@ -604,7 +617,8 @@ void ZsgReader::_parseInputs(const QString& id, const QString& nodeName, const N
                 outId = arr[0].GetString();
             if (arr[1].IsString())
                 outSock = arr[1].GetString();
-            pAcceptor->setInputSocket(nodeName, id, inSock, outId, outSock, arr[2], legacyDescs);
+            pAcceptor->setInputSocket(nodeName, id, inSock, outId, outSock,
+                                      socketDefault(nodeName, inSock, arr[2]), legacyDescs);
         }
         else if (inputObj.IsNull())
         {
@@ -646,7 +660,8 @@ void ZsgReader::_parseSocket(
 
     if (sockObj.HasMember("default-value"))
     {
-        pAcceptor->setInputSocket2(nodeName, id, inSock, link, sockProp, sockObj["default-value"], legacyDescs);
+        pAcceptor->setInputSocket2(nodeName, id, inSock, link, sockProp,
+                                   socketDefault(nodeName, inSock, sockObj["default-value"]), legacyDescs);
     }
     else
     {

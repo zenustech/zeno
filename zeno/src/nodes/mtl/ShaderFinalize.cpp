@@ -20,6 +20,32 @@ struct ShaderFinalize : INode {
         if (has_input("commonCode"))
             em.commonCode += get_input<StringObject>("commonCode")->get();
 
+        // Linked expressions must be registered before finalizeCode emits temporaries.
+        std::string switches;
+        bool mayReceiveShadow = false;
+        for (const std::string input : {"scatterStep", "flatness", "shadowReceiver", "thin",
+                                       "doubleSide", "emission_only", "isHair"}) {
+            const bool receiver = input == "shadowReceiver";
+            std::string expr;
+            if (has_input<ShaderObject>(input)) {
+                if (receiver) mayReceiveShadow = true;
+                auto link = get_input<ShaderObject>(input);
+                const auto type = em.determineType(link.get());
+                expr = em.determineExpr(link.get());
+                if (type == TypeHint.at("float"))
+                    expr += receiver ? " > 0.0" : " > 0.5";
+                else if (type != TypeHint.at("bool"))
+                    throw zeno::Exception(input + " requires a bool or scalar");
+            } else {
+                const bool enabled = has_input2<float>(input)
+                    ? get_input2<float>(input) > (receiver ? 0.f : 0.5f)
+                    : get_input2<bool>(input, false);
+                if (receiver) mayReceiveShadow = enabled;
+                expr = enabled ? "true" : "false";
+            }
+            switches += "bool mat_" + (input == "emission_only" ? "emissionOnly" : input) + " = " + expr + ";\n";
+        }
+
         auto code = em.finalizeCode({
             {1, "mat_base"},
             {3, "mat_basecolor"},
@@ -36,7 +62,6 @@ struct ShaderFinalize : INode {
             {1, "mat_sssScale"},
             {3, "mat_sssColor"},
             {1, "mat_scatterDistance"},
-            {1, "mat_scatterStep"},
 
             {1, "mat_sheen"},
             {1, "mat_sheenTint"},
@@ -58,21 +83,15 @@ struct ShaderFinalize : INode {
             {1, "mat_diffraction"},
             {3, "mat_diffractColor"},
 
-            {1, "mat_flatness"},
-            {1, "mat_shadowReceiver"},
             {1, "mat_shadowTerminatorOffset"},
-            {1, "mat_thin"},
-            {1, "mat_doubleSide"},
             {3, "mat_normal"},
             {1, "mat_displacement"},
             {1, "mat_smoothness"},
             {1, "mat_emissionIntensity"},
             {3, "mat_emission"},
-            {1, "mat_emissionOnly"},
             {3, "mat_reflectance"}, 
             {1, "mat_opacity"},
             {1, "mat_thickness"},
-            {1, "mat_isHair"},
             {1, "mat_HairRough2"},
             {1, "mat_FurCoat"}
         }, {
@@ -91,7 +110,6 @@ struct ShaderFinalize : INode {
             get_input<IObject>("sssScale", std::make_shared<NumericObject>(float(1.0f))),
             get_input<IObject>("sssColor", std::make_shared<NumericObject>(vec3f(1.0f))),
             get_input<IObject>("scatterDistance", std::make_shared<NumericObject>(float(10000))),
-            get_input<IObject>("scatterStep", std::make_shared<NumericObject>(float(0))),
 
             get_input<IObject>("sheen", std::make_shared<NumericObject>(float(0.0f))),
             get_input<IObject>("sheenTint", std::make_shared<NumericObject>(float(0.5f))),
@@ -113,24 +131,19 @@ struct ShaderFinalize : INode {
             get_input<IObject>("diffraction", std::make_shared<NumericObject>(float(0.0f))),
             get_input<IObject>("diffractColor", std::make_shared<NumericObject>(vec3f(0.0f))),
 
-            get_input<IObject>("flatness", std::make_shared<NumericObject>(float(0.0f))),
-            get_input<IObject>("shadowReceiver", std::make_shared<NumericObject>(float(0.0f))),
             get_input<IObject>("shadowTerminatorOffset", std::make_shared<NumericObject>(float(0.0f))), 
-            get_input<IObject>("thin", std::make_shared<NumericObject>(float(0.0f))),
-            get_input<IObject>("doubleSide", std::make_shared<NumericObject>(float(0.0f))),
             get_input<IObject>("normal", std::make_shared<NumericObject>(vec3f(0, 0, 1))),
             get_input<IObject>("displacement", std::make_shared<NumericObject>(float(0.0f))),
             get_input<IObject>("smoothness", std::make_shared<NumericObject>(float(1.0f))),
             get_input<IObject>("emissionIntensity", std::make_shared<NumericObject>(float(1))),
             get_input<IObject>("emission", std::make_shared<NumericObject>(vec3f(0))),
-            get_input<IObject>("emission_only", std::make_shared<NumericObject>(float(0.0f))),
             get_input<IObject>("reflectance", std::make_shared<NumericObject>(vec3f(1))),
             get_input<IObject>("opacity", std::make_shared<NumericObject>(float(0.0))),
             get_input<IObject>("thickness", std::make_shared<NumericObject>(float(0.0f))),
-            get_input<IObject>("isHair", std::make_shared<NumericObject>(float(0.0f))),
             get_input<IObject>("HairRough2", std::make_shared<NumericObject>(float(1.0f))),
             get_input<IObject>("FurCoat", std::make_shared<NumericObject>(float(0.0f)))
         });
+        code += switches;
         auto commonCode = em.getCommonCode();
 
         auto sssRadiusMethod = get_input2<std::string>("sssType");
@@ -140,27 +153,22 @@ struct ShaderFinalize : INode {
             code += "bool sssFxiedRadius = false;\n";
         }
 
-        vec3f mask_value = (vec3f)get_input2<zeno::vec3i>("mask_value") / 255.0f;
-        code += zeno::format("vec3 mask_value = vec3({}, {}, {});\n", mask_value[0], mask_value[1], mask_value[2]);
-
         auto mtl = std::make_shared<MaterialObject>();
         mtl->mtlidkey = get_input2<std::string>("mtlid");
         mtl->frag = std::move(code);
 
         nlohmann::json j;
+        // AOV color is constant per material and independent of the BSDF.
+        const auto mask = get_input2<vec3i>("mask_value", vec3i(0));
+        if (mask[0] || mask[1] || mask[2])
+            j["maskRGB"] = {mask[0], mask[1], mask[2]};
         if (has_input2<float>("opacity")) {
             auto opacity = get_input2<float>("opacity"); // It's actually transparency not opacity
             opacity = max(0.0f, 1.0f - opacity);
             j["opacity"] = opacity;
         }
-        if (has_input2<float>("shadowReceiver")) {
-            auto shadowReceiver = get_input2<float>("shadowReceiver");
-            if (shadowReceiver > 0.0) {
-                j["opacity"] = 2.0f;
-            }
-        } else {
+        if (mayReceiveShadow)
             j["opacity"] = 2.0f;
-        }
         const auto caustic = get_input2<std::string>("caustic:");
         j["causticReceiver"] = caustic == "receiver";
         j["causticCaster"] = caustic == "caster";
@@ -211,7 +219,7 @@ ZENDEFNODE(ShaderFinalize, {
         {"float", "sssScale", "1.0"},
         {"colorvec3f", "sssColor", "1.0,1.0,1.0"},
         {"float", "scatterDistance", "10000"},
-        {"float", "scatterStep", "0"},
+        {"bool", "scatterStep", "0"},
 
         {"float", "sheen", "0.0"},
         {"float", "sheenTint", "0.0"},
@@ -233,21 +241,21 @@ ZENDEFNODE(ShaderFinalize, {
         {"float", "diffraction", "0.0"},
         {"vec3f", "diffractColor", "0.0,0.0,0.0"},
 
-        {"float", "flatness", "0.0"},
-        {"float", "shadowReceiver", "0.0"},
+        {"bool", "flatness", "0"},
+        {"bool", "shadowReceiver", "0"},
         {"float", "shadowTerminatorOffset", "0.0"},
-        {"float", "thin", "0.0"},
-        {"float", "doubleSide", "0.0"},
+        {"bool", "thin", "0"},
+        {"bool", "doubleSide", "0"},
         {"vec3f", "normal", "0,0,1"},
         {"float", "displacement", "0"},
         {"float", "smoothness", "1.0"},
         {"float", "emissionIntensity", "1"},
         {"colorvec3f", "emission", "0,0,0"},
-        {"float", "emission_only", "0"},
+        {"bool", "emission_only", "0"},
         {"vec3f", "reflectance", "1,1,1"},
         {"float", "opacity", "0"},
         {"float", "thickness", "0.0"},
-        {"float", "isHair", "0.0"},
+        {"bool", "isHair", "0"},
         {"float", "HairRough2", "1.0"},
         {"float", "FurCoat", "0.0"},
         {"string", "commonCode"},

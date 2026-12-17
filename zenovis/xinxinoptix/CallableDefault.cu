@@ -37,10 +37,45 @@ __device__ __forceinline__ vec4 parallaxCall(TriangleInput& attrs, cudaTextureOb
                         attrs.isShadowRay, attrs.pOffset, attrs.depth, h, forced_hit);
 }
 
+// The callable returns exactly N floats by value. The hit shader owns the
+// mapping and can consume different return widths in the same hit group.
+#if defined(ZENO_MATERIAL_RESOLVE) || defined(ZENO_MATERIAL_CHANNELS)
+template<unsigned N> struct MaterialChannels {
+    float lane[N];
+
+    template<unsigned M>
+    __forceinline__ __device__ void load(MaterialChannels<M> other) {
+        static_assert(M <= N, "channel buffer too small");
+        #pragma unroll
+        for (unsigned i = 0; i < M; ++i) lane[i] = other.lane[i];
+    }
+
+    __forceinline__ __device__ float get(unsigned word) const {
+        // The host accepts only finite literals. Reserve 16 non-finite bit
+        // patterns for the lane numbers without changing any literal bits.
+        return word >= 0xfffffff0u ? lane[word & 15u] : __uint_as_float(word);
+    }
+};
+#endif
+
+#ifdef ZENO_MATERIAL_RESOLVE
+static __forceinline__ __device__ MatOutput resolveMaterial(HitGroupData* binding, WrapperInput& attrs) {
+#elif defined(ZENO_MATERIAL_CHANNELS)
+#ifdef ZENO_CHANNEL_INPUT
+extern "C" __device__ ZENO_CHANNEL_TYPE __direct_callable__evalmat(ZENO_CHANNEL_INPUT) {
+#else
+extern "C" __device__ ZENO_CHANNEL_TYPE __direct_callable__evalmat(cudaTextureObject_t zenotex[], WrapperInput& attrs) {
+#endif
+#ifndef __FORWARD__
+    return {};
+#endif
+#else
 extern "C" __device__ MatOutput __direct_callable__evalmat(cudaTextureObject_t zenotex[], WrapperInput& attrs) {
+#endif
 
     let uniforms = params.d_uniforms;
     let buffers = params.global_buffers;
+#ifndef ZENO_CHANNEL_INPUT
     /* MODMA */
     auto att_pos = attrs.wldPos + params.cam.eye;
     const float att_waterFoam = attrs.waterFoam;
@@ -76,18 +111,26 @@ extern "C" __device__ MatOutput __direct_callable__evalmat(cudaTextureObject_t z
     auto att_camFront = vec3(params.cam.front);
     auto att_camUp    = vec3(params.cam.up);
     auto att_camRight = vec3(params.cam.right);
+#endif
 
-#ifdef __FORWARD__
+#if defined(__FORWARD__) || defined(ZENO_MATERIAL_RESOLVE)
+#ifdef ZENO_MATERIAL_RESOLVE
+    const unsigned* materialValues = binding->materialValues;
+#elif defined(ZENO_MATERIAL_VALUES)
+    const unsigned* materialValues = *reinterpret_cast<const unsigned* const*>(optixGetSbtDataPointer());
+#endif
     //GENERATED_BEGIN_MARK
 
     //GENERATED_END_MARK
-#else
+#ifdef ZENO_MATERIAL_CHANNELS
+    return ZENO_CHANNEL_RESULT;
+#endif
+#elif !defined(ZENO_MATERIAL_CHANNELS)
 
     float mat_base = 1.0f;
     vec3 mat_basecolor = vec3(1.0f, 1.0f, 1.0f);
     float mat_roughness = 0.5f;
     float mat_metallic = 0.0f;
-    vec3 mat_metalColor = vec3(1.0f,1.0f,1.0f);
     float mat_specular = 0.0f;
     float mat_specularTint = 0.0f;
     float mat_anisotropic = 0.0f;
@@ -98,13 +141,12 @@ extern "C" __device__ MatOutput __direct_callable__evalmat(cudaTextureObject_t z
     float  mat_sssScale = 1.0f;
     vec3  mat_sssColor = vec3(0.0f,0.0f,0.0f);
     float mat_scatterDistance = 0.0f;
-    float mat_scatterStep = 0.0f;
+    bool mat_scatterStep = false;
     
     float mat_sheen = 0.0f;
     float mat_sheenTint = 0.0f;
 
     float mat_clearcoat = 0.0f;
-    vec3 mat_clearcoatColor = vec3(1.0f,1.0f,1.0f);
     float mat_clearcoatRoughness = 0.0f;
     float mat_clearcoatIOR = 1.5f;
     float mat_opacity = 0.0f;
@@ -113,44 +155,36 @@ extern "C" __device__ MatOutput __direct_callable__evalmat(cudaTextureObject_t z
     vec3 mat_transColor = vec3(1.0f,1.0f,1.0f);
     vec3 mat_transTint = vec3(1.0f,1.0f,1.0f);
     float mat_transTintDepth = 0.0f;
-    float mat_transDistance = 0.0f;
-    vec3 mat_transScatterColor = vec3(1.0f,1.0f,1.0f);
     float mat_ior = 1.0f;
 
     float mat_diffraction = 0.0f;
     vec3  mat_diffractColor = vec3(0.0f);
 
-    float mat_flatness = 0.0f;
-    float mat_thin = 0.0f;
-    float mat_doubleSide= 0.0f;
+    bool mat_flatness = false;
+    bool mat_thin = false;
+    bool mat_doubleSide = false;
     float mat_smoothness = 0.0f;
     vec3  mat_normal = vec3(0.0f, 0.0f, 1.0f);
     float mat_emissionIntensity = float(0);
     vec3 mat_emission = vec3(1.0f, 1.0f, 1.0f);
-    float mat_emissionOnly = 0.0f;
-    float mat_displacement = 0.0f;
-    float mat_shadowReceiver = 0.0f;
+    bool mat_emissionOnly = false;
+    bool mat_shadowReceiver = false;
     float mat_shadowTerminatorOffset = 0.0f;
-    float mat_NoL = 1.0f;
-    float mat_LoV = 1.0f;
-    float mat_isHair = 0.0f;
+    bool mat_isHair = false;
     float mat_HairRough2 = 1.0f;
     float mat_FurCoat = 0.0f;
-    float mat_hairAmp = 1.0f;
-    vec3 mat_reflectance = att_reflectance;
     
     bool sssFxiedRadius = false;
-    vec3 mask_value = vec3(0, 0, 0);
     float mat_F0 = 0.04;
 
 #endif // _FALLBACK_
 
-    MatOutput mats;
+#ifndef ZENO_MATERIAL_CHANNELS
+    MatOutput mats{};
     /* MODME */
     mats.basecolor = mat_base * mat_basecolor;
     mats.roughness = clamp(mat_roughness, 0.01, 0.99);
     mats.metallic = clamp(mat_metallic, 0.0f, 1.0f);
-    mats.metalColor = mat_metalColor;
     mats.specular = mat_specular;
     mats.specularTint = mat_specularTint;
     mats.anisotropic = clamp(mat_anisotropic, 0.0f, 1.0f);
@@ -160,13 +194,12 @@ extern "C" __device__ MatOutput __direct_callable__evalmat(cudaTextureObject_t z
     mats.sssColor = clamp(mat_sssColor,vec3(0.01f),vec3(0.99f));
     mats.sssParam = max(mat_sssParam * mat_sssScale, vec3(0.0001f));
     mats.scatterDistance = max(0.0f,mat_scatterDistance);
-    mats.scatterStep = clamp(mat_scatterStep,0.0f,1.0f);
+    mats.scatterStep = mat_scatterStep;
 
     mats.sheen = mat_sheen;
     mats.sheenTint = mat_sheenTint;
 
     mats.clearcoat = max(mat_clearcoat, 0.0f);
-    mats.clearcoatColor = mat_clearcoatColor;
     mats.clearcoatRoughness = clamp(mat_clearcoatRoughness, 0.01, 0.99);
     mats.clearcoatIOR = mat_clearcoatIOR;
     
@@ -174,8 +207,6 @@ extern "C" __device__ MatOutput __direct_callable__evalmat(cudaTextureObject_t z
     mats.transColor = mat_transColor;
     mats.transTint = mat_transTint;
     mats.transTintDepth = max(0.0f,mat_transTintDepth);
-    mats.transDistance = max(mat_transDistance,0.1f);
-    mats.transScatterColor = mat_transScatterColor;
     mats.ior = max(0.0f,mat_ior);
 
     mats.diffraction = clamp(mat_diffraction, 0.0f, 1.0f);
@@ -185,30 +216,27 @@ extern "C" __device__ MatOutput __direct_callable__evalmat(cudaTextureObject_t z
     mats.emission = mat_emissionIntensity * mat_emission;
 
     mats.flatness = mat_flatness;
+    mats.isHair = mat_isHair;
     mats.thin = mat_thin;
-    mats.doubleSide = mat_doubleSide;
+    mats.doubleSide = mats.isHair || mat_doubleSide;
     mats.shadowReceiver = mat_shadowReceiver;
     mats.emissionOnly = mat_emissionOnly;
     mats.shadowTerminatorOffset = mat_shadowTerminatorOffset;
 
     mats.smoothness = mat_smoothness;
     mats.sssFxiedRadius = sssFxiedRadius;
-    mats.mask_value = mask_value;
-    mats.isHair = mat_isHair;
     mats.hair_rough2 = mat_HairRough2;
     mats.m0_rough = 1.0f - mat_FurCoat;
-    mats.hairAmp = 1.0;
     mats.F0 = mat_F0;
-    mats.doubleSide = mats.isHair>0.5?1.0f:mats.doubleSide;
 
     const bool has_nrm = mat_normal != vec3{0,0,1};
-    if (mats.smoothness < 1.0f) {
-        mats.nrm = attrs.interpNorm(mats.smoothness);
+    if (mat_smoothness < 1.0f) {
+        mats.nrm = attrs.interpNorm(mat_smoothness);
     } else {
         mats.nrm = attrs.N;
     }
 
-    if(mats.doubleSide>0.5f || mats.thin>0.5f) {
+    if (mats.doubleSide || mats.thin) {
         mats.nrm = faceforward( mats.nrm, attrs.V, mats.nrm );
     }
 
@@ -229,4 +257,5 @@ if (mats.nrm != n) {
     attrs.T = t;
     mats.nrm = n;
     return mats;
+#endif
 }

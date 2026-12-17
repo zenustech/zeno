@@ -148,8 +148,6 @@ struct RadiancePRD : CommonPRD {
     float        minSpecRough;
 
     float        scatterDistance;
-    float        scatterPDF;
-    float        scatterStep;
 
     float        pixel_area;
     float        textureConeWidth=0.f,textureConeSpread=0.f;

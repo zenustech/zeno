@@ -537,7 +537,7 @@ namespace DisneyBSDF{
         dterm = vec3(0.0f);
         sterm = vec3(0.0f);
         tterm = vec3(0.0f);
-        if(mat.isHair>0.5f)
+        if(mat.isHair)
         {
           vec3 wo_t = normalize(vec3(0.0f,wo.y,wo.z));
           vec3 wi_t = normalize(vec3(0.0f,wi.y,wi.z));
@@ -712,7 +712,8 @@ namespace DisneyBSDF{
     {
         RadiancePRD *prd = getPRD();
         mat.roughness = reflectance==false?max(0.011f, mat.roughness):mat.roughness;
-        mat.clearcoatRoughness  = reflectance==false?max(0.011f, mat.clearcoatRoughness):mat.clearcoatRoughness;
+        const float clearcoatRoughness = reflectance ? float(mat.clearcoatRoughness)
+                                                    : max(0.011f, float(mat.clearcoatRoughness));
         //bool sameside = (dot(wo, N)*dot(wo, N2))>0.0f;
 //        if(reflectance == true)
 //        {
@@ -785,7 +786,7 @@ namespace DisneyBSDF{
         dterm = vec3(0.0f);
         sterm = vec3(0.0f);
         tterm = vec3(0.0f);
-        if(mat.isHair>0.5f)
+        if(mat.isHair)
         {
           vec3 wo_t = normalize(vec3(0.0f,wo.y,wo.z));
           vec3 wi_t = normalize(vec3(0.0f,wi.y,wi.z));
@@ -838,17 +839,17 @@ namespace DisneyBSDF{
           if(ccPr>0.0f){
             vec3 wm = normalize(wi + wo);
             float ax, ay;
-            BRDFBasics::CalculateAnisotropicParams(mat.clearcoatRoughness,0,ax,ay);
+            BRDFBasics::CalculateAnisotropicParams(clearcoatRoughness,0,ax,ay);
             //ior related clearCt
             float F = BRDFBasics::SchlickDielectic(abs(dot(wm, wo)), mat.clearcoatIOR);
 //            vec3 s = mix(vec3(0.04f), vec3(1.0f), F) *
-//                     BRDFBasics::EvalClearcoat(mat.clearcoatRoughness, wo, wi,
+//                     BRDFBasics::EvalClearcoat(clearcoatRoughness, wo, wi,
 //                                               wm, tmpPdf) * clearCtPr;
             vec3 s = BRDFBasics::EvalMicrofacetReflection(ax, ay, wo, wi, wm,
                                           mix(vec3(0.04), vec3(1.0f), F),
                                           tmpPdf) * ccWt;
 
-            tmpPdf *= (mat.clearcoatRoughness<=0.01 && reflectance==false)? 0.0f:1.0f;
+            tmpPdf *= (clearcoatRoughness<=0.01 && reflectance==false)? 0.0f:1.0f;
             sterm = sterm + s;
             f =  f + s;
             fPdf += tmpPdf * ccPr;
@@ -1079,7 +1080,7 @@ namespace DisneyBSDF{
         tbn.m_tangent = T;
         tbn.m_binormal = B;
         prd->fromDiff = false;
-        if(mat.isHair>0.5f){
+        if(mat.isHair){
           prd->fromDiff = true;
           wi = SampleScatterDirection(prd->seed) ;
           vec3 wo_t = normalize(vec3(0.0f,woo.y,woo.z));
@@ -1338,7 +1339,7 @@ namespace DisneyBSDF{
         tbn.m_tangent = T;
         tbn.m_binormal = B;
         prd->fromDiff = false;
-        if(mat.isHair>0.5f){
+        if(mat.isHair){
             prd->hair_depth += 1;
           prd->fromDiff = true;
           //wi = SampleScatterDirection(prd->seed) ;
@@ -1377,7 +1378,7 @@ namespace DisneyBSDF{
         if(r3<p0){
           prd->hit_type = DIFFUSE_HIT;
           isDiff = true;
-          if(mat.thin<0.5 && woo.z<0 && mat.subsurface>0)//inside, scattering, go out for sure
+          if(!mat.thin && woo.z<0 && mat.subsurface>0)//inside, scattering, go out for sure
           {
 //            float minr = min(min(mat.sssParam.x, mat.sssParam.y), mat.sssParam.z);
 //            float c = (log(1.0f/minr) - log(1.0/0.01))/(log(1.0f/0.0001) - log(1.0f/0.01));

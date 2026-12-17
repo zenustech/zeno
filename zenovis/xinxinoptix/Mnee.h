@@ -129,7 +129,7 @@ mnee_setup_manifold_vertex(Hit& hit, const float3& rayDirection, uint32_t seed, 
         const MatOutput material = optixDirectCall<MatOutput, cudaTextureObject_t[], MatInput&>(hit.sbtData->dc_index, hit.sbtData->textures, attrs);
 
         const float glassWeight = (1.0f - saturate(material.metallic)) * saturate(material.specTrans);
-        if (material.thin > 0.5f || material.smoothness < 0.999f || material.roughness > SmoothRoughnessLimit || material.ior <= 1.0001f || glassWeight <= 0.0001f || material.diffraction > 0.0001f)
+        if (material.thin || material.smoothness < 0.999f || material.roughness > SmoothRoughnessLimit || material.ior <= 1.0001f || glassWeight <= 0.0001f || material.diffraction > 0.0001f)
         {
             return false;
         }

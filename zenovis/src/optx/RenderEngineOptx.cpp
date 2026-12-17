@@ -1,3 +1,4 @@
+#include <cstdio>
 #include <tuple>
 #include <unordered_map>
 #ifdef _WIN32
@@ -220,6 +221,36 @@ struct GraphicsManager {
 
             int stamp_base = 0;
             bool dirty = true;
+
+            // Older frame caches embedded the AOV color and stored switches as
+            // floats. Convert those fragments once, before compiling the callable.
+            void upgradeCachedSurface() {
+                const auto mask = shader.rfind("vec3 mask_value = vec3(");
+                if (mask == std::string::npos) return;
+                const auto endMask = shader.find(");", mask);
+                if (endMask == std::string::npos) return;
+                float r, g, b;
+                if (std::sscanf(shader.c_str() + mask, "vec3 mask_value = vec3(%f, %f, %f);",
+                                &r, &g, &b) != 3) return;
+                if (r || g || b) {
+                    auto j = parameters.empty() ? Json::object() : Json::parse(parameters);
+                    j["maskRGB"] = {std::lround(255*r), std::lround(255*g), std::lround(255*b)};
+                    parameters = j.dump();
+                }
+                const auto after = shader.find_first_not_of("\r\n", endMask + 2);
+                shader.erase(mask, after == std::string::npos ? after : after - mask);
+                for (const std::string name : {"scatterStep", "flatness", "shadowReceiver", "thin",
+                                               "doubleSide", "emissionOnly", "isHair"}) {
+                    const auto start = shader.find("float mat_" + name + " = ");
+                    if (start == std::string::npos) continue;
+                    const auto end = shader.find(';', start);
+                    if (end == std::string::npos) continue;
+                    shader.insert(end, name == "shadowReceiver" ? " > 0.0" : " > 0.5");
+                    // Deduce bool from the comparison. Only newly generated
+                    // "bool mat_" outputs use the editable parameter layout.
+                    shader.replace(start, 5, "auto");
+                }
+            }
         };
 
         struct DetPrimitive {
@@ -930,6 +961,7 @@ struct GraphicsManager {
                 detm.extensions = mtl->extensions;
                 detm.mtlidkey = mtl->mtlidkey;
                 detm.parameters = mtl->parameters;
+                detm.upgradeCachedSurface();
                 detm.stamp_base = stamp_base;
                 detm.dirty = dirty;
                 

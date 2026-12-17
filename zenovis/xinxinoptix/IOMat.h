@@ -6,66 +6,76 @@
 #include <optix_device.h>
 #include <zeno/types/AlternativeAttribute.h>
 
+// Keep the callable return value compact without changing arithmetic in the BSDF.
+// CUDA half and half3 operators would also evaluate expressions at half precision.
 struct MatOutput {
-    vec3 basecolor;
+    struct Scalar {
+        __half value;
+        __forceinline__ __device__ Scalar& operator=(float v) {
+            value = __float2half_rn(v);
+            return *this;
+        }
+        __forceinline__ __device__ operator float() const { return __half2float(value); }
+    };
+
+    struct Color {
+        Scalar x, y, z;
+        __forceinline__ __device__ Color& operator=(vec3 v) {
+            x = v.x;
+            y = v.y;
+            z = v.z;
+            return *this;
+        }
+        __forceinline__ __device__ operator vec3() const { return vec3(x, y, z); }
+    };
+
+    // Keep path selection, distance, normal and HDR emission in full precision.
     float roughness;
     float opacity;
-    float thin;
-    float flatness;
-    float doubleSide;
-    float anisotropic;
-    float anisoRotation;
     float ior;
-    vec3 reflectance;
-
-    float metallic;
-    vec3 metalColor;
-
-    float specular;
-    float specularTint;
-    float sheen;
-    float sheenTint;
-
-    float clearcoat;
-    vec3 clearcoatColor;
-    float clearcoatRoughness;
     float clearcoatIOR;
-
     float specTrans;
-    float F0;
-    vec3 transColor;
-    vec3 transTint;
     float transTintDepth;
-    float transDistance;
-    vec3 transScatterColor;
-
-    float diffraction;
-    vec3  diffractColor;
-
-    float subsurface;
-    vec3  sssColor;
-    vec3  sssParam;
-    bool sssFxiedRadius;
+    vec3 sssParam;
     float scatterDistance;
-    float scatterStep;
-    float smoothness;
-    float displacement;
-    float shadowReceiver;
     float shadowTerminatorOffset;
-    float emissionOnly;
-    float isHair;
-    float hair_rough2;
-    float m0_rough;
-    float hairAmp;
-    vec3  mask_value;
-
     vec3 nrm;
     vec3 emission;
-    // Imported glTF supports a colored dielectric F0 independently of metal
-    // base color. Legacy node materials keep their existing BSDF parameters.
-    vec3 specularColor=vec3(1.f);
-    bool importedFresnel=false;
-};
+
+    Color basecolor;
+    Scalar anisotropic;
+    Scalar anisoRotation;
+    Scalar metallic;
+    Scalar specular;
+    Scalar specularTint;
+    Scalar sheen;
+    Scalar sheenTint;
+    Scalar clearcoat;
+    Scalar clearcoatRoughness;
+    Scalar F0;
+    Color transColor;
+    Color transTint;
+    Scalar diffraction;
+    Color diffractColor;
+    Scalar subsurface;
+    Color sssColor;
+    Scalar smoothness;
+    Scalar hair_rough2;
+    Scalar m0_rough;
+    // Imported glTF has a colored dielectric F0 independent of the base color.
+    Color specularColor{{1.f}, {1.f}, {1.f}};
+
+    bool sssFxiedRadius : 1;
+    bool importedFresnel : 1;
+    bool flatness : 1;
+    bool shadowReceiver : 1;
+    bool emissionOnly : 1;
+    bool isHair : 1;
+    bool scatterStep : 1;
+    bool doubleSide : 1;
+    bool thin : 1;
+    };
+static_assert(sizeof(MatOutput) == 136, "Material callable return layout");
 
 __forceinline__ float3 transformPoint(float3 p, const float4* matrix) {
     const auto& m0 = *(matrix+0);

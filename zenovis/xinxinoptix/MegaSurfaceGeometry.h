@@ -133,15 +133,14 @@ __forceinline__ __device__ MatOutput evaluate(const MatInput &attrs,
   out.importedFresnel = true;
   out.clearcoatIOR = 1.5f;
   out.specTrans = m.transmission;
-  out.thin = m.transmission > 0.f ? 1.f : 0.f;
-  out.transDistance = out.transTintDepth = 1.f;
+  out.thin = m.transmission > 0.f;
+  out.transTintDepth = 1.f;
   out.opacity =
       1 - fminf(fmaxf(m.opacity * (wavefront ? 1.f : base.w), 0.f), 1.f);
   out.nrm = attrs.N;
-  out.doubleSide = 1;
+  out.doubleSide = true;
   out.smoothness = 1;
-  out.metalColor = out.transColor = out.transTint = vec3(1);
-  out.reflectance = attrs.reflectance;
+  out.transColor = out.transTint = vec3(1);
   if (hasTexture(m.normalMap)) {
     const auto map = 2.f * make_float3(sample(m.normalMap,zeno_cluster_device::Normal)) - 1.f;
     auto T = static_cast<float3>(attrs.T), N = static_cast<float3>(attrs.N);

@@ -92,6 +92,8 @@ enum ShaderCompileFeature : unsigned int {
     ShaderFeatureCaustics = 2u,
     ShaderFeatureLocalLights = 4u,
     ShaderFeatureHorizontalWater = 8u,
+    ShaderFeatureMaterialChannels = 16u,
+    ShaderFeatureReducedBsdf = 32u,
     ShaderFeaturesAll = ShaderFeatureSharc | ShaderFeatureCaustics | ShaderFeatureLocalLights | ShaderFeatureHorizontalWater
 };
 ////these are all material independent stuffs;
@@ -1786,6 +1788,8 @@ struct OptixShaderCore {
     raii<OptixProgramGroup>   m_occlusion_hit_group {};
 
     const char* _source;
+    // Shared final material assignments, independent of graph math and values.
+    std::string materialLayout;
 
     std::string _hittingEntry;
     std::string _shadingEntry;
@@ -1825,7 +1829,16 @@ struct OptixShaderCore {
         std::string tmp_name = "MatShader.cu";
         tmp_name = "$" + std::to_string(idx) + tmp_name;
 
-        if(createModule(module.reset(), context, _source, tmp_name.c_str(), macro_list, _c_group, nullptr, features))
+        std::string combined;
+        if (!materialLayout.empty()) {
+            combined = "#define ZENO_MATERIAL_RESOLVE 1\n";
+            combined += sutil::lookupIncFile("CallableDefault.cu");
+            combined.insert(combined.find("//GENERATED_END_MARK"), materialLayout);
+            combined += "\n";
+            combined += _source;
+        }
+        const char* source = combined.empty() ? _source : combined.c_str();
+        if (createModule(module.reset(), context, source, tmp_name.c_str(), macro_list, _c_group, nullptr, features))
         {
             // std::cout<<"module created"<<std::endl;
 
@@ -1920,6 +1933,10 @@ struct OptixShaderWrapper
     bool dirty = true;
     std::shared_ptr<OptixShaderCore> core{};
 
+    std::vector<unsigned> materialValues;
+    size_t uniformOffset = 0;
+    enum class BindingUpdate { None, Values, Full };
+    BindingUpdate bindingUpdate = BindingUpdate::Full;
     std::string                       callable_src {};
     std::shared_ptr<CallableProgram>  callable_prg {};
 

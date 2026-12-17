@@ -295,4 +295,6 @@ struct HitGroupData
     unsigned long long vdb_grids[8];
     float vdb_max_v[8];
     bool shadowClosestHit=false;
+    uchar3 maskRGB{};
+    const unsigned* materialValues = nullptr;
 };

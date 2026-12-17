@@ -139,15 +139,16 @@ __forceinline__ __device__ float3 tangent(const void* vertex,VertexNormalEncodin
 }
 __forceinline__ __device__ MatOutput evaluate(MatInput& attrs,float footprint,bool* textureMissing=nullptr,float normalOrientation=1.f) {
     MatOutput out{};
-    out.basecolor=vec3(.5f);out.roughness=.7f;out.ior=1.5f;out.F0=.04f;out.doubleSide=1;out.smoothness=1;
-    out.nrm=attrs.N;out.metalColor=vec3(1.f);out.transColor=vec3(1.f);out.transTint=vec3(1.f);out.reflectance=attrs.reflectance;
+    out.basecolor=vec3(.5f);out.roughness=.7f;out.ior=1.5f;out.F0=.04f;out.doubleSide=true;out.smoothness=1;
+    out.nrm=attrs.N;out.transColor=vec3(1.f);out.transTint=vec3(1.f);
     Surface s{};s.textureMissing=textureMissing;
     if(!surface(s,footprint,params.cluster_materials.reuseTriangleVertices?attrs.vertices:nullptr))return out;
     const auto& m=*s.material;
     if(!doubleSided(m)&&optixIsBackFaceHit()){out.opacity=1.f;return out;}
     const auto base=sample(s,BaseColor);
-    out.basecolor=vec3(base.x,base.y,base.z)*vec3(m.baseColor[0],m.baseColor[1],m.baseColor[2]);
-    out.opacity=1-alpha(s,base);out.doubleSide=doubleSided(m)?1.f:0.f;
+    const auto baseColor=vec3(base.x,base.y,base.z)*vec3(m.baseColor[0],m.baseColor[1],m.baseColor[2]);
+    out.basecolor=baseColor;
+    out.opacity=1-alpha(s,base);out.doubleSide=doubleSided(m);
     if(out.opacity>=1.f)return out;
     const auto mr=sample(s,MetallicRoughness),spec=sample(s,Specular);
     out.metallic=fminf(fmaxf(m.metallic*mr.z,0.f),1.f);out.roughness=fminf(fmaxf(m.roughness*mr.y,0.f),1.f);
@@ -156,11 +157,11 @@ __forceinline__ __device__ MatOutput evaluate(MatInput& attrs,float footprint,bo
     out.specularColor=vec3(m.specularColor[0]*specColor.x,m.specularColor[1]*specColor.y,m.specularColor[2]*specColor.z);
     out.importedFresnel=true;
     out.ior=m.ior;out.F0=pbrt::Sqr((m.ior-1.f)/(m.ior+1.f));
-    out.specTrans=m.transmission*sample(s,Transmission).x;out.thin=out.specTrans>0?1.f:0.f;
+    out.specTrans=m.transmission*sample(s,Transmission).x;out.thin=out.specTrans>0.f;
     out.transColor=out.basecolor;out.transTint=out.basecolor;
     const auto emission=sample(s,Emissive);
     out.emission=vec3(emission.x,emission.y,emission.z)*vec3(m.emission[0],m.emission[1],m.emission[2]);
-    if(m.flags&Unlit){out.emission+=out.basecolor;out.emissionOnly=1.f;}
+    if(m.flags&Unlit){out.emission+=baseColor;out.emissionOnly=true;}
     if(m.textures[Normal].id>=0) {
         const auto& binding=m.textures[Normal];
         const auto uv0=uvTransform(binding,make_float2(cornerUV(s,0,0),cornerUV(s,0,1)));

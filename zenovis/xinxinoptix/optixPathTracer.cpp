@@ -8,6 +8,7 @@
 #include <zenovis/CameraSession.h>
 
 #include <memory>
+#include "SurfaceMaterialProgram.h"
 #include <optix.h>
 #include <optix_stubs.h>
 #include <optix_function_table_definition.h>
@@ -133,13 +134,11 @@ struct Record
     T data;
 };
 
-struct EmptyData {};
-
 typedef Record<RayGenData>   RayGenRecord;
 typedef Record<MissData>     MissRecord;
 
 typedef Record<HitGroupData> HitGroupRecord;
-typedef Record<EmptyData>   CallablesRecord;
+typedef Record<const unsigned*> CallablesRecord;
 
 std::optional<sutil::CUDAOutputBuffer<uchar4>> output_buffer_o;
 std::optional<sutil::CUDAOutputBuffer<uchar4>> dlss_output_buffer_o;
@@ -737,6 +736,34 @@ void updateRootIAS()
     state.params.maxInstanceID = MAX_INSTANCE_ID;
 }
 
+// An edit with stable bindings needs only its numeric data. Avoid repacking
+// headers or copying unrelated materials.
+static bool uploadMaterialEdits(const OptixShaderBindingTable& sbt)
+{
+    using Change = OptixUtil::OptixShaderWrapper::BindingUpdate;
+    auto& shaders = OptixUtil::rtMaterialShaders;
+    if (!sbt.callablesRecordBase || sbt.callablesRecordCount != shaders.size() ||
+        sbt.callablesRecordBase != static_cast<CUdeviceptr>(OptixUtil::d_callable_records)) return false;
+    bool changed = false;
+    for (const auto& shader : shaders) {
+        if (shader.bindingUpdate == Change::Full) return false;
+        changed |= shader.bindingUpdate == Change::Values;
+    }
+    if (!changed) return false;
+
+    auto dest = sbt.callablesRecordBase + sizeof(CallablesRecord) * shaders.size();
+    for (auto& shader : shaders) {
+        const size_t bytes = shader.materialValues.size() * sizeof(unsigned);
+        if (shader.bindingUpdate == Change::Values) {
+            CUDA_CHECK(cudaMemcpy(reinterpret_cast<void*>(dest), shader.materialValues.data(),
+                                  bytes, cudaMemcpyHostToDevice));
+            shader.bindingUpdate = Change::None;
+        }
+        dest += bytes;
+    }
+    return true;
+}
+
 static void createSBT( PathTracerState& state, bool raygen=false)
 {
     raii<CUdeviceptr>  &d_raygen_record = OptixUtil::d_raygen_record;
@@ -805,6 +832,17 @@ static void createSBT( PathTracerState& state, bool raygen=false)
     std::vector<HitGroupRecord> hitgroup_records(hitgroup_record_count);
     std::vector<CallablesRecord> callable_records(shader_count);
 
+    // Store a single contiguous parameter block after the callable records.
+    // Its lifetime is the SBT's. Both hit records and the callable point to it.
+    auto& deviceCallables = OptixUtil::d_callable_records;
+    const size_t recordsBytes = sizeof(CallablesRecord) * shader_count;
+    std::vector<unsigned> values;
+    for (const auto& shader : OptixUtil::rtMaterialShaders)
+        values.insert(values.end(), shader.materialValues.begin(), shader.materialValues.end());
+    deviceCallables.resize(recordsBytes + values.size() * sizeof(unsigned));
+    const CUdeviceptr valuesBase = static_cast<CUdeviceptr>(deviceCallables) + recordsBytes;
+    size_t valueOffset = 0;
+
     for( int j = 0; j < shader_count; ++j ) {
 
         auto& shader_ref = OptixUtil::rtMaterialShaders[j];
@@ -824,6 +862,12 @@ static void createSBT( PathTracerState& state, bool raygen=false)
                 } else {
                     rec.data.opacity = FLT_MAX;
                 }
+                if (json.contains("maskRGB")) {
+                    const auto& rgb = json.at("maskRGB");
+                    rec.data.maskRGB = make_uchar3(std::clamp(rgb.at(0).get<int>(), 0, 255),
+                                                   std::clamp(rgb.at(1).get<int>(), 0, 255),
+                                                   std::clamp(rgb.at(2).get<int>(), 0, 255));
+                }
                 rec.data.causticReceiver = json.value("causticReceiver", false);
                 rec.data.causticCaster = json.value("causticCaster", false);
                 rec.data.shadowClosestHit = json.value("shadowClosestHit",false);
@@ -839,6 +883,12 @@ static void createSBT( PathTracerState& state, bool raygen=false)
                 rec.data.opacity = FLT_MAX;
             }
 
+            if (!shader_ref.materialValues.empty()) {
+                auto* block = reinterpret_cast<const unsigned*>(valuesBase) + valueOffset;
+                callable_records[j].data = block;
+                rec.data.materialValues = block + shader_ref.uniformOffset;
+                valueOffset += shader_ref.materialValues.size();
+            }
             hitgroup_records[sbt_idx] = rec;
 
             for(int t=0;t<32;t++)
@@ -911,17 +961,17 @@ static void createSBT( PathTracerState& state, bool raygen=false)
     state.sbt.hitgroupRecordCount         = hitgroup_records.size();
 
     {
-        raii<CUdeviceptr>& d_callable_records = OptixUtil::d_callable_records;
-        size_t      sizeof_callable_record = sizeof( CallablesRecord );
+        CUDA_CHECK(cudaMemcpy(reinterpret_cast<void*>(static_cast<CUdeviceptr>(deviceCallables)),
+                              callable_records.data(), recordsBytes, cudaMemcpyHostToDevice));
+        if (!values.empty())
+            CUDA_CHECK(cudaMemcpy(reinterpret_cast<void*>(valuesBase), values.data(),
+                                  values.size() * sizeof(unsigned), cudaMemcpyHostToDevice));
 
-        d_callable_records.resize( sizeof_callable_record * shader_count );
-
-        CUDA_CHECK( cudaMemcpy( reinterpret_cast<void*>( (CUdeviceptr)d_callable_records ), callable_records.data(),
-                                sizeof_callable_record * shader_count, cudaMemcpyHostToDevice ) );
-
-        state.sbt.callablesRecordBase          = d_callable_records;
+        for (auto& shader : OptixUtil::rtMaterialShaders)
+            shader.bindingUpdate = OptixUtil::OptixShaderWrapper::BindingUpdate::None;
+        state.sbt.callablesRecordBase          = deviceCallables;
+        state.sbt.callablesRecordStrideInBytes = sizeof(CallablesRecord);
         state.sbt.callablesRecordCount         = shader_count;
-        state.sbt.callablesRecordStrideInBytes = static_cast<unsigned int>( sizeof_callable_record );
     }
 
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
@@ -1763,12 +1813,15 @@ static ShaderCoreKey shaderCoreKey(std::string filename, ShaderMark mark,
     return {std::move(base), features};
 }
 inline std::map<ShaderCoreKey, std::shared_ptr<OptixUtil::OptixShaderCore>> shaderCoreLUT {};
+// The render thread fixes the callable interface when a hit variant is built.
+inline std::map<ShaderCoreKey, surface::ChannelGroup> compiledChannelGroups;
 inline std::mutex shaderCoreLUTMutex;
 
 inline void clearShaderCoreLUT()
 {
     std::lock_guard<std::mutex> lock(shaderCoreLUTMutex);
     shaderCoreLUT.clear();
+    compiledChannelGroups.clear();
 }
 
 inline void storeShaderCore(ShaderCoreKey key, std::shared_ptr<OptixUtil::OptixShaderCore> shaderCore)
@@ -1784,7 +1837,12 @@ inline std::shared_ptr<OptixUtil::OptixShaderCore> findShaderCore(const ShaderCo
     return it == shaderCoreLUT.end() ? nullptr : it->second;
 }
 
-void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders, 
+static bool usesFallbackCallable(const std::string& id)
+{
+    return id.empty() || id == "Light" || id == zeno::cluster::MaterialShaderName;
+}
+
+void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
                    bool requireTriangObj, bool requireTriangLight, 
                    bool requireSphereObj, bool requireSphereLight, 
                    bool requireVolumeObj, uint usesCurveTypeFlags, bool refresh)
@@ -1795,6 +1853,29 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
 
     OptixUtil::resetShaderModuleBuildStats();
 
+    std::vector<surface::Program> programs(shaders.size());
+    // All graphs for a geometry decoder share the same hit shader. The
+    // material block identifies the return width and the channel destinations.
+    std::map<ShaderCoreBaseKey, surface::ChannelGroup> channelGroups;
+    std::map<ShaderCoreBaseKey, const surface::Program*> selected;
+    for (size_t i = 0; i < shaders.size(); ++i) {
+        auto& shader = *shaders[i];
+        if (shader.filename != "DeflMatShader.cu" || usesFallbackCallable(shader.matid) ||
+            !globalShaderBufferGroup.code(shader.callable).empty()) continue;
+        auto& program = programs[i];
+        program = surface::prepare(shader.callable);
+        // MNEE evaluates caster materials directly, using the full callable ABI.
+        if (program.layout.empty() || (shader.mark != ShaderMark::Mesh && shader.mark != ShaderMark::Sphere) ||
+            (shader.megaGeometry != MegaGeometryKind::None && shader.megaGeometry != MegaGeometryKind::Water) ||
+            (!shader.parameters.empty() &&
+             nlohmann::json::parse(shader.parameters).value("causticCaster", false))) {
+            program.layout.clear();
+            program.reduced.clear();
+            continue;
+        }
+        const ShaderCoreBaseKey key{shader.filename, shader.mark, shader.megaGeometry};
+        channelGroups[key].include(program);
+    }
     const bool sharcSupport = shaderSharcSupport();
     compiledShaderSharcSupport = sharcSupport;
     const bool horizontalWater = usesHorizontalWater();
@@ -1891,18 +1972,58 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     }
 #endif
 
-    if (requireSphereObj && (refresh || !findShaderCore(shaderCoreKey("DeflMatShader.cu", ShaderMark::Sphere)))) {
-
-        OptixUtil::_compile_group.run([&] () {
-            auto shader_string = sutil::lookupIncFile("DeflMatShader.cu");
-            auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
-            shaderCore->moduleIS = &OptixUtil::sphere_ism;
-
-            std::vector<std::string> macros = {"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=1"};
-            shaderCore->loadProgram(1, macros, nullptr, shaderCoreKey("DeflMatShader.cu", ShaderMark::Sphere).second);
-            storeShaderCore(shaderCoreKey("DeflMatShader.cu", ShaderMark::Sphere), shaderCore);
-        });
+    // RunMaterial keeps the hit program and other materials intact. An edit
+    // outside its signature uses the full callable until the next full build.
+    for (size_t i = 0; i < shaders.size(); ++i) {
+        auto& program = programs[i];
+        if (program.layout.empty()) continue;
+        const auto& shader = *shaders[i];
+        const auto key = shaderCoreKey(shader.filename, shader.mark, shader.megaGeometry);
+        const auto& group = compiledChannelGroups.try_emplace(key, channelGroups.at(key.first)).first->second;
+        if (!group.accepts(program)) {
+            program.layout.clear();
+            program.reduced.clear();
+            continue;
+        }
+        surface::bindChannels(program, group);
+        auto& best = selected[key.first];
+        if (!best || (program.layout == best->layout && !program.reduced.empty())) best = &program;
     }
+
+    // All layouts of a decoder share the exact same geometry/intersection
+    // settings. Keep the full callable available for larger or edited graphs.
+    auto queueSurface = [&](ShaderCoreKey key, unsigned index, std::vector<std::string> macros) {
+        if (!refresh && findShaderCore(key)) return;
+        auto enqueue = [&](unsigned feature, std::string layout) {
+            auto variant = key;
+            variant.second |= feature;
+            OptixUtil::_compile_group.run([variant, index, macros, opaqueShadowProgram, layout = std::move(layout)] {
+                auto core = std::make_shared<OptixUtil::OptixShaderCore>(
+                    sutil::lookupIncFile("DeflMatShader.cu"), "__closesthit__radiance", "__anyhit__shadow_cutout");
+                const auto kind = std::get<2>(variant.first);
+                if (std::get<1>(variant.first) == ShaderMark::Sphere)
+                    core->moduleIS = &OptixUtil::sphere_ism;
+                core->opaqueOcclusionClosestHit = kind == MegaGeometryKind::Indexed && opaqueShadowProgram;
+                core->materialOcclusionClosestHit = kind == MegaGeometryKind::Surface;
+                core->materialLayout = layout;
+                if (!core->loadProgram(index, macros, nullptr, variant.second)) {
+                    if (layout.empty()) throw std::runtime_error("Surface hit program failed to compile");
+                    core->materialLayout.clear();
+                }
+                storeShaderCore(variant, core);
+            });
+        };
+        enqueue(0, {});
+        const auto it = selected.find(key.first);
+        if (it == selected.end()) return;
+        const auto& program = *it->second;
+        enqueue(OptixUtil::ShaderFeatureMaterialChannels, program.layout);
+        if (!program.reduced.empty())
+            enqueue(OptixUtil::ShaderFeatureReducedBsdf, program.reduced);
+    };
+    if (requireSphereObj)
+        queueSurface(shaderCoreKey("DeflMatShader.cu", ShaderMark::Sphere), 1,
+                     {"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=1"});
 
     if (requireVolumeObj && (refresh || !findShaderCore(shaderCoreKey("volume.cu", ShaderMark::Volume)))) {
 
@@ -1961,22 +2082,13 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     };
     for (const auto variant : variants) {
         if (variant.kind == MegaGeometryKind::None && !requireTriangObj) continue;
-        const auto key = shaderCoreKey("DeflMatShader.cu", ShaderMark::Mesh, variant.kind);
-        if (!selectedShaderFeatures.count(key.first) || (!refresh && findShaderCore(key))) continue;
-        OptixUtil::_compile_group.run([key, variant, opaqueShadowProgram] {
-            auto core = std::make_shared<OptixUtil::OptixShaderCore>(
-                sutil::lookupIncFile("DeflMatShader.cu"), "__closesthit__radiance", "__anyhit__shadow_cutout");
-            core->opaqueOcclusionClosestHit = variant.kind == MegaGeometryKind::Indexed && opaqueShadowProgram;
-            core->materialOcclusionClosestHit = variant.kind == MegaGeometryKind::Surface;
-            std::vector<std::string> macros{"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=0"};
-            if (variant.define) macros.emplace_back(variant.define);
-            if (variant.kind == MegaGeometryKind::Water && !(key.second & OptixUtil::ShaderFeatureHorizontalWater))
-                macros.emplace_back("--define-macro=ZENO_WATER_HEIGHT_ONLY=1");
-            if (!core->loadProgram(variant.moduleIndex, macros, nullptr, key.second))
-                throw std::runtime_error("Triangle hit program failed to compile for module " +
-                                         std::to_string(variant.moduleIndex));
-            storeShaderCore(key, core);
-        });
+        auto key = shaderCoreKey("DeflMatShader.cu", ShaderMark::Mesh, variant.kind);
+        if (!selectedShaderFeatures.count(key.first)) continue;
+        std::vector<std::string> macros{"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=0"};
+        if (variant.define) macros.emplace_back(variant.define);
+        if (variant.kind == MegaGeometryKind::Water && !(key.second & OptixUtil::ShaderFeatureHorizontalWater))
+            macros.emplace_back("--define-macro=ZENO_WATER_HEIGHT_ONLY=1");
+        queueSurface(key, variant.moduleIndex, std::move(macros));
     }
     if (requireTriangLight && (refresh || !findShaderCore(shaderCoreKey("Light.cu", ShaderMark::Mesh)))) {
         OptixUtil::_compile_group.run([&] () {
@@ -2015,21 +2127,41 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         });
     }
 
-    // Incremental updates compare against the selected hit core. On a full
-    // refresh every material needs a binding, so compile its callable while
-    // the hit programs are still in flight and bind the core after the join.
-    if (!refresh) OptixUtil::_compile_group.wait();
+    // The two compact variants have identical call signatures. Check the
+    // complete layout before binding either one during incremental edits.
     const auto coreFor = [&](size_t i) {
         const auto& shader = *shaders[i];
-        return findShaderCore(shaderCoreKey(shader.filename, shader.mark, shader.megaGeometry));
+        auto key = shaderCoreKey(shader.filename, shader.mark, shader.megaGeometry);
+        if (!programs[i].layout.empty() && !programs[i].reduced.empty()) {
+            auto reduced = key;
+            reduced.second |= OptixUtil::ShaderFeatureReducedBsdf;
+            auto core = findShaderCore(reduced);
+            if (core && core->materialLayout == programs[i].reduced) return core;
+        }
+        if (!programs[i].layout.empty()) {
+            auto compact = key;
+            compact.second |= OptixUtil::ShaderFeatureMaterialChannels;
+            auto core = findShaderCore(compact);
+            if (core && core->materialLayout == programs[i].layout) return core;
+        }
+        return findShaderCore(key);
     };
+    if (!refresh) OptixUtil::_compile_group.wait();
     for (size_t i = 0; i < shaders.size(); ++i) {
         const bool shader_source_dirty = shaders[i]->dirty;
         const auto shaderCore = refresh ? nullptr : coreFor(i);
         const auto& current = OptixUtil::rtMaterialShaders[i];
         if (!refresh && !current.dirty && !shader_source_dirty && current.core == shaderCore) continue;
-        OptixUtil::_compile_group.run([&shaders, i, shader_source_dirty, shaderCore, refresh] {
-            auto& callable_string = shaders[i]->callable;
+        // Match the callable ABI to the selected hit program, also during a
+        // full refresh when hit and callable compilation run concurrently.
+        const auto& shader = *shaders[i];
+        const auto base = ShaderCoreBaseKey{shader.filename, shader.mark, shader.megaGeometry};
+        const bool compact = !programs[i].layout.empty() && (refresh
+            ? selected.at(base)->layout == programs[i].layout : shaderCore && !shaderCore->materialLayout.empty());
+        OptixUtil::_compile_group.run([&shaders, i, shader_source_dirty, shaderCore, refresh, &programs, compact] {
+            auto& program = programs[i];
+            if (compact) program.source.insert(0, program.channels);
+            auto& callable_string = program.source.empty() ? shaders[i]->callable : program.source;
 
             auto& rtShader = OptixUtil::rtMaterialShaders[i];
 
@@ -2056,6 +2188,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             }
 
             const auto& texs = shaders[i]->texs;
+            const bool sameBindings = texs.empty() && rtShader.texs.empty() &&
+                shaders[i]->vdb_keys.empty() && rtShader.vbds.empty() && rtShader.parameters == parameters;
             auto& _texs = rtShader.texs;
             _texs.resize(texs.size(), {});
             for(int j=0; j<texs.size(); j++) {
@@ -2075,19 +2209,35 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             // A cached variant still changes the linked program set. Its SBT
             // headers cannot be used with a pipeline linked to the previous core.
             if (core_changed) OptixUtil::markPipelineProgramGroupsDirty();
-            const bool program_changed = core_changed || rtShader.macros != macro || rtShader.callable_src != shaders[i]->callable;
+            const bool program_changed = core_changed || rtShader.macros != macro || rtShader.callable_src != callable_string;
 
             const bool density_inputs_changed = rtShader.density_signature != density_signature || density_vdb_refs_changed;
 
             if (!refresh) rtShader.core = shaderCore;
-            rtShader.callable_src = shaders[i]->callable;
+            using Change = OptixUtil::OptixShaderWrapper::BindingUpdate;
+            const size_t newSize = program.values.size() + (compact ? program.uniforms.size() : 0);
+            const bool onlyValues = rtShader.bindingUpdate != Change::Full && sameBindings &&
+                !program_changed && !rtShader.dirty && rtShader.callable_prg && newSize &&
+                rtShader.materialValues.size() == newSize &&
+                rtShader.uniformOffset == (compact ? program.values.size() : 0);
+            rtShader.bindingUpdate = onlyValues ? Change::Values : Change::Full;
+            rtShader.materialValues = std::move(program.values);
+            rtShader.uniformOffset = 0;
+            if (compact) {
+                rtShader.uniformOffset = rtShader.materialValues.size();
+                rtShader.materialValues.insert(rtShader.materialValues.end(),
+                                            program.uniforms.begin(), program.uniforms.end());
+            }
+            rtShader.callable_src = callable_string;
             rtShader.macros = std::move(macro);
             rtShader.parameters = std::move(parameters);
             rtShader.density_signature = std::move(density_signature);
             rtShader.density_vdb_primary_slot = density_vdb_refs.primary_slot;
             rtShader.density_vdb_referenced_slots = std::move(density_vdb_refs.referenced_slots);
 
-            rtShader.dirty = rtShader.dirty || shader_source_dirty || program_changed;
+            // Parameter-only RunMaterial changes reuse the linked program.
+            const bool needsReload = shader_source_dirty && (rtShader.materialValues.empty() || !rtShader.callable_prg);
+            rtShader.dirty = rtShader.dirty || program_changed || needsReload;
             if (ShaderMark::Volume == shaders[i]->mark) {
                 rtShader.force_density_bake = rtShader.force_density_bake || density_inputs_changed;
             } else {
@@ -2097,8 +2247,13 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             if (refresh || rtShader.dirty) {
                 const auto& id = shaders[i]->matid;
                 // CLAS evaluates imported materials inline and shares the default callable.
-                const bool fallback = id.empty() || id == "Light" || id == zeno::cluster::MaterialShaderName;
+                const bool fallback = usesFallbackCallable(id);
                 if (!rtShader.loadProgram(uint32_t(i), fallback)) {
+                    // Retry the original graph ABI after the hit modules join.
+                    if (compact) {
+                        program.retryFull = true;
+                        return;
+                    }
                     std::cout << "shader compiling failed, using fallback shader instead" << std::endl;
                     if (!rtShader.loadProgram(uint32_t(i), true))
                         throw std::runtime_error("Fallback material failed to compile");
@@ -2121,7 +2276,21 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     }
     OptixUtil::_compile_group.wait();
     for (size_t i = 0; i < shaders.size(); ++i) {
-        if (refresh) OptixUtil::rtMaterialShaders[i].core = coreFor(i);
+        auto& binding = OptixUtil::rtMaterialShaders[i];
+        if (refresh) binding.core = coreFor(i);
+        // Never mix ABIs when either half of a compact program was rejected.
+        if (programs[i].retryFull || (binding.uniformOffset && binding.core && binding.core->materialLayout.empty())) {
+            const auto& shader = *shaders[i];
+            binding.core = findShaderCore(shaderCoreKey(shader.filename, shader.mark, shader.megaGeometry));
+            binding.materialValues.resize(binding.uniformOffset);
+            binding.uniformOffset = 0;
+            binding.callable_src.erase(0, programs[i].channels.size());
+            binding.bindingUpdate = OptixUtil::OptixShaderWrapper::BindingUpdate::Full;
+            OptixUtil::markPipelineProgramGroupsDirty();
+            if (!binding.loadProgram(uint32_t(i), false) && !binding.loadProgram(uint32_t(i), true))
+                throw std::runtime_error("Surface callable fallback failed");
+            binding.dirty = false;
+        }
         shaders[i]->dirty = false;
     }
 
@@ -2226,7 +2395,7 @@ void configPipeline(bool shaderDirty, bool pipelineDirty) {
 
     if (shaderDirty) {
         timer.tick();
-        createSBT( state );
+        if (pipelineDirty || !uploadMaterialEdits(state.sbt)) createSBT( state );
         timer.tock("SBT created \n");
     }
 
