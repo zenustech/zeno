@@ -96,28 +96,54 @@ struct MakeWaterSurface : INode {
     }
 };
 ZENDEFNODE(MakeWaterSurface,{
-    {{"vec3f","center","0,0,0"},{"vec2f","size","10,10"},
+    {{"group-line","Surface"},
+     {"string","objectName","Water"},
      {"enum Rectangle Ellipse Infinite","shape","Rectangle","Infinite follows the camera. Center Y sets sea level and size controls UV scale."},
-     {"bool","animate","0"},{"float","time","0"},{"float","loopDuration","0"},
-     {"float","amplitude","0.008","Phillips wind waves only. RMS height in metres."},
-     {"float","period","12","Largest FFT tile length in metres. Use a tile longer than the longest peak wavelength."},
-     {"vec2f","windDirection","1,0"},{"float","windSpeed","3"},{"float","depth","1"},
-     {"int","resolution","256"},{"int","seed","42"},{"float","edgePixels","2"},{"int","maxClusters","8192"},
-     {"float","boundaryWidth","0.1"},{"string","objectName","Water"},
-     {"int","cascades","1","Use 1 to 4 FFT grids. Period is the largest grid length. Each additional grid covers one eighth of the previous length."},
-     {"bool","stabilizeRR","0","Experimental. Reduce brightness seams on infinite water during camera movement at native DLSS-RR resolution."},
-     {"float","choppiness","0","Move water toward wave crests. 0 disables horizontal motion, 1 is natural and 2 exaggerates crests. Steep spectra are limited."},
-     {"float","foamThreshold","0.24","Fractional area compression where whitecaps start. Lower values give more foam. Connect ShaderInputAttr waterFoam to your material."},
-     {"float","foamLifetime","0","Trail duration in seconds. Zero uses only current crests. Foam requires choppiness."},
+     {"vec3f","center","0,0,0"},
+     {"vec2f","size","10,10","Surface dimensions in metres. Infinite water uses these for UV scale."},
+     {"float","depth","1","Water depth in metres for wave dispersion."},
+     {"float","boundaryWidth","0.1","Fade displacement near the edge of a finite surface over this many metres."},
+
+     {"group-line","Animation"},
+     {"bool","animate","0","Add timeline time to the time offset."},
+     {"float","time","0","Simulation time in seconds, or a time offset during playback."},
+     {"float","loopDuration","0","Loop length in seconds. Zero uses continuous wave motion."},
+
+     {"group-line","Wind waves"},
      {"enum Phillips JONSWAP","spectrum","Phillips","Wind wave model. Swell can be added to either model."},
+     {"vec2f","windDirection","1,0","Local X,Z direction of travel. Symmetric Phillips waves use this as their axis."},
+     {"float","windSpeed","3","Wind speed in m/s. JONSWAP uses this only when peakPeriod is zero."},
+     {"float","windSpread","0","Half-power angle in degrees toward windDirection (1 to 90). Zero keeps Phillips symmetric or uses 35 degrees for JONSWAP."},
+
+     {"group-line","Phillips"},
+     {"float","amplitude","0.008","Phillips wind waves only. RMS height in metres. Zero disables wind waves."},
+
+     {"group-line","JONSWAP"},
      {"float","significantHeight","1","JONSWAP significant wave height in metres. Zero disables wind waves."},
      {"float","peakPeriod","0","JONSWAP peak period in seconds. Zero estimates it as 0.8 times wind speed in m/s."},
      {"float","peakEnhancement","3.3","JONSWAP peak sharpness from 1 to 7."},
-     {"float","windSpread","0","Half-power angle in degrees toward windDirection (1 to 90). Zero keeps Phillips symmetric or uses 35 degrees for JONSWAP."},
+
+     {"group-line","Swell"},
      {"float","swellHeight","0","Independent swell significant height in metres. Zero disables swell."},
      {"vec2f","swellDirection","1,0","Local X,Z direction the swell travels toward."},
      {"float","swellPeriod","10","Peak swell period in seconds."},
-     {"float","swellSpread","10","Swell half-power angle in degrees from 1 to 90."}},
+     {"float","swellSpread","10","Swell half-power angle in degrees from 1 to 90."},
+
+     {"group-line","Crests and foam"},
+     {"float","choppiness","0","Move water toward wave crests. 0 disables horizontal motion, 1 is natural and 2 exaggerates crests. Steep spectra are limited."},
+     {"float","foamThreshold","0.24","Fractional area compression where whitecaps start. Lower values give more foam. Connect ShaderInputAttr waterFoam to your material."},
+     {"float","foamLifetime","0","Trail duration in seconds. Zero uses only current crests. Foam requires choppiness."},
+
+     {"group-line","FFT grid"},
+     {"float","period","12","Largest FFT tile length in metres. Use a tile longer than the longest peak wavelength."},
+     {"int","resolution","256","Grid samples per side of each cascade. Choose a power of two from 32 to 2048."},
+     {"int","cascades","1","Use 1 to 4 FFT grids. Period is the largest grid length. Each additional grid covers one eighth of the previous length."},
+     {"int","seed","42","Random wave phases. Keep the same seed to compare settings."},
+
+     {"group-line","Rendering"},
+     {"float","edgePixels","2","Target tessellation edge length in pixels. Smaller values request finer geometry."},
+     {"int","maxClusters","8192","Maximum geometry clusters per surface. The renderer can coarsen tessellation to fit."},
+     {"bool","stabilizeRR","0","Experimental. Reduce brightness seams on infinite water during camera movement at native DLSS-RR resolution."}},
     {"surface"},{},{"primitive"},
 });
 }
