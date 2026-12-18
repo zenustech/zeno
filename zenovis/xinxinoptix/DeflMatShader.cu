@@ -111,10 +111,10 @@ __forceinline__ __device__ void motionHit(SurfaceMotionHit& hit,float3 point,uns
 #endif
 }
 
-__forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool shadow, float4* rrGuide=nullptr)
+__forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool shadow, float* variance=nullptr, float footprint=0.f)
 {
 #if defined(ZENO_WATER_ONLY)
-    decoder::attributes(attrs, uv, rrGuide);
+    decoder::attributes(attrs, uv, variance, footprint);
 #else
     decoder::attributes(attrs, uv);
 #endif
@@ -402,7 +402,7 @@ vec3 FMA(vec3 a, vec3 b, vec3 c) {
 
 extern "C" __global__ void __closesthit__radiance()
 {
-    float4 waterGuide{};
+    float waterVariance=0.f;
     const bool clusterHit = indexedClusterHit();
     RadiancePRD* prd = getPRD();
 #if defined(ZENO_WATER_ONLY)
@@ -640,8 +640,8 @@ extern "C" __global__ void __closesthit__radiance()
         }
         attrs.T={};
     } else if (structuredHit) {
-        structuredGeometry::attributes(attrs, proceduralUVs, false,
-            params.dlss.enabled && prd->denoise && prd->depth==0 ? &waterGuide : nullptr);
+        structuredGeometry::attributes(attrs, proceduralUVs, false, &waterVariance,
+            prd->textureConeWidth + optixGetRayTmax()*prd->textureConeSpread);
     } else {
         let gas_ptr = (void**)optixGetGASPointerFromHandle(gas);
         let idx_ptr = reinterpret_cast<uint3*>(  *(gas_ptr-1) );
@@ -797,6 +797,14 @@ extern "C" __global__ void __closesthit__radiance()
 
     bool oceanInterface = false;
     if constexpr (structuredGeometry::water) {
+        // GGX has an unbounded slope variance. Match the 99th percentile
+        // of squared slope instead to limit glints in the heavy tail.
+        // Rayleigh r^2 = -variance*log(.01), GGX r^2 = 99*alpha^2.
+        if (waterVariance > 0.f) {
+            const float alpha=mats.roughness*mats.roughness;
+            constexpr float slopeToAlpha2=4.60517019f/99.f;
+            mats.roughness=sqrtf(sqrtf(fminf(1.f,alpha*alpha+slopeToAlpha2*waterVariance)));
+        }
         // A trace of foam must not abruptly turn off ocean reflection
         // sampling or put direct-light shadow origins underwater.
         const bool partialFoam=attrs.waterFoam>0.f && mats.specTrans>0.f;
@@ -818,16 +826,8 @@ extern "C" __global__ void __closesthit__radiance()
         // Interpolated mesh normals need not be unit length; RR requires it.
         prd->denoiser_normal = denoiserPack3(normalize(shadingNorm));
         if (params.dlss.enabled) {
-            float3 guideNormal = normalize(shadingNorm);
-            float guideRoughness = mats.roughness;
-            if constexpr (structuredGeometry::water) {
-                if (waterGuide.w > 0.f && mats.specTrans == 1.f) {
-                    guideNormal = normalize(guideNormal + make_float3(waterGuide) - float3(attrs.N));
-                    const float alpha = mats.roughness * mats.roughness;
-                    guideRoughness = sqrtf(sqrtf(fminf(1.f,alpha*alpha+.5f*waterGuide.w)));
-                    prd->denoiser_normal = denoiserPack3(guideNormal);
-                }
-            }
+            const float3 guideNormal = normalize(shadingNorm);
+            const float guideRoughness = mats.roughness;
             const auto pixel = optixGetLaunchIndex();
             const unsigned imageIndex = pixel.y * params.width + pixel.x;
             const unsigned guideIndex = (params.height - 1 - pixel.y) * params.width + pixel.x;

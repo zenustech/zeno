@@ -62,7 +62,7 @@ __forceinline__ __device__ float2 restOffset(const zeno_water_device::Surface& s
 __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_device::Surface& s,
                                                             float3 position,const float4* worldToObject,
                                                             float2 offset,zeno_water_device::Horizontal* d,
-                                                            zeno_water_device::SlopeGuide* guide=nullptr,
+                                                            zeno_water_device::SlopeFilter* guide=nullptr,
                                                             float* foam=nullptr) {
     if(!worldToObject || !s.ocean.width) {
         const auto local=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,position):position;
@@ -84,6 +84,7 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
         origin=zeno_water_device::transformPoint(s.geometryToObject,origin);
         dir=zeno_water_device::transformVector(s.geometryToObject,dir);
     }
+    if(guide)guide->pixelVariance*=dot(dir,dir);
     const float t=optixGetRayTmax();
     const auto phase=make_float2(
         zeno_water_device::wavePhase(origin.x,dir.x,t,s.center[0],s.period)+offset.x/s.period,
@@ -110,33 +111,30 @@ __forceinline__ __device__ float3 normal(float3 position,const float4* worldToOb
 }
 // Specialize the wave lookup so height-only hits carry no lateral derivatives.
 template<bool lateral>
-__forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float4* rrGuide) {
+__forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float* variance,float footprint) {
     const auto* s=surface();
     // U follows +X and V follows +Z on the undisplaced surface.
-    zeno_water_device::SlopeGuide filtered{};
-    if(rrGuide && s && s->ocean.width>0.f) {
-        const float footprint=optixGetRayTmax()*params.cam.height/(params.height*params.cam.focal_length);
+    zeno_water_device::SlopeFilter filtered{};
+    if(variance && s && s->ocean.width>0.f && footprint>0.f)
         filtered.pixelVariance=footprint*footprint/12.f;
-    }
     zeno_water_device::Horizontal d{};
     float2 rest[3];
     const auto offset=lateral?restOffset(*s,attrs.vertices,-1,rest):make_float2(0.f);
     auto wave=s?waves(*s,attrs.objPos,attrs.worldToObject,offset,lateral?&d:nullptr,
                        filtered.pixelVariance>0.f?&filtered:nullptr,&attrs.waterFoam):zeno_water_device::Sample{};
+    if(filtered.pixelVariance>0.f) {
+        wave.dx=filtered.dx;wave.dz=filtered.dz;
+        if(lateral)d=filtered.horizontal;
+        *variance=filtered.variance;
+    }
     auto localTangent=make_float3(1.f,wave.dx,0.f);
     if(lateral) {
         localTangent=make_float3(1.f+d.xx,wave.dx,d.zx);
         d.slopes(wave.dx,wave.dz);
-        filtered.horizontal.slopes(filtered.dx,filtered.dz);
     }
     const auto localNormal=make_float3(-wave.dx,1.f,-wave.dz);
     const auto n=s && s->transformed?zeno_water_device::transformNormal(s->geometryToObject,localNormal):localNormal;
     attrs.N=normalize(transformNormal(n,attrs.worldToObject));
-    if(rrGuide && filtered.variance>0.f) {
-        const auto ns=make_float3(-filtered.dx,1.f,-filtered.dz);
-        const auto ng=s->transformed?zeno_water_device::transformNormal(s->geometryToObject,ns):ns;
-        *rrGuide=make_float4(normalize(transformNormal(ng,attrs.worldToObject)),filtered.variance);
-    }
     const auto tangent=normalize(s && s->transformed?zeno_water_device::transformVector(s->objectToGeometry,localTangent):localTangent);
     attrs.T=normalize(transformVector(tangent,attrs.objectToWorld));
     attrs.B=cross(attrs.T,attrs.N);
@@ -147,10 +145,10 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float4
     }
     attrs.proceduralTriangle=true;attrs.triangleUVs=uv;attrs.vertex_idx=make_uint3(0,1,2);
 }
-__forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float4* rrGuide=nullptr) {
+__forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float* variance=nullptr,float footprint=0.f) {
     const auto* s=surface();
-    if(s && horizontal(*s)) return waveAttributes<true>(attrs,uv,rrGuide);
-    waveAttributes<false>(attrs,uv,rrGuide);
+    if(s && horizontal(*s)) return waveAttributes<true>(attrs,uv,variance,footprint);
+    waveAttributes<false>(attrs,uv,variance,footprint);
 }
 __device__ inline void motionHit(SurfaceMotionHit& hit,float3 point,unsigned transform,const float2* uv) {
     auto id=optixGetClusterId();const unsigned slot=id>>zeno_water_device::ObjectClusterBits;

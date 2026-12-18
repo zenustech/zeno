@@ -58,20 +58,21 @@ __device__ __forceinline__ Sample sampleGrid(const float4* field,unsigned resolu
     if(lateral)lateral->zx=lateral->xz;
     return out;
 }
-// A pixel footprint suppresses short waves in the reconstruction guide.
-// Use a Gaussian with the pixel box's variance. The removed slope power
-// broadens the guide lobe. Rays and geometry still use the full spectrum.
-struct SlopeGuide {
+// Average Gaussian pixel power over an exponential distribution of k^2
+// with the band's slope-weighted mean. This retains the longer waves in
+// a wide band. Transfer the missing power (1-w^2) to the specular lobe.
+// Geometry and foam still use the full displacement and compression fields.
+struct SlopeFilter {
     float pixelVariance,dx,dz,variance;
     Horizontal horizontal;
     __device__ __forceinline__ void add(Sample a,float2 moments,Horizontal* d,float gain) {
-        const float w=expf(-.5f*pixelVariance*moments.y);
+        const float w=rsqrtf(1.f+pixelVariance*moments.y);
         if(d)horizontal.add(*d,w*gain);
-        dx+=w*a.dx;dz+=w*a.dz;variance+=(1.f-w*w)*moments.x;
+        dx+=w*a.dx;dz+=w*a.dz;variance+=fmaxf(0.f,1.f-w*w)*moments.x;
     }
 };
 template<bool PositionOnly=false>
-__device__ __forceinline__ Sample sampleWaves(const Surface& s,float u,float v,SlopeGuide* guide=nullptr,
+__device__ __forceinline__ Sample sampleWaves(const Surface& s,float u,float v,SlopeFilter* guide=nullptr,
                                                 Horizontal* lateral=nullptr) {
     if(!s.field || s.amplitude==0.f)return {0,0,0};
     if(s.ocean.width>0.f || s.cascades>1){u-=floorf(u);v-=floorf(v);}
