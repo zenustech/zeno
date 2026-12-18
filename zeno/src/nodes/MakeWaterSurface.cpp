@@ -59,6 +59,35 @@ struct MakeWaterSurface : INode {
         const int cascades=get_input2<int>("cascades",1);
         if(cascades<1 || cascades>4)throw std::runtime_error("Water requires 1 to 4 FFT cascades");
         if(cascades>1)settings["cascades"]=cascades;
+        const auto spectrum=get_input2<std::string>("spectrum","Phillips");
+        if(spectrum!="Phillips" && spectrum!="JONSWAP")
+            throw std::runtime_error("Water spectrum must be Phillips or JONSWAP");
+        auto parameter=[&](const char* name,float fallback,float low,float high) {
+            const float v=get_input2<float>(name,fallback);
+            if(!std::isfinite(v)||v<low||v>high)
+                throw std::runtime_error(std::string("Water ")+name+" is out of range");
+            return v;
+        };
+        const float spread=parameter("windSpread",0.f,0.f,90.f);
+        if(spread>0.f && spread<1.f)throw std::runtime_error("Water wind spread must be zero or at least one degree");
+        if(spread>0.f)settings["windSpread"]=spread;
+        if(spectrum=="JONSWAP") {
+            settings["spectrum"]=spectrum;
+            settings["peakPeriod"]=parameter("peakPeriod",0.f,0.f,100.f);
+            settings["peakEnhancement"]=parameter("peakEnhancement",3.3f,1.f,7.f);
+            // The renderer measures amplitude as RMS height. Hs is four times RMS.
+            settings["amplitude"]=.25f*parameter("significantHeight",1.f,0.f,400.f);
+        }
+        const float swell=parameter("swellHeight",0.f,0.f,400.f);
+        if(swell>0.f) {
+            const auto direction=get_input2<vec2f>("swellDirection",vec2f(1.f,0.f));
+            if(!std::isfinite(direction[0])||!std::isfinite(direction[1])||(!direction[0]&&!direction[1]))
+                throw std::runtime_error("Water swell requires a finite nonzero direction");
+            settings["swellHeight"]=swell;
+            settings["swellDirection"]={direction[0],direction[1]};
+            settings["swellPeriod"]=parameter("swellPeriod",10.f,.1f,100.f);
+            settings["swellSpread"]=parameter("swellSpread",10.f,1.f,90.f);
+        }
         auto object=std::make_shared<PrimitiveObject>();
         object->userData().set2("ResourceType",std::string("WaterSurface"));
         object->userData().set2("ObjectName",get_input2<std::string>("objectName"));
@@ -70,7 +99,8 @@ ZENDEFNODE(MakeWaterSurface,{
     {{"vec3f","center","0,0,0"},{"vec2f","size","10,10"},
      {"enum Rectangle Ellipse Infinite","shape","Rectangle","Infinite follows the camera. Center Y sets sea level and size controls UV scale."},
      {"bool","animate","0"},{"float","time","0"},{"float","loopDuration","0"},
-     {"float","amplitude","0.008"},{"float","period","12"},
+     {"float","amplitude","0.008","Phillips wind waves only. RMS height in metres."},
+     {"float","period","12","Largest FFT tile length in metres. Use a tile longer than the longest peak wavelength."},
      {"vec2f","windDirection","1,0"},{"float","windSpeed","3"},{"float","depth","1"},
      {"int","resolution","256"},{"int","seed","42"},{"float","edgePixels","2"},{"int","maxClusters","8192"},
      {"float","boundaryWidth","0.1"},{"string","objectName","Water"},
@@ -78,7 +108,16 @@ ZENDEFNODE(MakeWaterSurface,{
      {"bool","stabilizeRR","0","Experimental. Reduce brightness seams on infinite water during camera movement at native DLSS-RR resolution."},
      {"float","choppiness","0","Move water toward wave crests. 0 disables horizontal motion, 1 is natural and 2 exaggerates crests. Steep spectra are limited."},
      {"float","foamThreshold","0.24","Fractional area compression where whitecaps start. Lower values give more foam. Connect ShaderInputAttr waterFoam to your material."},
-     {"float","foamLifetime","0","Trail duration in seconds. Zero uses only current crests. Foam requires choppiness."}},
+     {"float","foamLifetime","0","Trail duration in seconds. Zero uses only current crests. Foam requires choppiness."},
+     {"enum Phillips JONSWAP","spectrum","Phillips","Wind wave model. Swell can be added to either model."},
+     {"float","significantHeight","1","JONSWAP significant wave height in metres. Zero disables wind waves."},
+     {"float","peakPeriod","0","JONSWAP peak period in seconds. Zero estimates it as 0.8 times wind speed in m/s."},
+     {"float","peakEnhancement","3.3","JONSWAP peak sharpness from 1 to 7."},
+     {"float","windSpread","0","Half-power angle in degrees toward windDirection (1 to 90). Zero keeps Phillips symmetric or uses 35 degrees for JONSWAP."},
+     {"float","swellHeight","0","Independent swell significant height in metres. Zero disables swell."},
+     {"vec2f","swellDirection","1,0","Local X,Z direction the swell travels toward."},
+     {"float","swellPeriod","10","Peak swell period in seconds."},
+     {"float","swellSpread","10","Swell half-power angle in degrees from 1 to 90."}},
     {"surface"},{},{"primitive"},
 });
 }

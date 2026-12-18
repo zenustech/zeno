@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -15,10 +16,25 @@ namespace zeno::water {
 // A geometry-specific SBT variant of an ordinary bound material. The material
 // ID and callable remain the same as those used by conventional primitives.
 inline std::string shaderKey(const std::string& material) { return "__structured_water__/"+material; }
+struct SeaState {
+    bool jonswap=false;
+    float peakPeriod=0.f, peakEnhancement=3.3f, windSpread=0.f;
+    float swellHeight=0.f, swellPeriod=10.f, swellSpread=10.f;
+    std::array<float,2> swellDirection{1.f,0.f};
+    bool operator==(const SeaState& b) const {
+        return jonswap==b.jonswap && peakPeriod==b.peakPeriod && peakEnhancement==b.peakEnhancement &&
+               windSpread==b.windSpread && swellHeight==b.swellHeight && swellPeriod==b.swellPeriod &&
+               swellSpread==b.swellSpread && swellDirection==b.swellDirection;
+    }
+};
 struct Settings {
     std::array<float,3> center{0,0,0};
     std::array<float,2> size{10,10}, wind{1,0};
     float amplitude=.008f, period=12.f, windSpeed=3.f, depth=1.f;
+    SeaState sea;
+    float rmsHeight() const {
+        return sea.swellHeight>0.f?std::hypot(amplitude,.25f*sea.swellHeight):amplitude;
+    }
     float time=0, loopDuration=0, edgePixels=2.f, boundaryWidth=.1f;
     uint32_t resolution=256, seed=42, maxClusters=8192, ellipse=0;
     bool infinite=false;
