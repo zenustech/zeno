@@ -163,7 +163,7 @@ static __forceinline__ __device__ bool indexedClusterHit()
 {
 #if defined(ZENO_CLAS_ONLY)
     return true;
-#elif defined(ZENO_WATER_ONLY) || defined(ZENO_MEGA_SURFACE_ONLY)
+#elif _P_TYPE_ != 0 || defined(ZENO_WATER_ONLY) || defined(ZENO_MEGA_SURFACE_ONLY)
     return false;
 #else
     return params.cluster_data && optixGetClusterId() != OPTIX_CLUSTER_ID_INVALID;
@@ -239,9 +239,7 @@ __forceinline__ __device__ void evaluateShadowCutout()
 
 #elif (_P_TYPE_==1)
     float4 q;
-    // sphere center (q.x, q.y, q.z), sphere radius q.w
-    optixGetSphereData( gas, primIdx, sbtGASIndex, 0.f, &q );
-
+    optixGetSphereData(&q);
     wldPos = P;
     objPos = transformPoint(wldPos,attrs.worldToObject);
 
@@ -249,9 +247,6 @@ __forceinline__ __device__ void evaluateShadowCutout()
 
     objNorm  = ( objPos - _center_object_ ) / q.w;
     wldNorm  = normalize(transformNormal(objNorm,attrs.worldToObject));
-
-    auto _origin_object_ = optixGetObjectRayOrigin();
-    bool sphere_external_ray = length(_origin_object_ - _center_object_) > q.w;
 
     wldNorm = faceforward( wldNorm, -ray_dir, wldNorm );
 #else
@@ -333,7 +328,7 @@ __forceinline__ __device__ void evaluateShadowCutout()
 
         float skip = opacity;
         #if (_P_TYPE_==1)
-            if (sphere_external_ray) {
+            if (optixIsFrontFaceHit()) {
                 skip *= opacity;
             }
         #endif
@@ -360,6 +355,22 @@ __forceinline__ __device__ void evaluateShadowCutout()
 }
 
 extern "C" __global__ void __anyhit__shadow_cutout(){evaluateShadowCutout<false>();}
+#if _P_TYPE_ == 1
+// Keep the constant-alpha program free of material calls and transform-list
+// queries. A branch in the general any-hit still permits speculative loads.
+extern "C" __global__ void __anyhit__sphere_alpha()
+{
+    auto* prd = getPRD<ShadowPRD>();
+    prd->radiance = make_float3(0.f);
+    const float alpha = reinterpret_cast<const HitGroupData*>(optixGetSbtDataPointer())->shadowTransparency;
+    if (alpha > 0.f && (alpha > .99f || rnd(prd->seed) < (optixIsFrontFaceHit() ? alpha * alpha : alpha))) {
+        optixIgnoreIntersection();
+        return;
+    }
+    prd->attanuation = {};
+    optixTerminateRay();
+}
+#endif
 #if defined(ZENO_MEGA_SURFACE_ONLY)
 extern "C" __global__ void __closesthit__shadow_material(){evaluateShadowCutout<true>();}
 #endif
@@ -578,7 +589,7 @@ extern "C" __global__ void __closesthit__radiance()
 
     float4 q;
     // sphere center (q.x, q.y, q.z), sphere radius q.w
-    optixGetSphereData( gas, primIdx, sbtGASIndex, 0.0f, &q );
+    optixGetSphereData(&q);
     float3& sphere_center = *(float3*)&q;
     objPos   = optixTransformPointFromWorldToObjectSpace(P);
     objNorm  = normalize( ( objPos - sphere_center ) / q.w );
@@ -835,12 +846,14 @@ extern "C" __global__ void __closesthit__radiance()
                 const auto *motion = dlssFindInstance(params.dlss.instances,params.dlss.instanceCount,
                                                        gas,optixGetInstanceId());
                 if(motion && (motion->flags&DlssMotionHistoryValid) && (clusterHit || structuredHit)) {
+#if _P_TYPE_ == 0
                     if(params.dlss.surfaceHits && structuredHit) {
                         auto& hit=params.dlss.surfaceHits[guideIndex];
                         const unsigned transform=motion?unsigned(motion-params.dlss.instances):SurfaceMotionInvalid;
                         structuredGeometry::motionHit(hit, objPos, transform, proceduralUVs);
                         if (oceanInterface && mats.specTrans == 1.f) hit.instance=zeno_water_device::OceanGlassHit;
                     }
+#endif
                     const auto previous=dlssPreviousPoint(*motion,objPos,params.dlss_previous_camera.eye);
                     params.dlss.motion[guideIndex]=make_float2(previous.x,previous.y);
                     params.dlss.depth[guideIndex]=previous.z;

@@ -296,5 +296,6 @@ struct HitGroupData
     float vdb_max_v[8];
     bool shadowClosestHit=false;
     uchar3 maskRGB{};
+    float shadowTransparency = -1.f;
     const unsigned* materialValues = nullptr;
 };

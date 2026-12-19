@@ -1786,6 +1786,7 @@ struct OptixShaderCore {
 
     raii<OptixProgramGroup>   m_radiance_hit_group  {};
     raii<OptixProgramGroup>   m_occlusion_hit_group {};
+    raii<OptixProgramGroup>   m_sphere_alpha_group {};
 
     const char* _source;
     // Shared final material assignments, independent of graph math and values.
@@ -1804,6 +1805,7 @@ struct OptixShaderCore {
 
         m_radiance_hit_group.reset();
         m_occlusion_hit_group.reset();
+        m_sphere_alpha_group.reset();
     }
 
     OptixShaderCore(const char *shaderSource, std::string shadingEntry, std::string occlusionEntry)
@@ -1844,6 +1846,7 @@ struct OptixShaderCore {
 
             m_radiance_hit_group.reset();
             m_occlusion_hit_group.reset();
+            m_sphere_alpha_group.reset();
 
             createRTProgramGroups(context, module,
                 "OPTIX_PROGRAM_GROUP_KIND_CLOSEHITGROUP",
@@ -1854,6 +1857,9 @@ struct OptixShaderCore {
                 _occlusionEntry, _hittingEntry, moduleIS, m_occlusion_hit_group,
                 materialOcclusionClosestHit?"__closesthit__shadow_material":
                     opaqueOcclusionClosestHit?"__closesthit__shadow_opaque":nullptr);
+            if (moduleIS == &sphere_ism && _occlusionEntry == "__anyhit__shadow_cutout")
+                createRTProgramGroups(context, module, "OPTIX_PROGRAM_GROUP_KIND_ANYHITGROUP",
+                    "__anyhit__sphere_alpha", _hittingEntry, moduleIS, m_sphere_alpha_group);
 
             if (!background) markPipelineProgramGroupsDirty();
             //_c_group.wait();
@@ -2154,6 +2160,9 @@ inline void createPipeline(uint tree_depth, bool shaderDirty)
         program_groups[hitgroup_begin + i*2 + 1] = rtMaterialShaders[i].core->m_occlusion_hit_group;
 
         program_groups[hitgroup_begin + 2 * rtMaterialShaders.size() + i] = rtMaterialShaders[i].callable_prg->prog_group;
+        // Keep both variants linked so a material edit can switch the SBT alone.
+        if (auto alpha = rtMaterialShaders[i].core->m_sphere_alpha_group.handle)
+            program_groups.push_back(alpha);
     }
     char   log[2048];
     size_t sizeof_log = sizeof( log );
@@ -2164,7 +2173,7 @@ inline void createPipeline(uint tree_depth, bool shaderDirty)
                 &pipeline_compile_options,
                 &pipeline_link_options,
                 program_groups.data(),
-                num_progs,
+                static_cast<unsigned>(program_groups.size()),
                 log,
                 &sizeof_log,
                 &pipeline
@@ -2182,6 +2191,8 @@ inline void createPipeline(uint tree_depth, bool shaderDirty)
     {
         OPTIX_CHECK( optixUtilAccumulateStackSizes( rtMaterialShaders[i].core->m_radiance_hit_group, &stack_sizes, pipeline ) );
         OPTIX_CHECK( optixUtilAccumulateStackSizes( rtMaterialShaders[i].core->m_occlusion_hit_group, &stack_sizes, pipeline ) );
+        if (auto alpha = rtMaterialShaders[i].core->m_sphere_alpha_group.handle)
+            OPTIX_CHECK( optixUtilAccumulateStackSizes(alpha, &stack_sizes, pipeline) );
         OPTIX_CHECK( optixUtilAccumulateStackSizes( rtMaterialShaders[i].callable_prg->prog_group, &stack_sizes, pipeline ) );
     }
     uint32_t max_trace_depth = 2;

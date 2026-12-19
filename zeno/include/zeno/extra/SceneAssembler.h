@@ -397,19 +397,14 @@ struct SceneObject : IObjectClone<SceneObject> {
             Json BasicRenderInstances = Json();
             for (const auto &[path, prim]: prim_list) {
                 BasicRenderInstances[path]["Geom"] = path;
-                BasicRenderInstances[path]["Material"] = "Default";
-
-                const bool vbox = prim->userData().get2<bool>("vbox", false);
-                if (vbox) {
-                    auto mtlid = prim->userData().get2<std::string>("mtlid", "");
-                    BasicRenderInstances[path]["Material"] = mtlid;
-                }
-                const bool is_curve = prim->userData().has("curve")||prim->userData().has("cyhair");
-                if(is_curve )
-                {
-                    auto mtlid = prim->userData().get2<std::string>("mtlid", "");
-                    BasicRenderInstances[path]["Material"] = mtlid;
-                }
+                const auto& data = prim->userData();
+                const bool usesInstanceMaterial = data.get2<bool>("vbox", false) ||
+                    data.has("curve") || data.has("cyhair");
+                // Native spheres share a unit GAS and have no per-triangle
+                // material slots. Carry the binding on the instance.
+                BasicRenderInstances[path]["Material"] = usesInstanceMaterial || data.has("sphere_center")
+                    ? data.get2<std::string>("mtlid", usesInstanceMaterial ? "" : "Default")
+                    : "Default";
             }
             json["BasicRenderInstances"] = BasicRenderInstances;
 

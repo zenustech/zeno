@@ -873,6 +873,7 @@ static void createSBT( PathTracerState& state, bool raygen=false)
                 rec.data.causticReceiver = json.value("causticReceiver", false);
                 rec.data.causticCaster = json.value("causticCaster", false);
                 rec.data.shadowClosestHit = json.value("shadowClosestHit",false);
+                rec.data.shadowTransparency = json.value("shadowTransparency",-1.f);
 
                 auto hasomm = json.contains("omm");
                 auto& jomm = hasomm? json["omm"] : nlohmann::json();
@@ -901,7 +902,11 @@ static void createSBT( PathTracerState& state, bool raygen=false)
             hitgroup_records[sbt_idx+1] = hitgroup_records[sbt_idx]; // SBT for occlusion ray-type for ith material
 
             OPTIX_CHECK( optixSbtRecordPackHeader( shader_ref.core->m_radiance_hit_group, &hitgroup_records[sbt_idx] ) );
-            OPTIX_CHECK( optixSbtRecordPackHeader( shader_ref.core->m_occlusion_hit_group, &hitgroup_records[sbt_idx+1] ) );
+            const auto alpha = shader_ref.core->m_sphere_alpha_group.handle;
+            const bool constantAlpha = rec.data.opacity == 1.f ||
+                (rec.data.opacity >= 0.f && rec.data.shadowTransparency >= 0.f);
+            OPTIX_CHECK( optixSbtRecordPackHeader( alpha && constantAlpha ? alpha :
+                shader_ref.core->m_occlusion_hit_group.handle, &hitgroup_records[sbt_idx+1] ) );
 
         } else {
 

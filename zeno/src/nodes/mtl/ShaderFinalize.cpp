@@ -23,12 +23,14 @@ struct ShaderFinalize : INode {
         // Linked expressions must be registered before finalizeCode emits temporaries.
         std::string switches;
         bool mayReceiveShadow = false;
+        bool mayBeHair = false;
         for (const std::string input : {"scatterStep", "flatness", "shadowReceiver", "thin",
                                        "doubleSide", "emission_only", "isHair"}) {
             const bool receiver = input == "shadowReceiver";
             std::string expr;
             if (has_input<ShaderObject>(input)) {
                 if (receiver) mayReceiveShadow = true;
+                if (input == "isHair") mayBeHair = true;
                 auto link = get_input<ShaderObject>(input);
                 const auto type = em.determineType(link.get());
                 expr = em.determineExpr(link.get());
@@ -41,6 +43,7 @@ struct ShaderFinalize : INode {
                     ? get_input2<float>(input) > (receiver ? 0.f : 0.5f)
                     : get_input2<bool>(input, false);
                 if (receiver) mayReceiveShadow = enabled;
+                if (input == "isHair") mayBeHair = enabled;
                 expr = enabled ? "true" : "false";
             }
             switches += "bool mat_" + (input == "emission_only" ? "emissionOnly" : input) + " = " + expr + ";\n";
@@ -166,6 +169,8 @@ struct ShaderFinalize : INode {
             auto opacity = get_input2<float>("opacity"); // It's actually transparency not opacity
             opacity = max(0.0f, 1.0f - opacity);
             j["opacity"] = opacity;
+            if (!mayReceiveShadow && !mayBeHair && opacity > 0.f && opacity < 1.f)
+                j["shadowTransparency"] = get_input2<float>("opacity");
         }
         if (mayReceiveShadow)
             j["opacity"] = 2.0f;
