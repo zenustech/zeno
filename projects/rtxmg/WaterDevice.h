@@ -1,4 +1,5 @@
 #pragma once
+#include "WaterWake.h"
 
 namespace zeno_water_device {
 constexpr unsigned GridSegments = 8;
@@ -38,6 +39,8 @@ struct Surface {
     float objectToGeometry[12],geometryToObject[12];
     unsigned int flipWinding,transformed;
     float2 slopeMoments[MaxCascades]; // slope variance, slope-weighted mean k^2
+    unsigned wakeCount;
+    WakeSource wakes[MaxWakes];
 };
 struct Launch {
     const Surface* surfaces;

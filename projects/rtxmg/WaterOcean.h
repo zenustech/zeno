@@ -33,7 +33,7 @@ inline zeno_water_device::OceanDomain oceanDomain(const Settings& s, const View&
         // The outer edge is within 1/8 pixel of the flat horizon. Once the
         // waves project below a pixel, transition to flat geometry with the
         // same material and wave normals, including behind the camera.
-        const float rms=s.rmsHeight();
+        const float rms=s.extentScale();
         horizon=std::max(horizon,8.*pixels*(std::abs(double(eye[1])-s.center[1])+8.*rms));
         detail=std::max(detail,8.*pixels*rms);
     };

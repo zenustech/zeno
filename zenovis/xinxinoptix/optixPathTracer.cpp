@@ -1788,12 +1788,16 @@ using ShaderCoreBaseKey = std::tuple<std::string, ShaderMark, MegaGeometryKind>;
 using ShaderCoreKey = std::pair<ShaderCoreBaseKey, unsigned int>;
 inline std::map<ShaderCoreBaseKey, unsigned int> selectedShaderFeatures;
 inline std::optional<bool> compiledShaderSharcSupport;
-inline std::optional<bool> compiledHorizontalWater;
+inline std::optional<unsigned> compiledWaterFeatures;
 
-static bool usesHorizontalWater()
+static unsigned waterFeatures()
 {
-    return std::any_of(defaultScene.waterSettings.begin(),defaultScene.waterSettings.end(),
-        [](const auto& water){return water.second.choppiness>0.f;});
+    unsigned features = 0;
+    for (const auto& [key, water] : defaultScene.waterSettings) {
+        if (water.choppiness > 0.f) features |= OptixUtil::ShaderFeatureHorizontalWater;
+        if (!water.wakes.empty()) features |= OptixUtil::ShaderFeatureWaterWake;
+    }
+    return features;
 }
 
 static bool shaderSharcSupport()
@@ -1808,7 +1812,7 @@ static bool shaderSharcSupport()
 bool shaderFeaturesNeedUpdate()
 {
     return (compiledShaderSharcSupport && *compiledShaderSharcSupport != shaderSharcSupport()) ||
-           (compiledHorizontalWater && *compiledHorizontalWater != usesHorizontalWater());
+           (compiledWaterFeatures && *compiledWaterFeatures != waterFeatures());
 }
 
 static ShaderCoreKey shaderCoreKey(std::string filename, ShaderMark mark,
@@ -1906,8 +1910,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     }
     const bool sharcSupport = shaderSharcSupport();
     compiledShaderSharcSupport = sharcSupport;
-    const bool horizontalWater = usesHorizontalWater();
-    compiledHorizontalWater = horizontalWater;
+    compiledWaterFeatures = waterFeatures();
     // The first finite light (even a point) reserves Light.cu hit groups. Keep
     // local sampling while those slots exist: RunLightCamera can refill an empty
     // light tree without changing the shader set.
@@ -1920,8 +1923,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         if (!shader) continue;
         auto& features = selectedShaderFeatures[ShaderCoreBaseKey{shader->filename, shader->mark, shader->megaGeometry}];
         if (sharcSupport) features |= OptixUtil::ShaderFeatureSharc;
-        if (horizontalWater && shader->megaGeometry == MegaGeometryKind::Water)
-            features |= OptixUtil::ShaderFeatureHorizontalWater;
+        if (shader->megaGeometry == MegaGeometryKind::Water)
+            features |= *compiledWaterFeatures;
         if (localLights || shader->megaGeometry == MegaGeometryKind::None)
             features |= OptixUtil::ShaderFeatureLocalLights;
         if (!shader->parameters.empty()) {
@@ -2137,6 +2140,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         if (variant.define) macros.emplace_back(variant.define);
         if (variant.kind == MegaGeometryKind::Water && !(key.second & OptixUtil::ShaderFeatureHorizontalWater))
             macros.emplace_back("--define-macro=ZENO_WATER_HEIGHT_ONLY=1");
+        if (variant.kind == MegaGeometryKind::Water && !(key.second & OptixUtil::ShaderFeatureWaterWake))
+            macros.emplace_back("--define-macro=ZENO_WATER_NO_WAKE=1");
         queueSurface(key, variant.moduleIndex, std::move(macros));
     }
     if (requireTriangLight && (refresh || !findShaderCore(shaderCoreKey("Light.cu", ShaderMark::Mesh)))) {

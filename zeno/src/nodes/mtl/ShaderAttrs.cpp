@@ -15,7 +15,7 @@ namespace zeno {
 enum struct SurfaceAttr {
     pos, clr, nrm, uv, tang, bitang, NoL, LoV, N, T, L, V, H, reflectance, fresnel,
     worldNrm, worldTan, worldBTn, 
-    camFront, camUp, camRight, waterFoam
+    camFront, camUp, camRight, waterFoam, waterBubbles
 };
 
 enum struct InstAttr {
@@ -62,7 +62,7 @@ struct ShaderInputAttr : ShaderNodeClone<ShaderInputAttr> {
         const auto attr=get_input2<std::string>("attr");
         if (attr=="priIdx" || attr=="instId" || attr=="instIdx") return "uint";
         if (attr=="isBackFace" || attr=="isShadowRay") return "bool";
-        if (attr=="waterFoam" || attr=="rayLength" || attr=="NoL" || attr=="LoV" ||
+        if (attr=="waterFoam" || attr=="waterBubbles" || attr=="rayLength" || attr=="NoL" || attr=="LoV" ||
             attr=="attrs.area()" || attr=="prd.rndf()") return "float";
         return "vec3";
     }

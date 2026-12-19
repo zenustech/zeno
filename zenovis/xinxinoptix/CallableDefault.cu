@@ -79,6 +79,7 @@ extern "C" __device__ MatOutput __direct_callable__evalmat(cudaTextureObject_t z
     /* MODMA */
     auto att_pos = attrs.wldPos + params.cam.eye;
     const float att_waterFoam = attrs.waterFoam;
+    const float att_waterBubbles = attrs.waterBubbles;
     auto att_clr = attrs.clr();
     auto att_uv = attrs.uv();
     auto att_nrm = attrs.N;

@@ -818,7 +818,7 @@ extern "C" __global__ void __closesthit__radiance()
         }
         // A trace of foam must not abruptly turn off ocean reflection
         // sampling or put direct-light shadow origins underwater.
-        const bool partialFoam=attrs.waterFoam>0.f && mats.specTrans>0.f;
+        const bool partialFoam=(attrs.waterFoam>0.f || attrs.waterBubbles>0.f) && mats.specTrans>0.f;
         // A grazing reflection can cross several wave fronts on its way
         // to the sky. Apply the same compensated sampling to the next two
         // surface hits, but leave diffuse and underwater paths alone.

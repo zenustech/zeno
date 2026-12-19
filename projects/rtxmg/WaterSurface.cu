@@ -1,9 +1,11 @@
 #include "WaterSurface.h"
 #include "WaterOcean.h"
-#include "WaterSpectrum.h"
+#include "WaterFFT.cuh"
 #include "../../zenovis/xinxinoptix/SurfaceMotion.h"
 #include "WaterTessellation.h"
 #include "WaterSampling.h"
+#include "WaterKelvin.cuh"
+#include "WaterWhitewater.cuh"
 #include "ClusterRuntime.h"
 #include "AllocatorBudget.h"
 #include "OtkGeometryPool.h"
@@ -23,6 +25,9 @@
 
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
+    const auto fields=[](const auto& w){return std::tie(w.x,w.z,w.fx,w.fz,w.speed,w.width,w.length,w.hullLength,w.wavelength,w.amplitude,w.foam,w.phase,w.phaseRate,w.propeller);};
+    if(wakes.size()!=b.wakes.size())return false;
+    for(size_t i=0;i<wakes.size();++i)if(fields(wakes[i])!=fields(b.wakes[i]))return false;
     return sea==b.sea && std::tie(center,size,wind,amplitude,choppiness,foamThreshold,foamLifetime,period,windSpeed,depth,time,loopDuration,edgePixels,boundaryWidth,resolution,seed,maxClusters,ellipse,infinite,stabilizeRR,cascades,sbt,clusterIdBase,objectToGeometry,poolToWorld,instanceTransforms)==
         std::tie(b.center,b.size,b.wind,b.amplitude,b.choppiness,b.foamThreshold,b.foamLifetime,b.period,b.windSpeed,b.depth,b.time,b.loopDuration,b.edgePixels,b.boundaryWidth,b.resolution,b.seed,b.maxClusters,b.ellipse,b.infinite,b.stabilizeRR,b.cascades,b.sbt,b.clusterIdBase,b.objectToGeometry,b.poolToWorld,b.instanceTransforms);
 }
@@ -32,22 +37,7 @@ void validate(const Settings& s) {
     for(const auto& m:s.instanceTransforms)if(!mega::visible(m))throw std::runtime_error("Water instance transform must be nonsingular");
     if(s.clusterIdBase%zeno_water_device::ObjectClusterSpan || s.clusterIdBase/zeno_water_device::ObjectClusterSpan>=zeno_water_device::MaxSceneSurfaces)
         throw std::runtime_error("Invalid water cluster namespace");
-    for(float v:s.center)if(!std::isfinite(v))throw std::runtime_error("Water center must be finite");
-    for(float v:s.size)if(!std::isfinite(v)||v<=0)throw std::runtime_error("Water dimensions must be positive");
-    for(float v:s.wind)if(!std::isfinite(v))throw std::runtime_error("Water wind direction must be finite");
-    if(!std::isfinite(s.time)||!std::isfinite(s.loopDuration)||s.loopDuration<0||!std::isfinite(s.amplitude)||s.amplitude<0||s.amplitude>100||
-       !std::isfinite(s.choppiness)||s.choppiness<0.f||s.choppiness>2.f||
-       !std::isfinite(s.foamThreshold)||s.foamThreshold<0.f||s.foamThreshold>1.f||
-       !std::isfinite(s.foamLifetime)||s.foamLifetime<0.f||
-       !std::isfinite(s.period)||s.period<=0||!std::isfinite(s.depth)||s.depth<=0||
-       !std::isfinite(s.windSpeed)||s.windSpeed<0||s.windSpeed>100||
-       !std::isfinite(s.edgePixels)||s.edgePixels<=0||!std::isfinite(s.boundaryWidth)||s.boundaryWidth<0)
-        throw std::runtime_error("Invalid water spectrum or tessellation parameter");
-    if(s.resolution<32||s.resolution>2048||(s.resolution&(s.resolution-1))||!s.maxClusters||s.maxClusters>65536||s.ellipse>1)
-        throw std::runtime_error("Water requires a power-of-two FFT from 32 to 2048, 1..65536 clusters, and a rectangle/ellipse footprint");
-    if(!s.cascades || s.cascades>zeno_water_device::MaxCascades)
-        throw std::runtime_error("Invalid water FFT cascade count");
-    spectrum::validateSea(s);
+    validateField(s);
 }
 namespace {
 using Clock=std::chrono::steady_clock;
@@ -95,9 +85,32 @@ bool sameSpectrum(const Settings& a,const Settings& b) {
         (a.foamLifetime>0.f)==(b.foamLifetime>0.f) && a.period==b.period && a.windSpeed==b.windSpeed && a.wind==b.wind &&
         a.depth==b.depth && a.resolution==b.resolution && a.seed==b.seed && a.cascades==b.cascades;
 }
+// Bound the whole source cell, allowing ordinary animation to retain
+// the cut until the emitter crosses a cell boundary. Surround the two
+// wave trains and the propeller trail, including horizontal FFT motion.
+std::array<float,4> wakeBounds(const Settings& s,const zeno_water_device::Wake& w) {
+    if(!(w.amplitude>0.f))return {};
+    const float cell=std::max(1.f,2.f*w.width);
+    const float radius=w.speed>0.f?kelvin::across(w):w.length;
+    auto axis=[&](float x,float f,float lateral) {
+        const float begin=std::floor(x/cell)*cell;
+        const float span=w.speed>0.f?-w.length*f:0.f;
+        const float bow=w.speed>0.f?kelvin::ahead(w)*f:0.f;
+        const float pad=radius*(w.speed>0.f?std::abs(lateral):1.f)+8.f*s.choppiness*s.rmsHeight();
+        return std::make_pair(begin+std::min(bow,span)-pad,begin+cell+std::max(bow,span)+pad);
+    };
+    const auto x=axis(w.x,w.fx,w.fz),z=axis(w.z,w.fz,w.fx);
+    return {x.first,z.first,x.second,z.second};
+}
 bool sameTopology(const Settings& a,const Settings& b) {
     // The ocean selector uses the spectrum's slope and curvature. Advancing
     // wave time alone still allows both kinds of water to reuse the cut.
+    if(a.wakes.size()!=b.wakes.size())return false;
+    for(size_t i=0;i<a.wakes.size();++i) {
+        const auto& x=a.wakes[i];const auto& y=b.wakes[i];
+        if(x.amplitude!=y.amplitude || x.wavelength!=y.wavelength || x.width!=y.width ||
+           (a.infinite && wakeBounds(a,x)!=wakeBounds(b,y)))return false;
+    }
     return a.choppiness==b.choppiness && a.infinite==b.infinite && (!a.infinite || sameSpectrum(a,b)) &&
         a.sea.swellHeight==b.sea.swellHeight &&
         std::tie(a.center,a.size,a.amplitude,a.edgePixels,a.maxClusters,a.ellipse,a.objectToGeometry,a.poolToWorld,a.instanceTransforms)==
@@ -106,13 +119,7 @@ bool sameTopology(const Settings& a,const Settings& b) {
 struct Spectrum {
     Settings settings;
     std::array<float3,MaxCascades> variance{};
-    // Keep the RMS horizontal strain below 1/6. This limits the risk of
-    // overturned triangles without changing wave height or clipping crests.
-    float strength(float requested) const {
-        float slope2=0.f;
-        for(const auto& band:variance)slope2+=band.y;
-        return slope2>0.f?std::min(requested,1.f/(6.f*std::sqrt(slope2))):0.f;
-    }
+    float strength(float requested) const {return fft::strength(variance,requested);}
     Buffer initial,workspace;
     size_t transformBytes=0;
     Pinned<cufftComplex> source;
@@ -133,85 +140,10 @@ struct Spectrum {
         workspace.reserve(std::max<size_t>(work,1),stream);fftCheck(cufftSetWorkArea(plan,ptr<void>(workspace.p)));fftCheck(cufftSetStream(plan,stream));
     }
 };
-__device__ float2 multiply(float2 a,float2 b){return make_float2(a.x*b.x-a.y*b.y,a.x*b.y+a.y*b.x);}
-__global__ void evolve(const float2* initial,float2* output,uint32_t n,float period,float depth,float time,float loopDuration,bool horizontal,float foamLifetime=0.f) {
-    const uint32_t i=blockIdx.x*blockDim.x+threadIdx.x,count=n*n;if(i>=count)return;
-    // Layout is [height, dx, dz], each containing all grids contiguously.
-    // Hermitian pairing must stay within one grid.
-    initial+=blockIdx.y*count;
-    output+=blockIdx.y*count;
-    for(unsigned b=0;b<blockIdx.y;++b)period/=CascadeRatio;
-    const uint32_t x=i%n,y=i/n;
-    const float kx=6.28318530717958647692f*float(x<=n/2?int(x):int(x)-int(n))/period;
-    const float kz=6.28318530717958647692f*float(y<=n/2?int(y):int(y)-int(n))/period;
-    const float k=hypotf(kx,kz);float omega=sqrtf(9.81f*k*tanhf(k*depth));
-    // Integer multiples of the loop frequency preserve the dispersion relation
-    // approximately while making both heights and velocities loop continuously.
-    if(loopDuration>0.f) {
-        const float fundamental=6.28318530717958647692f/loopDuration;
-        omega=roundf(omega/fundamental)*fundamental;
-    }
-    float sine,cosine;sincosf(omega*time,&sine,&cosine);
-    const auto a=multiply(initial[i],make_float2(cosine,sine));
-    const auto mirror=initial[((n-y)&(n-1))*n+((n-x)&(n-1))];
-    const auto b=multiply(make_float2(mirror.x,-mirror.y),make_float2(cosine,-sine));
-    const float2 h=make_float2(a.x+b.x,a.y+b.y);output[i]=h;
-    const float dx=x==n/2?0.f:kx,dz=y==n/2?0.f:kz;
-    const unsigned stride=count*gridDim.y;
-    const float2 ih=make_float2(-h.y,h.x);
-    output[stride+i]=make_float2(ih.x*dx,ih.y*dx);
-    output[2*stride+i]=make_float2(ih.x*dz,ih.y*dz);
-    if(horizontal) {
-        // With CUFFT_INVERSE, +i k/|k| H pulls samples toward crests.
-        // Pack two Hermitian spectra per C2C transform as A+iB. Height
-        // and slopes keep their real lanes. Zero DC and Nyquist axes.
-        const float inv=k>0.f?1.f/k:0.f;
-        const float xx=-dx*dx*inv,xz=-dx*dz*inv,zz=-dz*dz*inv;
-        output[i]=make_float2(h.x+ih.x*xx,h.y+ih.y*xx);
-        output[stride+i]=make_float2(ih.x*dx-h.x*dx*inv,ih.y*dx-h.y*dx*inv);
-        output[2*stride+i]=make_float2(ih.x*dz-h.x*dz*inv,ih.y*dz-h.y*dz*inv);
-        output[3*stride+i]=make_float2(h.x*xz+ih.x*zz,h.y*xz+ih.y*zz);
-        if(foamLifetime>0.f) {
-            // Reconstruct four consecutive time averages of -div(D), the
-            // linear part of area compression at this material point. The
-            // sinc integrates each frequency over its time bin, avoiding
-            // strobing from short waves. No dependence on playback order.
-            const float angle=omega*(foamLifetime*.125f);
-            float sn,cs;sincosf(angle,&sn,&cs);
-            const float weight=-(xx+zz)*(angle>1.e-5f?sn/angle:1.f);
-            const float2 delta=make_float2(cs*cs-sn*sn,-2.f*sn*cs);
-            auto first=multiply(a,make_float2(cs,-sn));
-            auto second=multiply(b,make_float2(cs,sn));
-            #pragma unroll
-            for(int pair=0;pair<2;++pair) {
-                const float2 one=make_float2(first.x+second.x,first.y+second.y);
-                first=multiply(first,delta);second=multiply(second,make_float2(delta.x,-delta.y));
-                const float2 two=make_float2(first.x+second.x,first.y+second.y);
-                output[(4+pair)*stride+i]=make_float2((one.x-two.y)*weight,(one.y+two.x)*weight);
-                first=multiply(first,delta);second=multiply(second,make_float2(delta.x,-delta.y));
-            }
-        }
-    }
-}
-__global__ void packField(const float2* transformed,float4* field,uint32_t count,uint32_t stride,bool horizontal,bool history=false) {
-    const auto i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=stride)return;
-    const auto h=transformed[i],dx=transformed[stride+i],dz=transformed[2*stride+i];
-    const float2 mixed=horizontal?transformed[3*stride+i]:make_float2(0.f,0.f);
-    // Group all three position channels so tessellation and motion can
-    // fetch a single float4 per tap even with horizontal displacement.
-    if(horizontal) {
-        field[i]=make_float4(h.x/count,dx.y/count,dz.y/count,mixed.x/count);
-        field[stride+i]=make_float4(dx.x/count,dz.x/count,h.y/count,mixed.y/count);
-        if(history) {
-            const auto a=transformed[4*stride+i],b=transformed[5*stride+i];
-            field[2*stride+i]=make_float4(a.x/count,a.y/count,b.x/count,b.y/count);
-        }
-    } else field[i]=make_float4(h.x/count,dx.x/count,dz.x/count,0.f);
-}
 __global__ void fill(const Patch* patches,const Surface* surfaces,const TessellationStats* stats,float3* vertices,
                      const CUdeviceptr* templates,OptixClusterAccelBuildInputTemplatesArgs* arguments,
                      CUdeviceptr output,uint32_t stride,CUdeviceptr* handles) {
-    const auto id=blockIdx.x;if(id>=stats->clusters)return;const auto p=patches[id];const auto s=surfaces[p.surface];
+    const auto id=blockIdx.x;if(id>=stats->clusters)return;const auto p=patches[id];const auto& s=surfaces[p.surface];
     for(unsigned v=threadIdx.x;v<GridVertices;v+=blockDim.x)vertices[id*GridVertices+v]=position(s,p,v%(GridSegments+1),v/(GridSegments+1));
     if(!threadIdx.x) {
         OptixClusterAccelBuildInputTemplatesArgs a{};a.clusterIdOffset=s.clusterIdBase+id;a.sbtIndexOffset=s.sbt;
@@ -268,8 +200,10 @@ __global__ void resolveWaterMotion(SurfaceMotionInput input,
 
 struct Runtime::Impl {
     struct Bank {
+        struct ShipWave { Buffer heights,whitewater;kelvin::Cache cache; };
         Buffer patches,surfaces,arguments,clas,clasHandles,gas,gasHandle,gasArgs,tessellationInputs,tessellationStats,tessellationTotal,instanceTransforms;
         std::vector<std::unique_ptr<Buffer>> fields;
+        std::vector<std::array<std::unique_ptr<ShipWave>,zeno_water_device::MaxWakes>> shipWaves;
         std::vector<float> fieldTimes,fieldLoopDurations,fieldFoamLifetimes;
         std::vector<uint64_t> fieldGenerations;
         std::vector<Settings> settings;
@@ -297,7 +231,8 @@ struct Runtime::Impl {
     int motionActive=-1;
     uint64_t motionRevision=~uint64_t(0);
     Buffer staging,scratch{true},templateData,templateHandle,templateArgs,templateClasSize;
-    Buffer workA,workB,workCut,hashKeys,hashValues,split;
+    Buffer counters,workCut,hashKeys,hashValues,split;
+    unsigned cooperativeBlocks=0;
     uint32_t templateSbtLimit=0,templateClasStride=0;
     Pinned<uint32_t> templateSizeResult;
     bool templateReady=false;
@@ -319,7 +254,19 @@ struct Runtime::Impl {
         double submitMs=0;
     } selection;
     bool finishSelection(OptixDeviceContext,bool);
-    Impl(){check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));}
+    Impl(){
+        int device=0,cooperative=0;
+        check(cudaGetDevice(&device));
+        check(cudaDeviceGetAttribute(&cooperative,cudaDevAttrCooperativeLaunch,device));
+        if(cooperative) {
+            // Grid barriers require every block to be resident simultaneously.
+            int sms=0,blocks=0;
+            check(cudaDeviceGetAttribute(&sms,cudaDevAttrMultiProcessorCount,device));
+            check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,tessellation::selectOcean,256,0));
+            cooperativeBlocks=unsigned(std::min(64,sms*blocks));
+        }
+        check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+    }
     ~Impl(){
         if(stream)cudaStreamSynchronize(stream);
         for(auto& b:banks){if(b.wasRead)cudaEventSynchronize(b.read.event);if(b.wasAuxiliary)cudaEventSynchronize(b.auxiliary.event);}
@@ -480,10 +427,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     for(auto& s:settings) {
         validate(s);
         if(s.sbt>maxSbt)throw std::runtime_error("Water material binding exceeds the declared SBT range");
-        if(s.loopDuration>0.f) {
-            s.time=std::fmod(s.time,s.loopDuration);
-            if(s.time<0.f)s.time+=s.loopDuration;
-        }
+        s.wrapTime();
     }
     for(auto v:view.eye)if(!std::isfinite(v))throw std::runtime_error("Nonfinite water camera");
     for(const auto& axis:{view.right,view.up,view.front})for(float v:axis)if(!std::isfinite(v))throw std::runtime_error("Nonfinite water camera basis");
@@ -559,6 +503,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     while(p.spectra.size()<settings.size()){p.spectra.emplace_back();p.generations.push_back(0);}
     while(b.fields.size()<settings.size()) {
         b.fields.push_back(std::make_unique<Buffer>());
+        b.shipWaves.emplace_back();
         b.fieldTimes.push_back(std::numeric_limits<float>::quiet_NaN());
         b.fieldLoopDurations.push_back(0);b.fieldFoamLifetimes.push_back(0);b.fieldGenerations.push_back(0);
     }
@@ -593,13 +538,22 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         std::copy(s.center.begin(),s.center.end(),t.center);std::copy(s.size.begin(),s.size.end(),t.size);std::copy(view.eye.begin(),view.eye.end(),t.eye);
         std::copy(view.right.begin(),view.right.end(),t.right);std::copy(view.up.begin(),view.up.end(),t.up);std::copy(view.front.begin(),view.front.end(),t.front);t.tanX=view.tanX;t.tanY=view.tanY;
         t.choppiness=p.spectra[i]->strength(s.choppiness);
-        t.projection=view.projection;t.amplitude=s.rmsHeight();t.edgePixels=s.edgePixels;t.ellipse=s.ellipse;t.capacity=s.maxClusters;t.offset=offset;t.hashOffset=hashCapacity;
+        t.projection=view.projection;t.amplitude=s.rmsHeight()+.125f*s.wakeAmplitude();t.edgePixels=s.edgePixels;t.ellipse=s.ellipse;t.capacity=s.maxClusters;t.offset=offset;t.hashOffset=hashCapacity;
         if(s.infinite) {
             t.center[0]=domains[i].x;t.center[2]=domains[i].z;
             t.size[0]=t.size[1]=domains[i].width;t.ellipse=0;
             t.oceanFadeEnd=domains[i].fadeEnd;
             const auto& variance=p.spectra[i]->variance;
             std::copy(variance.begin(),variance.end(),t.variance);
+            for(const auto& w:s.wakes)if(w.amplitude>0.f) {
+                // A camera-independent bound also works on an otherwise flat ocean.
+                const float k=6.2831853f/std::min(w.width,w.wavelength);
+                const float h2=w.amplitude*w.amplitude;
+                auto& region=t.wakes[t.wakeCount++];
+                region.variance=make_float3(h2,h2*k*k,h2*k*k*k*k);
+                const auto box=wakeBounds(s,w);
+                region.bounds=make_float4(box[0],box[1],box[2],box[3]);
+            }
         }
         const auto world=mega::compose(s.poolToWorld,s.objectToGeometry);
         std::copy(world.begin(),world.end(),t.objectToWorld);
@@ -614,8 +568,10 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     const size_t capacity=selectTopology?offset:p.banks[p.active].stats.clusters;
     b.patches.reserve(capacity*sizeof(zeno_water_device::Patch),p.stream);
     b.tessellationTotal.reserve(sizeof(TessellationStats),p.stream);
+    const bool cooperative=selectTopology && settings.size()==1 && settings.front().infinite &&
+                           capacity>=4096 && p.cooperativeBlocks>1;
     if(selectTopology) {
-        p.workA.reserve(capacity*sizeof(zeno_water_device::Patch),p.stream);p.workB.reserve(capacity*sizeof(zeno_water_device::Patch),p.stream);
+        if(cooperative)p.counters.reserve(sizeof(tessellation::Counters),p.stream);
         p.workCut.reserve(capacity*sizeof(zeno_water_device::Patch),p.stream);p.split.reserve(capacity*sizeof(unsigned int),p.stream);
         p.hashKeys.reserve(hashCapacity*sizeof(tessellation::Key),p.stream);p.hashValues.reserve(hashCapacity*sizeof(unsigned int),p.stream);
         b.tessellationInputs.reserve(settings.size()*sizeof(TessellationInput),p.stream);
@@ -636,15 +592,36 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             // once. Growing between FFT and fill can pin an extra pool block.
             const size_t vertexBytes=(!selectTopology || !canReuseCut)?capacity*GridVertices*sizeof(float3):0;
             p.staging.reserve(std::max(spectrum.transformBytes,vertexBytes),p.stream);
-            evolve<<<dim3((size+255)/256,s.cascades),256,0,p.stream>>>(ptr<const float2>(spectrum.initial.p),ptr<float2>(p.staging.p),s.resolution,s.period,s.depth,s.time,s.loopDuration,horizontal,lifetime);
+            fft::evolve<<<dim3((size+255)/256,s.cascades),256,0,p.stream>>>(ptr<const float2>(spectrum.initial.p),ptr<float2>(p.staging.p),s.resolution,s.period,s.depth,s.time,s.loopDuration,horizontal,lifetime);
             fftCheck(cufftExecC2C(spectrum.plan,ptr<cufftComplex>(p.staging.p),ptr<cufftComplex>(p.staging.p),CUFFT_INVERSE));
-            packField<<<(total+255)/256,256,0,p.stream>>>(ptr<const float2>(p.staging.p),ptr<float4>(b.fields[i]->p),size,total,horizontal,lifetime>0.f);
+            fft::packField<<<(total+255)/256,256,0,p.stream>>>(ptr<const float2>(p.staging.p),ptr<float4>(b.fields[i]->p),size,total,horizontal,lifetime>0.f);
             b.fieldFoamLifetimes[i]=lifetime;
             b.fieldTimes[i]=s.time;b.fieldLoopDurations[i]=s.loopDuration;b.fieldGenerations[i]=p.generations[i];
         }
         auto& d=b.uploadSurfaces.data[i];d={};d.field=ptr<const float4>(b.fields[i]->p);d.ocean=domains[i];
         std::copy(s.center.begin(),s.center.end(),d.center);std::copy(s.size.begin(),s.size.end(),d.size);
         d.foamThreshold=s.foamThreshold;d.foamLifetime=lifetime;
+        d.wakeCount=unsigned(s.wakes.size());
+        auto& ships=b.shipWaves[i];
+        for(unsigned j=0;j<ships.size();++j) {
+            auto& ship=ships[j];
+            auto& source=d.wakes[j];
+            if(j<d.wakeCount)source.wake=s.wakes[j];
+            if(j>=d.wakeCount || !kelvin::moving(source.wake)) {
+                if(ship) {
+                    ship->heights.release(p.stream);ship->whitewater.release(p.stream);
+                    ship.reset();
+                }
+                continue;
+            }
+            if(!ship)ship=std::make_unique<Impl::Bank::ShipWave>();
+            ship->heights.reserve(kelvin::gridBytes,p.stream);
+            source.grid=ship->cache.update(s,source.wake,ptr<float>(ship->heights.p),p.stream);
+            if(source.wake.foam>0.f) {
+                ship->whitewater.reserve(whitewater::bytes,p.stream);
+                whitewater::evaluate(source.grid,source.wake,ptr<unsigned>(ship->whitewater.p),p.stream);
+            } else ship->whitewater.release(p.stream);
+        }
         d.choppiness=strength;d.period=s.period;d.amplitude=s.rmsHeight();d.boundaryWidth=s.boundaryWidth;d.resolution=s.resolution;d.cascades=s.cascades;d.ellipse=s.ellipse;d.sbt=s.sbt;
         std::copy(s.objectToGeometry.begin(),s.objectToGeometry.end(),d.objectToGeometry);
         const auto inverse=mega::inverse(s.objectToGeometry);std::copy(inverse.begin(),inverse.end(),d.geometryToObject);
@@ -658,8 +635,20 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     b.fftEnd.record(p.stream);
     unsigned int fillClusters=unsigned(capacity);
     if(selectTopology) {
-        tessellation::select<<<unsigned(settings.size()),256,0,p.stream>>>(ptr<const TessellationInput>(b.tessellationInputs.p),ptr<zeno_water_device::Patch>(p.workA.p),
-            ptr<zeno_water_device::Patch>(p.workB.p),ptr<zeno_water_device::Patch>(p.workCut.p),ptr<tessellation::Key>(p.hashKeys.p),ptr<unsigned int>(p.hashValues.p),ptr<unsigned int>(p.split.p),ptr<TessellationStats>(b.tessellationStats.p));
+        auto* inputs=ptr<TessellationInput>(b.tessellationInputs.p);
+        auto* cut=ptr<zeno_water_device::Patch>(p.workCut.p);
+        auto* keys=ptr<tessellation::Key>(p.hashKeys.p);
+        auto* values=ptr<unsigned>(p.hashValues.p);
+        auto* split=ptr<unsigned>(p.split.p);
+        auto* stats=ptr<TessellationStats>(b.tessellationStats.p);
+        if(cooperative) {
+            auto* counters=ptr<tessellation::Counters>(p.counters.p);
+            void* args[]={&inputs,&cut,&keys,&values,&split,&stats,&counters};
+            check(cudaLaunchCooperativeKernel(reinterpret_cast<void*>(tessellation::selectOcean),
+                                              p.cooperativeBlocks,256,args,0,p.stream));
+        } else {
+            tessellation::select<<<unsigned(settings.size()),256,0,p.stream>>>(inputs,cut,keys,values,split,stats);
+        }
         tessellation::compact<<<unsigned(settings.size()),256,0,p.stream>>>(ptr<const TessellationInput>(b.tessellationInputs.p),unsigned(settings.size()),ptr<const TessellationStats>(b.tessellationStats.p),
             ptr<const zeno_water_device::Patch>(p.workCut.p),ptr<zeno_water_device::Patch>(b.patches.p),ptr<TessellationStats>(b.tessellationTotal.p));
     } else {
@@ -753,8 +742,21 @@ void Runtime::commitMotion() {
         // both horizontal offsets; normal derivatives and foam stay in the render bank.
         const auto bytes=size_t(surface.resolution)*surface.resolution*surface.cascades*sizeof(float4);
         if(!sameFields) {
-            p.motionFields[i]->reserve(bytes,0);
+            size_t total=bytes;
+            for(unsigned j=0;j<surface.wakeCount;++j)
+                if(surface.wakes[j].grid.heights)total+=kelvin::gridBytes;
+            p.motionFields[i]->reserve(total,0);
             check(cudaMemcpyAsync(ptr<void>(p.motionFields[i]->p),surface.field,bytes,cudaMemcpyDeviceToDevice,0));
+        }
+        // Own each moving source's history before either render bank can be reused.
+        auto dst=p.motionFields[i]->p+bytes;
+        for(unsigned j=0;j<surface.wakeCount;++j) {
+            auto& grid=surface.wakes[j].grid;
+            grid.whitewater=nullptr;
+            if(!grid.heights)continue;
+            if(!sameFields)check(cudaMemcpyAsync(ptr<void>(dst),grid.heights,kelvin::gridBytes,cudaMemcpyDeviceToDevice,0));
+            grid.heights=ptr<const float>(dst);
+            dst+=kelvin::gridBytes;
         }
         surface.foamLifetime=0.f; // Previous positions never sample whitecap history.
         surface.field=ptr<const float4>(p.motionFields[i]->p);p.motionUpload.data[i]=surface;
@@ -777,10 +779,11 @@ zeno_water_device::Launch Runtime::launch() const {
 Statistics Runtime::statistics() const {
     const auto& p=*impl;Statistics s=p.active>=0?p.banks[p.active].stats:Statistics{};s.pending=p.pending>=0 || p.selection.bank>=0;
     s.bytes=p.staging.bytes+p.scratch.bytes+p.templateData.bytes+p.templateHandle.bytes+p.templateArgs.bytes+p.templateClasSize.bytes+
-        p.workA.bytes+p.workB.bytes+p.workCut.bytes+p.hashKeys.bytes+p.hashValues.bytes+p.split.bytes;
+        p.counters.bytes+p.workCut.bytes+p.hashKeys.bytes+p.hashValues.bytes+p.split.bytes;
     for(const auto& b:p.banks) {
         s.bytes+=b.patches.bytes+b.surfaces.bytes+b.arguments.bytes+b.clas.bytes+b.clasHandles.bytes+b.gas.bytes+b.gasHandle.bytes+b.gasArgs.bytes+b.tessellationInputs.bytes+b.tessellationStats.bytes+b.tessellationTotal.bytes+b.instanceTransforms.bytes;
         for(const auto& field:b.fields)s.bytes+=field->bytes;
+        for(const auto& ships:b.shipWaves)for(const auto& ship:ships)if(ship)s.bytes+=ship->heights.bytes+ship->whitewater.bytes;
     }
     for(const auto& spectrum:p.spectra)if(spectrum)s.bytes+=spectrum->initial.bytes+spectrum->workspace.bytes;
     s.bytes+=p.motionSurfaces.bytes;

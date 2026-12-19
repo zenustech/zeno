@@ -122,6 +122,7 @@ struct MatInput {
     float2 barys2;
     float3* vertices;
     uint3 vertex_idx;
+    float waterBubbles=0.f;
     // Optional corner UVs for procedural triangles without mesh GAS metadata.
     const float2* triangleUVs=nullptr;
 

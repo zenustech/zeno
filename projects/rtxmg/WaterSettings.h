@@ -1,0 +1,102 @@
+#pragma once
+#include "WaterWake.h"
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <stdexcept>
+#include <vector>
+
+namespace zeno::water {
+struct SeaState {
+    bool jonswap=false;
+    float peakPeriod=0.f, peakEnhancement=3.3f, windSpread=0.f;
+    float swellHeight=0.f, swellPeriod=10.f, swellSpread=10.f;
+    std::array<float,2> swellDirection{1.f,0.f};
+    bool operator==(const SeaState& b) const {
+        return jonswap==b.jonswap && peakPeriod==b.peakPeriod && peakEnhancement==b.peakEnhancement &&
+               windSpread==b.windSpread && swellHeight==b.swellHeight && swellPeriod==b.swellPeriod &&
+               swellSpread==b.swellSpread && swellDirection==b.swellDirection;
+    }
+};
+struct Settings {
+    std::array<float,3> center{0,0,0};
+    std::array<float,2> size{10,10}, wind{1,0};
+    float amplitude=.008f, period=12.f, windSpeed=3.f, depth=1.f;
+    SeaState sea;
+    std::vector<zeno_water_device::Wake> wakes;
+    float wakeAmplitude() const {
+        float total=0.f;
+        for(const auto& w:wakes)total+=w.amplitude;
+        return total;
+    }
+    float extentScale() const { return rmsHeight()+wakeAmplitude(); }
+    void wrapTime() {
+        if(loopDuration>0.f) {
+            time=std::fmod(time,loopDuration);
+            if(time<0.f)time+=loopDuration;
+        }
+    }
+    float rmsHeight() const {
+        return sea.swellHeight>0.f?std::hypot(amplitude,.25f*sea.swellHeight):amplitude;
+    }
+    float time=0, loopDuration=0, edgePixels=2.f, boundaryWidth=.1f;
+    uint32_t resolution=256, seed=42, maxClusters=8192, ellipse=0;
+    bool infinite=false;
+    bool stabilizeRR=false; // Scene-level postprocessing, independent of the FFT and GAS.
+    float choppiness=0.f, foamThreshold=.24f, foamLifetime=0.f;
+    uint32_t cascades=1; // period is the largest domain, resolution is per cascade
+    uint32_t sbt=0; // Resolved renderer binding; never part of the node descriptor.
+    uint32_t clusterIdBase=0;
+    std::array<float,12> objectToGeometry{1,0,0,0,0,1,0,0,0,0,1,0};
+    std::array<float,12> poolToWorld{1,0,0,0,0,1,0,0,0,0,1,0};
+    // Additional scene placements share one local-space GAS. Tessellation uses
+    // the maximum demand of their world-space projections.
+    std::vector<std::array<float,12>> instanceTransforms;
+    bool operator==(const Settings& b) const;
+    bool operator!=(const Settings& b) const { return !(*this==b); }
+};
+
+// Graph probes and the renderer cross the same serialized resource boundary.
+template<class Json>
+Settings readSettings(const Json& json) {
+    Settings s;
+    s.center=json.at("center").template get<std::array<float,3>>();s.size=json.at("size").template get<std::array<float,2>>();
+    s.wind=json.at("wind").template get<std::array<float,2>>();
+    s.amplitude=json.at("amplitude");s.period=json.at("period");s.windSpeed=json.at("windSpeed");s.depth=json.at("depth");
+    auto& sea=s.sea;
+    sea.jonswap=json.value("spectrum",std::string("Phillips"))=="JONSWAP";
+    sea.peakPeriod=json.value("peakPeriod",sea.peakPeriod);
+    sea.peakEnhancement=json.value("peakEnhancement",sea.peakEnhancement);
+    sea.windSpread=json.value("windSpread",sea.windSpread);
+    sea.swellHeight=json.value("swellHeight",sea.swellHeight);
+    sea.swellDirection=json.value("swellDirection",sea.swellDirection);
+    sea.swellPeriod=json.value("swellPeriod",sea.swellPeriod);
+    sea.swellSpread=json.value("swellSpread",sea.swellSpread);
+    if(sea.jonswap && sea.peakPeriod==0.f && s.windSpeed==0.f)s.amplitude=0.f;
+    s.time=json.at("time");s.edgePixels=json.at("edgePixels");
+    s.loopDuration=json.value("loopDuration",0.f);
+    s.infinite=json.value("infinite",false);
+    s.stabilizeRR=json.value("stabilizeRR",false);
+    s.choppiness=json.value("choppiness",0.f);
+    s.foamThreshold=json.value("foamThreshold",s.foamThreshold);
+    s.foamLifetime=json.value("foamLifetime",s.foamLifetime);
+    s.cascades=json.value("cascades",1u);
+    s.boundaryWidth=json.at("boundaryWidth");s.resolution=json.at("resolution");s.seed=json.at("seed");
+    s.maxClusters=json.at("maxClusters");s.ellipse=json.at("ellipse");
+    const auto append=[&](const auto& w) {
+        if(s.wakes.size()>=zeno_water_device::MaxWakes)
+            throw std::runtime_error("Too many WaterWake sources on one surface");
+        s.wakes.push_back({w.at("x"),w.at("z"),w.at("fx"),w.at("fz"),w.at("speed"),w.at("width"),
+                w.at("length"),w.at("wavelength"),w.at("amplitude"),w.at("foam"),w.at("phase"),w.at("phaseRate"),
+                w.value("hullLength",0.f),w.value("propeller",true)});
+    };
+    if(json.contains("wake"))append(json.at("wake")); // Single-source descriptors from saved frames.
+    if(json.contains("wakes")) {
+        const auto& sources=json.at("wakes");
+        if(!sources.is_array())throw std::runtime_error("Expected an array of water wake sources");
+        for(const auto& w:sources)append(w);
+    }
+    return s;
+}
+} // namespace zeno::water

@@ -213,30 +213,8 @@ public:
         if(megaSurfaceSettings.empty()&&megaSurfaces){megaSurfaces.reset();megaSurfaceRootDirty=true;}
     }
     void preloadWater(const std::string& key,const Json& json,const std::string& material,const std::string& objectName) {
-        zeno::water::Settings s;
-        s.center=json.at("center").get<std::array<float,3>>();s.size=json.at("size").get<std::array<float,2>>();
-        s.wind=json.at("wind").get<std::array<float,2>>();
-        s.amplitude=json.at("amplitude");s.period=json.at("period");s.windSpeed=json.at("windSpeed");s.depth=json.at("depth");
-        auto& sea=s.sea;
-        sea.jonswap=json.value("spectrum",std::string("Phillips"))=="JONSWAP";
-        sea.peakPeriod=json.value("peakPeriod",sea.peakPeriod);
-        sea.peakEnhancement=json.value("peakEnhancement",sea.peakEnhancement);
-        sea.windSpread=json.value("windSpread",sea.windSpread);
-        sea.swellHeight=json.value("swellHeight",sea.swellHeight);
-        sea.swellDirection=json.value("swellDirection",sea.swellDirection);
-        sea.swellPeriod=json.value("swellPeriod",sea.swellPeriod);
-        sea.swellSpread=json.value("swellSpread",sea.swellSpread);
-        if(sea.jonswap && sea.peakPeriod==0.f && s.windSpeed==0.f)s.amplitude=0.f;
-        s.time=json.at("time");s.edgePixels=json.at("edgePixels");
-        s.loopDuration=json.value("loopDuration",0.f);
-        s.infinite=json.value("infinite",false);
-        s.stabilizeRR=json.value("stabilizeRR",false);
-        s.choppiness=json.value("choppiness",0.f);
-        s.foamThreshold=json.value("foamThreshold",s.foamThreshold);
-        s.foamLifetime=json.value("foamLifetime",s.foamLifetime);
-        s.cascades=json.value("cascades",1u);
-        s.boundaryWidth=json.at("boundaryWidth");s.resolution=json.at("resolution");s.seed=json.at("seed");
-        s.maxClusters=json.at("maxClusters");s.ellipse=json.at("ellipse");zeno::water::validate(s);
+        const auto s=zeno::water::readSettings(json);
+        zeno::water::validate(s);
         // Graphics constructors can register several water nodes in parallel.
         static std::mutex registrationMutex;
         const std::lock_guard<std::mutex> registration(registrationMutex);

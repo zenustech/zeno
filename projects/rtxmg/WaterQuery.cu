@@ -1,0 +1,183 @@
+#include "WaterQuery.h"
+#include "WaterFFT.cuh"
+#include "WaterSampling.h"
+#include "WaterKelvin.cuh"
+#include <cufft.h>
+#include <limits>
+#include <cfloat>
+#include <climits>
+
+namespace zeno::water {
+namespace {
+using namespace zeno_water_device;
+
+void check(cudaError_t e) {
+    if(e!=cudaSuccess)throw std::runtime_error(std::string("Water query: ")+cudaGetErrorString(e));
+}
+void check(cufftResult e) {
+    if(e!=CUFFT_SUCCESS)throw std::runtime_error("Water query cuFFT: "+std::to_string(int(e)));
+}
+template<class T> struct Buffer {
+    T* data=nullptr;
+    size_t capacity=0;
+    ~Buffer(){if(data)cudaFree(data);}
+    void reserve(size_t n) {
+        if(n<=capacity)return;
+        T* next=nullptr;
+        check(cudaMalloc(&next,n*sizeof(T)));
+        if(data)cudaFree(data);
+        data=next;capacity=n;
+    }
+};
+
+__global__ void packVelocity(const float2* src,float4* field,unsigned count,unsigned stride,bool horizontal) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=stride)return;
+    auto d=horizontal?src[stride+i]:make_float2(0.f,0.f);
+    field[i]=make_float4(src[i].x/count,d.x/count,d.y/count,0.f);
+}
+
+__device__ bool contains(const Surface& s,float x,float z) {
+    if(s.ocean.width)return true;
+    const float u=2.f*(x-s.center[0])/s.size[0],v=2.f*(z-s.center[2])/s.size[1];
+    return s.ellipse?u*u+v*v<=1.f:fmaxf(fabsf(u),fabsf(v))<=1.f;
+}
+
+__global__ void query(Surface s,const float4* rates,const Probe* probes,Contact* contacts,unsigned n,bool rest) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=n)return;
+    const auto target=probes[i];
+    float x=target.x,z=target.z;
+    if(!contains(s,x,z)) {
+        contacts[i]={x,s.center[1],z,0,1,0,0,0,0,x,z,0,0};return;
+    }
+    const bool lateral=s.choppiness>0.f;
+    Sample wave{};
+    Horizontal d{};
+    // Invert p = r + D(r). Near an overturn the Jacobian can be almost
+    // singular. Retry with a fixed point step and retain the best residual.
+    const float tol=2.e-5f+2.f*FLT_EPSILON*fmaxf(fabsf(x),fabsf(z));
+    float best=FLT_MAX,bestX=x,bestZ=z;
+    for(int step=0;step<9;++step) {
+        d={};
+        wave=sample(s,x,z,lateral?&d:nullptr);
+        if(!lateral || rest){best=0.f;break;}
+        const float ex=(x-target.x)+d.x,ez=(z-target.z)+d.z;
+        const float err=ex*ex+ez*ez;
+        if(err<best){best=err;bestX=x;bestZ=z;}
+        if(err<=tol*tol)break;
+        if(step==8) {
+            x=bestX;z=bestZ;d={};wave=sample(s,x,z,&d);
+            break;
+        }
+        const float a=1.f+d.xx,b=1.f+d.zz,det=a*b-d.xz*d.zx;
+        if(det>.08f && err<=best) {
+            x-=(b*ex-d.xz*ez)/det;z-=(a*ez-d.zx*ex)/det;
+        } else {
+            x=target.x-d.x;z=target.z-d.z;
+        }
+    }
+    Surface rate=s;rate.field=rates;
+    Horizontal speed{};
+    const auto vy=sample<true>(rate,x,z,lateral?&speed:nullptr);
+    float3 v=make_float3(speed.x,vy.height,speed.z);
+    addInteraction(s,x,z,wave,&d,nullptr,nullptr,&v);
+    d.slopes(wave.dx,wave.dz);
+    const float inv=rsqrtf(1.f+wave.dx*wave.dx+wave.dz*wave.dz);
+    contacts[i]={x+d.x,s.center[1]+wave.height,z+d.z,-wave.dx*inv,inv,-wave.dz*inv,
+                 v.x,v.y,v.z,x,z,sqrtf(best),int(best<=16.f*tol*tol && contains(s,x,z))};
+}
+} // namespace
+
+struct QueryField::Impl {
+    Settings key;
+    spectrum::Moments variance{};
+    cudaStream_t stream=nullptr;
+    cufftHandle plan=0;
+    Buffer<float2> initial,work;
+    Buffer<float4> field;
+    std::array<Buffer<float>,MaxWakes> wakeHeights;
+    std::array<kelvin::Cache,MaxWakes> wakes;
+    Buffer<Probe> input;
+    Buffer<Contact> output;
+    float lastTime=std::numeric_limits<float>::quiet_NaN(),lastLoop=0.f;
+    bool horizontal=false;
+    ~Impl() {
+        if(stream)cudaStreamSynchronize(stream);
+        if(plan)cufftDestroy(plan);
+        if(stream)cudaStreamDestroy(stream);
+    }
+    bool matches(const Settings& s) const {
+        return key.sea==s.sea && key.amplitude==s.amplitude && key.period==s.period &&
+               key.depth==s.depth && key.windSpeed==s.windSpeed && key.wind==s.wind &&
+               key.seed==s.seed && key.cascades==s.cascades && key.resolution==s.resolution &&
+               (key.choppiness>0.f)==(s.choppiness>0.f);
+    }
+    void initialize(const Settings& s) {
+        key=s;
+        check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking));
+        const auto n=s.resolution,count=n*n,total=count*s.cascades;
+        std::vector<float2> src(total);
+        spectrum::generate(s,src.data(),variance);
+        horizontal=fft::strength(variance,s.choppiness)>0.f;
+        const int planes=horizontal?6:4;
+        initial.reserve(total);work.reserve(total*planes);field.reserve(total*(horizontal?3:2));
+        check(cudaMemcpyAsync(initial.data,src.data(),total*sizeof(float2),cudaMemcpyHostToDevice,stream));
+        check(cudaStreamSynchronize(stream));
+        int dims[2]{int(n),int(n)};
+        check(cufftPlanMany(&plan,2,dims,nullptr,1,int(count),nullptr,1,int(count),CUFFT_C2C,planes*s.cascades));
+        check(cufftSetStream(plan,stream));
+    }
+    void evaluate(const Settings& s,const Probe* probes,Contact* results,unsigned n,bool rest) {
+        const unsigned count=s.resolution*s.resolution,total=count*s.cascades;
+        input.reserve(n);output.reserve(n);
+        auto rates=field.data+total*(horizontal?2:1);
+        if(lastTime!=s.time || lastLoop!=s.loopDuration) {
+            fft::evolve<true><<<dim3((count+255)/256,s.cascades),256,0,stream>>>(
+                initial.data,work.data,s.resolution,s.period,s.depth,s.time,s.loopDuration,horizontal);
+            check(cudaGetLastError());
+            check(cufftExecC2C(plan,work.data,work.data,CUFFT_INVERSE));
+            fft::packField<<<(total+255)/256,256,0,stream>>>(work.data,field.data,count,total,horizontal);
+            packVelocity<<<(total+255)/256,256,0,stream>>>(work.data+total*(horizontal?4:3),rates,count,total,horizontal);
+            check(cudaGetLastError());
+        }
+        Surface surface{};
+        std::copy(s.center.begin(),s.center.end(),surface.center);
+        std::copy(s.size.begin(),s.size.end(),surface.size);
+        surface.field=field.data;surface.period=s.period;surface.amplitude=s.rmsHeight();
+        surface.choppiness=fft::strength(variance,s.choppiness);surface.boundaryWidth=s.boundaryWidth;
+        surface.resolution=s.resolution;surface.cascades=s.cascades;surface.ellipse=s.ellipse;
+        surface.ocean.width=s.infinite?1.f:0.f;
+        surface.wakeCount=unsigned(s.wakes.size());
+        for(unsigned i=0;i<surface.wakeCount;++i) {
+            auto& source=surface.wakes[i];
+            source.wake=s.wakes[i];
+            if(!kelvin::moving(source.wake))continue;
+            wakeHeights[i].reserve(WakeCols*WakeRows);
+            source.grid=wakes[i].update(s,source.wake,wakeHeights[i].data,stream);
+        }
+        check(cudaMemcpyAsync(input.data,probes,n*sizeof(Probe),cudaMemcpyHostToDevice,stream));
+        query<<<(n+127)/128,128,0,stream>>>(surface,rates,input.data,output.data,n,rest);
+        check(cudaGetLastError());
+        check(cudaMemcpyAsync(results,output.data,n*sizeof(Contact),cudaMemcpyDeviceToHost,stream));
+        check(cudaStreamSynchronize(stream));
+        lastTime=s.time;lastLoop=s.loopDuration;
+    }
+};
+QueryField::QueryField()=default;
+QueryField::~QueryField()=default;
+
+std::vector<Contact> QueryField::evaluate(Settings s,const std::vector<Probe>& probes,bool rest) {
+    validateField(s);s.wrapTime();
+    if(probes.empty())return {};
+    if(probes.size()>UINT_MAX-127)throw std::runtime_error("Too many water probes");
+    for(auto p:probes)if(!std::isfinite(p.x)||!std::isfinite(p.z))throw std::runtime_error("Nonfinite water probe");
+    if(!impl || !impl->matches(s)) {
+        impl.reset();
+        auto next=std::make_unique<Impl>();next->initialize(s);impl=std::move(next);
+    }
+    std::vector<Contact> results(probes.size());
+    impl->evaluate(s,probes.data(),results.data(),unsigned(probes.size()),rest);
+    return results;
+}
+}

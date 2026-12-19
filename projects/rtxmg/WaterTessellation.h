@@ -1,11 +1,16 @@
 #pragma once
 #include "WaterDevice.h"
+#include <cooperative_groups.h>
+#include <cfloat>
 
 namespace zeno::water {
 struct TessellationInput {
     float center[3],size[2],eye[3],projection,amplitude,edgePixels;
     float right[3],up[3],front[3],tanX,tanY;
     float oceanFadeEnd, choppiness;
+    struct WakeRegion { float4 bounds; float3 variance; };
+    unsigned wakeCount;
+    WakeRegion wakes[zeno_water_device::MaxWakes];
     float3 variance[zeno_water_device::MaxCascades]; // height, slope, curvature
     unsigned int ellipse,capacity,offset,hashOffset,hashSize;
     float objectToWorld[12];
@@ -30,7 +35,7 @@ __device__ unsigned int hash(Key k,unsigned int mask) {
     k^=k>>33;k*=0xff51afd7ed558ccdULL;k^=k>>33;
     return unsigned(k)&mask;
 }
-__device__ unsigned int neighbor(Patch p,int direction,const Key* keys,const unsigned int* values,unsigned int mask) {
+__device__ unsigned int neighbor(Patch p,int direction,const Key* keys,const unsigned int* values,unsigned int mask,int minGap=0) {
     const int lattice=1<<OceanMaxDepth,span=lattice>>p.depth,x=int(p.x)*span,y=int(p.y)*span;
     int qx=x+span/2,qy=y+span/2;
     if(direction==0)qy=y-1;else if(direction==1)qx=x+span;
@@ -40,7 +45,7 @@ __device__ unsigned int neighbor(Patch p,int direction,const Key* keys,const uns
     // boundary, for example, cannot meet a coarser patch at any level.
     const unsigned boundary=(direction&1)?p.x+(direction==1):p.y+(direction==2);
     const int last=int(p.depth)-(__ffs(int(boundary))-1);
-    for(int depth=int(p.depth);depth>=last;--depth) {
+    for(int depth=int(p.depth)-minGap;depth>=last;--depth) {
         const auto k=key(unsigned(qx)>>(OceanMaxDepth-depth),unsigned(qy)>>(OceanMaxDepth-depth),unsigned(depth));
         auto slot=hash(k,mask);
         while(keys[slot] && keys[slot]!=k)slot=(slot+1)&mask;
@@ -50,8 +55,8 @@ __device__ unsigned int neighbor(Patch p,int direction,const Key* keys,const uns
 }
 __device__ float2 ellipseBounds(float lo,float hi,float a,float b) {
     const float closest=a<=0 && b>=0?0.f:fminf(fabsf(a),fabsf(b)),farthest=fmaxf(fabsf(a),fabsf(b));
-    const float small=sqrtf(fmaxf(0.f,1.f-farthest*farthest*.5f)),large=sqrtf(fmaxf(0.f,1.f-closest*closest*.5f));
-    return make_float2(lo*(lo<0?large:small),hi*(hi>0?large:small));
+    const float narrow=sqrtf(fmaxf(0.f,1.f-farthest*farthest*.5f)),large=sqrtf(fmaxf(0.f,1.f-closest*closest*.5f));
+    return make_float2(lo*(lo<0?large:narrow),hi*(hi>0?large:narrow));
 }
 // Limit ocean refinement by the projected interpolation error as well as
 // projected edge length. Spectral moments are independent of wave phase, so
@@ -60,12 +65,21 @@ __device__ float2 ellipseBounds(float lo,float hi,float a,float b) {
 // factor of 1/2. Limit each band's error by its own slope and height before
 // summing variances. Tiny ripples must not force swell-sized displacements.
 __host__ __device__ inline float oceanRate(const TessellationInput& s,float step,float distance,bool visible,
-                           float horizontalScale=1.f,float verticalScale=1.f) {
+                           float horizontalScale=1.f,float verticalScale=1.f,
+                           float4 patch={-FLT_MAX,-FLT_MAX,FLT_MAX,FLT_MAX}) {
     float error2=0;
     const float h2=step*step;
     #pragma unroll
     for(unsigned band=0;band<zeno_water_device::MaxCascades;++band) {
         const auto v=s.variance[band];
+        error2+=fminf(4.f*v.x,h2*fminf(.5f*v.y,.0625f*h2*v.z));
+    }
+    // The host capacity estimate includes every source. During subdivision
+    // each patch only pays for frequencies from wakes passing through it.
+    for(unsigned i=0;i<s.wakeCount;++i) {
+        const auto b=s.wakes[i].bounds;
+        if(patch.x>b.z || patch.z<b.x || patch.y>b.w || patch.w<b.y)continue;
+        const auto v=s.wakes[i].variance;
         error2+=fminf(4.f*v.x,h2*fminf(.5f*v.y,.0625f*h2*v.z));
     }
     const float magnification=1.f+s.tanX*s.tanX+s.tanY*s.tanY;
@@ -128,7 +142,7 @@ __device__ float projectedIdentity(const TessellationInput& s,Patch p) {
         }
     }
     if(s.oceanFadeEnd>0.f)
-        return oceanRate(s,s.size[0]*span/zeno_water_device::GridSegments,distance,visible);
+        return oceanRate(s,s.size[0]*span/zeno_water_device::GridSegments,distance,visible,1.f,1.f,make_float4(x.x,z.x,x.y,z.y));
     if(visible && s.tanX>0 && s.tanY>0) {
         const float stepX=(x.y-x.x)/zeno_water_device::GridSegments,stepZ=(z.y-z.x)/zeno_water_device::GridSegments;
         float rate=0;
@@ -147,8 +161,7 @@ __device__ float projectedIdentity(const TessellationInput& s,Patch p) {
     // Complete coverage also retains water for reflection and refraction rays.
     return 1.5f*fmaxf(s.size[0],s.size[1])*span*s.projection/(distance*zeno_water_device::GridSegments*(visible?1.f:16.f));
 }
-__device__ float projectedWorld(const TessellationInput& s,Patch p) {
-    if(!s.transformed)return projectedIdentity(s,p);
+__device__ float projectedWorld(const TessellationInput& s,Patch p,const float* objectToWorld) {
     const float span=ldexpf(1.f,-int(p.depth));
     float2 x=make_float2(2.f*p.x*span-1.f,2.f*(p.x+1)*span-1.f);
     float2 z=make_float2(1.f-2.f*(p.y+1)*span,1.f-2.f*p.y*span);
@@ -162,10 +175,10 @@ __device__ float projectedWorld(const TessellationInput& s,Patch p) {
     const float localExtent[3]{(x.y-x.x)*.5f,8.f*s.amplitude,(z.y-z.x)*.5f};
     float center[3],extent[3],distance2=0;
     for(unsigned r=0;r<3;++r) {
-        center[r]=s.objectToWorld[r*4+3]-s.eye[r];extent[r]=0;
-        for(unsigned c=0;c<3;++c){center[r]+=s.objectToWorld[r*4+c]*localCenter[c];extent[r]+=fabsf(s.objectToWorld[r*4+c])*localExtent[c];}
+        center[r]=objectToWorld[r*4+3]-s.eye[r];extent[r]=0;
+        for(unsigned c=0;c<3;++c){center[r]+=objectToWorld[r*4+c]*localCenter[c];extent[r]+=fabsf(objectToWorld[r*4+c])*localExtent[c];}
         const float d=fmaxf(0.f,fabsf(center[r])-extent[r]);distance2+=d*d;
-        extent[r]+=pad*(fabsf(s.objectToWorld[4*r])+fabsf(s.objectToWorld[4*r+2]));
+        extent[r]+=pad*(fabsf(objectToWorld[4*r])+fabsf(objectToWorld[4*r+2]));
     }
     bool visible=true;
     if(s.tanX>0 && s.tanY>0)for(unsigned plane=0;plane<5;++plane) {
@@ -181,10 +194,10 @@ __device__ float projectedWorld(const TessellationInput& s,Patch p) {
     if(s.oceanFadeEnd>0.f) {
         float lengths[3]{};
         for(int axis=0;axis<3;++axis)for(int row=0;row<3;++row) {
-            const float a=s.objectToWorld[row*4+axis];lengths[axis]+=a*a;
+            const float a=objectToWorld[row*4+axis];lengths[axis]+=a*a;
         }
         return oceanRate(s,s.size[0]*span/zeno_water_device::GridSegments,sqrtf(distance2),visible,
-                         sqrtf(fmaxf(lengths[0],lengths[2])),sqrtf(lengths[1]));
+                         sqrtf(fmaxf(lengths[0],lengths[2])),sqrtf(lengths[1]),make_float4(x.x,z.x,x.y,z.y));
     }
     const float step[2]{(x.y-x.x)/zeno_water_device::GridSegments,(z.y-z.x)/zeno_water_device::GridSegments};
     if(visible && s.tanX>0 && s.tanY>0) {
@@ -193,14 +206,14 @@ __device__ float projectedWorld(const TessellationInput& s,Patch p) {
             const float local[3]{corner&1?x.y:x.x,s.center[1]+(corner&4?8.f:-8.f)*s.amplitude,corner&2?z.y:z.x};
             float q[3],depth=0,right=0,up=0;
             for(unsigned r=0;r<3;++r) {
-                q[r]=s.objectToWorld[r*4+3]-s.eye[r];for(unsigned c=0;c<3;++c)q[r]+=s.objectToWorld[r*4+c]*local[c];
+                q[r]=objectToWorld[r*4+3]-s.eye[r];for(unsigned c=0;c<3;++c)q[r]+=objectToWorld[r*4+c]*local[c];
                 depth+=q[r]*s.front[r];right+=q[r]*s.right[r];up+=q[r]*s.up[r];
             }
             depth=fmaxf(depth,.01f);
             for(unsigned axis=0;axis<2;++axis) {
                 float df=0,dr=0,du=0;
                 for(unsigned r=0;r<3;++r) {
-                    const auto d=s.objectToWorld[r*4+axis*2]*step[axis];
+                    const auto d=objectToWorld[r*4+axis*2]*step[axis];
                     df+=d*s.front[r];dr+=d*s.right[r];du+=d*s.up[r];
                 }
                 dr=dr*depth-right*df;du=du*depth-up*df;
@@ -211,7 +224,7 @@ __device__ float projectedWorld(const TessellationInput& s,Patch p) {
     }
     float longest=0;
     for(unsigned axis=0;axis<2;++axis) {
-        float length2=0;for(unsigned r=0;r<3;++r){const auto d=s.objectToWorld[r*4+axis*2]*s.size[axis];length2+=d*d;}
+        float length2=0;for(unsigned r=0;r<3;++r){const auto d=objectToWorld[r*4+axis*2]*s.size[axis];length2+=d*d;}
         longest=fmaxf(longest,sqrtf(length2));
     }
     return 1.5f*longest*span*s.projection/(fmaxf(.01f,sqrtf(distance2))*zeno_water_device::GridSegments*(visible?1.f:16.f));
@@ -226,104 +239,117 @@ __device__ float projected(const TessellationInput& s,Patch p) {
         // displaced grid. The same 2:1 balancing pass stitches both regions.
         if(distance>=s.oceanFadeEnd)return 0.f;
     }
-    if(!s.instanceCount)return projectedWorld(s,p);
+    if(!s.instanceCount)return s.transformed?projectedWorld(s,p,s.objectToWorld):projectedIdentity(s,p);
     float error=0;
-    auto instance=s;instance.transformed=1;
-    for(unsigned i=0;i<s.instanceCount;++i) {
-        for(unsigned c=0;c<12;++c)instance.objectToWorld[c]=s.instanceTransforms[i*12+c];
-        error=fmaxf(error,projectedWorld(instance,p));
-    }
+    for(unsigned i=0;i<s.instanceCount;++i)
+        error=fmaxf(error,projectedWorld(s,p,s.instanceTransforms+i*12));
     return error;
 }
 
-// One cooperative block owns each bounded surface queue. Selection and 2:1
-// balancing stay on the GPU; indirect counts feed the subsequent OptiX build.
-__global__ void select(const TessellationInput* inputs,Patch* workA,Patch* workB,Patch* cut,
-                       Key* hashKeys,unsigned int* hashValues,unsigned int* split,TessellationStats* statistics) {
-    const unsigned int surface=blockIdx.x;const auto s=inputs[surface];
-    auto* a=workA+s.offset;auto* b=workB+s.offset;cut+=s.offset;split+=s.offset;
-    auto* keys=hashKeys+s.hashOffset;auto* values=hashValues+s.hashOffset;const auto mask=s.hashSize-1;
-    __shared__ unsigned int count,nextCount,overflow,changes,minDepth,maxDepth;
+// One queue per surface. Small cuts fit in one block; a large ocean can
+// distribute exactly the same refinement and balancing passes over an
+// entire cooperative grid. Only the queue end and depth range are shared.
+struct Counters {
+    unsigned end, minDepth, maxDepth;
+};
+
+__device__ inline void subdivide(Patch* patches,unsigned i,Patch p,unsigned capacity,Counters& state) {
+    // Replace the parent in place. New siblings are beyond the current pass's
+    // read range, even when several warps append at the same time.
+    const unsigned lanes=__activemask(),leader=__ffs(lanes)-1;
+    const unsigned lane=threadIdx.x&31;
+    unsigned first=0;
+    if(lane==leader)first=atomicAdd(&state.end,3u*__popc(lanes));
+    first=__shfl_sync(lanes,first,leader)+3u*__popc(lanes&((1u<<lane)-1));
+    if(first+3>capacity)return;
+    patches[i]={2*p.x,2*p.y,p.depth+1,0,p.surface};
+    for(unsigned k=1;k<4;++k)patches[first+k-1]={2*p.x+(k&1),2*p.y+(k>>1),p.depth+1,0,p.surface};
+}
+
+template<class Group>
+__device__ void selectSurface(Group group,unsigned surface,const TessellationInput& s,Patch* cut,
+                              Key* hashKeys,unsigned* hashValues,unsigned* split,
+                              TessellationStats* statistics,Counters& state) {
+    const unsigned rank=group.thread_rank(),stride=group.size();
+    auto* a=cut+s.offset;
+    auto* keys=hashKeys+s.hashOffset;
+    auto* values=hashValues+s.hashOffset;
+    split+=s.offset;
+    const auto mask=s.hashSize-1;
     float pixels=s.edgePixels;
     const unsigned depthLimit=s.oceanFadeEnd>0.f?OceanMaxDepth:MaxDepth;
-    for(unsigned int retry=0;retry<64;++retry,pixels*=1.5f) {
-        a=workA+s.offset;b=workB+s.offset;
-        if(!threadIdx.x){a[0]={0,0,0,0,surface};count=1;overflow=0;}
-        __syncthreads();
-        for(unsigned int level=0;level<depthLimit;++level) {
-            if(!threadIdx.x){nextCount=0;changes=0;}
-            __syncthreads();
-            for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x) {
-                auto p=a[i];
-                // A leaf accepted at this fixed threshold stays accepted at
-                // later levels. coarseEdges is scratch until balancing ends;
-                // avoid repeating its eight-corner projection at every level.
-                constexpr unsigned int accepted=1u<<31;
-                const bool refine=p.depth<depthLimit && !(p.coarseEdges&accepted) && projected(s,p)>pixels;
-                const auto n=refine?4u:1u,j=atomicAdd(&nextCount,n);
-                if(j+n>s.capacity){atomicExch(&overflow,1u);continue;}
-                if(refine) {
-                    atomicAdd(&changes,1u);
-                    for(unsigned int k=0;k<4;++k)b[j+k]={p.x*2+(k&1),p.y*2+(k>>1),p.depth+1,0,surface};
-                } else {p.coarseEdges=accepted;b[j]=p;}
-            }
-            __syncthreads();
-            if(__syncthreads_or(overflow!=0))break;
-            auto* swap=a;a=b;b=swap;
-            if(!threadIdx.x)count=nextCount;
-            __syncthreads();
-            if(!__syncthreads_or(changes!=0))break;
+    for(unsigned retry=0;retry<64;++retry,pixels*=1.5f) {
+        if(retry)group.sync();
+        if(!rank) {
+            a[0]={0,0,0,0,surface};
+            state={1,depthLimit,0};
         }
-        if(__syncthreads_or(overflow!=0))continue;
-        for(unsigned int pass=0;pass<=depthLimit;++pass) {
-            for(unsigned int i=threadIdx.x;i<s.hashSize;i+=blockDim.x)keys[i]=0;
-            for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x)split[i]=0;
-            if(!threadIdx.x){changes=0;nextCount=0;}
-            __syncthreads();
-            for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x) {
+        unsigned count=1;
+        for(unsigned level=0;level<depthLimit;++level) {
+            group.sync();
+            for(unsigned i=rank;i<count;i+=stride) {
+                const auto p=a[i];
+                // Accepted leaves are final until balancing or a budget retry.
+                if(p.coarseEdges)continue;
+                if(projected(s,p)>pixels)subdivide(a,i,p,s.capacity,state);
+                else a[i].coarseEdges=1;
+            }
+            group.sync();
+            const unsigned next=state.end;
+            if(next==count)break;
+            count=next;
+            if(count>s.capacity)break;
+        }
+        if(count>s.capacity)continue;
+        bool balanced=false;
+        for(unsigned pass=0;pass<=depthLimit;++pass) {
+            for(unsigned i=rank;i<s.hashSize;i+=stride)keys[i]=0;
+            for(unsigned i=rank;i<count;i+=stride)split[i]=0;
+            group.sync();
+            for(unsigned i=rank;i<count;i+=stride) {
                 const auto p=a[i];const auto k=key(p.x,p.y,p.depth);auto slot=hash(k,mask);
                 while(atomicCAS(keys+slot,Key(0),k)!=0)slot=(slot+1)&mask;
                 values[slot]=i;
             }
-            __syncthreads();
-            for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x)for(int edge=0;edge<4;++edge) {
-                const auto n=neighbor(a[i],edge,keys,values,mask);
-                if(n!=~0u && a[n].depth+1<a[i].depth)atomicExch(split+n,1u);
+            group.sync();
+            for(unsigned i=rank;i<count;i+=stride)for(int edge=0;edge<4;++edge) {
+                const auto n=neighbor(a[i],edge,keys,values,mask,2);
+                if(n!=~0u)atomicExch(split+n,1u);
             }
-            __syncthreads();
-            for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x)if(split[i])atomicAdd(&changes,1u);
-            __syncthreads();
-            if(!__syncthreads_or(changes!=0))break;
-            if(pass==depthLimit){if(!threadIdx.x)overflow=1;__syncthreads();break;}
-            for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x) {
-                const auto p=a[i];const auto n=split[i]?4u:1u,j=atomicAdd(&nextCount,n);
-                if(j+n>s.capacity){atomicExch(&overflow,1u);continue;}
-                if(split[i])for(unsigned int k=0;k<4;++k)b[j+k]={p.x*2+(k&1),p.y*2+(k>>1),p.depth+1,0,surface};
-                else b[j]=p;
-            }
-            __syncthreads();
-            if(__syncthreads_or(overflow!=0))break;
-            auto* swap=a;a=b;b=swap;
-            if(!threadIdx.x)count=nextCount;
-            __syncthreads();
+            group.sync();
+            for(unsigned i=rank;i<count;i+=stride)
+                if(split[i])subdivide(a,i,a[i],s.capacity,state);
+            group.sync();
+            const unsigned next=state.end;
+            if(next==count){balanced=true;break;}
+            count=next;
+            if(count>s.capacity)break;
         }
-        if(__syncthreads_or(overflow!=0))continue;
-        if(!threadIdx.x){minDepth=depthLimit;maxDepth=0;}
-        __syncthreads();
-        for(unsigned int i=threadIdx.x;i<count;i+=blockDim.x) {
-            auto p=a[i];p.coarseEdges=0;
-            for(int edge=0;edge<4;++edge) {
-                const auto n=neighbor(p,edge,keys,values,mask);
-                if(n!=~0u && a[n].depth<p.depth)p.coarseEdges|=1u<<edge;
-            }
-            atomicMin(&minDepth,p.depth);atomicMax(&maxDepth,p.depth);cut[i]=p;
+        if(!balanced)continue;
+        unsigned lo=depthLimit,hi=0;
+        for(unsigned i=rank;i<count;i+=stride) {
+            auto p=a[i];unsigned edges=0;
+            for(int edge=0;edge<4;++edge)
+                if(neighbor(p,edge,keys,values,mask,1)!=~0u)edges|=1u<<edge;
+            a[i].coarseEdges=edges;
+            lo=min(lo,p.depth);hi=max(hi,p.depth);
         }
-        __syncthreads();
-        if(!threadIdx.x)statistics[surface]={count,minDepth,maxDepth,retry!=0,pixels};
+        if(rank<count){atomicMin(&state.minDepth,lo);atomicMax(&state.maxDepth,hi);}
+        group.sync();
+        if(!rank)statistics[surface]={count,state.minDepth,state.maxDepth,retry!=0,pixels};
         return;
     }
-    // Even an extreme metric must leave a complete, bounded surface.
-    if(!threadIdx.x){cut[0]={0,0,0,0,surface};statistics[surface]={1,0,0,1,pixels};}
+    if(!rank){a[0]={0,0,0,0,surface};statistics[surface]={1,0,0,1,pixels};}
+}
+__global__ void select(const TessellationInput* inputs,Patch* cut,Key* hashKeys,unsigned* hashValues,
+                       unsigned* split,TessellationStats* statistics) {
+    __shared__ Counters state;
+    selectSurface(cooperative_groups::this_thread_block(),blockIdx.x,inputs[blockIdx.x],
+                  cut,hashKeys,hashValues,split,statistics,state);
+}
+__global__ void selectOcean(const TessellationInput* inputs,Patch* cut,Key* hashKeys,unsigned* hashValues,
+                            unsigned* split,TessellationStats* statistics,Counters* state) {
+    selectSurface(cooperative_groups::this_grid(),0,inputs[0],cut,hashKeys,hashValues,split,statistics,*state);
 }
 // The selector's hash table indexes the final cut before compaction. Compare
 // exact keys and stitched-edge masks without depending on atomic emission order.
@@ -333,7 +359,7 @@ __global__ void compare(const TessellationInput* inputs,const TessellationStats*
     const auto i=blockIdx.x*blockDim.x+threadIdx.x;
     if(previousCount!=total->clusters){if(!i)total->cutChanged=1;return;}
     if(i>=previousCount)return;
-    const auto p=previous[i];const auto s=inputs[p.surface];
+    const auto p=previous[i];const auto& s=inputs[p.surface];
     const auto* keys=hashKeys+s.hashOffset;const auto* values=hashValues+s.hashOffset;
     const auto k=key(p.x,p.y,p.depth);const auto mask=s.hashSize-1;
     // The extreme-budget fallback can emit a root without a hash table.

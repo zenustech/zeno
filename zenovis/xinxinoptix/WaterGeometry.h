@@ -63,16 +63,17 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
                                                             float3 position,const float4* worldToObject,
                                                             float2 offset,zeno_water_device::Horizontal* d,
                                                             zeno_water_device::SlopeFilter* guide=nullptr,
-                                                            float* foam=nullptr) {
+                                                            float* foam=nullptr,float* bubbles=nullptr) {
     if(!worldToObject || !s.ocean.width) {
         const auto local=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,position):position;
         const float x=local.x+offset.x,z=local.z+offset.y;
         float shore=1.f;
-        const auto wave=zeno_water_device::sample(s,x,z,d,&shore);
+        auto wave=zeno_water_device::sample(s,x,z,d,&shore);
         if(foam && d) {
             const auto phase=make_float2((x-s.center[0])/s.period,(z-s.center[2])/s.period);
             *foam=zeno_water_device::foamMask(s,*d,phase,shore);
         }
+        zeno_water_device::addInteraction(s,x,z,wave,d,foam,nullptr,nullptr,bubbles);
         return wave;
     }
     // A horizon triangle can span billions of metres. Interpolating its
@@ -89,8 +90,10 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
     const auto phase=make_float2(
         zeno_water_device::wavePhase(origin.x,dir.x,t,s.center[0],s.period)+offset.x/s.period,
         zeno_water_device::wavePhase(origin.z,dir.z,t,s.center[2],s.period)+offset.y/s.period);
-    const auto wave=zeno_water_device::sampleWaves(s,phase.x,phase.y,guide,d);
+    auto wave=zeno_water_device::sampleWaves(s,phase.x,phase.y,guide,d);
     if(foam && d)*foam=zeno_water_device::foamMask(s,*d,phase,1.f);
+    if(s.wakeCount)
+        zeno_water_device::addInteraction(s,fmaf(dir.x,t,origin.x)+offset.x,fmaf(dir.z,t,origin.z)+offset.y,wave,d,foam,guide,nullptr,bubbles);
     return wave;
 }
 __forceinline__ __device__ float3 normal(float3 position,const float4* worldToObject=nullptr,int vertex=-1) {
@@ -121,7 +124,7 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float*
     float2 rest[3];
     const auto offset=lateral?restOffset(*s,attrs.vertices,-1,rest):make_float2(0.f);
     auto wave=s?waves(*s,attrs.objPos,attrs.worldToObject,offset,lateral?&d:nullptr,
-                       filtered.pixelVariance>0.f?&filtered:nullptr,&attrs.waterFoam):zeno_water_device::Sample{};
+                       filtered.pixelVariance>0.f?&filtered:nullptr,&attrs.waterFoam,&attrs.waterBubbles):zeno_water_device::Sample{};
     if(filtered.pixelVariance>0.f) {
         wave.dx=filtered.dx;wave.dz=filtered.dz;
         if(lateral)d=filtered.horizontal;

@@ -118,6 +118,16 @@ target_include_directories(zeno_cluster_runtime PUBLIC
 target_link_libraries(zeno_cluster_runtime PUBLIC zeno_cluster_cache zeno_decoded_geometry_cache CUDA::cudart_static CUDA::cuda_driver)
 target_link_libraries(zeno_cluster_runtime PRIVATE OptiXToolkit::Memory)
 target_compile_definitions(zeno_cluster_runtime PUBLIC NOMINMAX)
+if(TARGET zeno)
+  add_library(zeno_water_queries STATIC WaterQuery.cu)
+  set_target_properties(zeno_water_queries PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
+    CUDA_ARCHITECTURES "75-real;89-real;75-virtual" POSITION_INDEPENDENT_CODE ON)
+  target_include_directories(zeno_water_queries PRIVATE "${ZENO_CLUSTER_ROOT}/zenovis/xinxinoptix/include")
+  target_link_libraries(zeno_water_queries PRIVATE CUDA::cudart_static CUDA::cufft)
+  target_sources(zeno PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/WaterInteraction.cpp")
+  target_link_libraries(zeno PRIVATE zeno_water_queries)
+endif()
+
 add_library(zeno_water_surface STATIC WaterSurface.cu WaterScene.cpp WaterReconstruction.cu)
 target_compile_features(zeno_water_surface PUBLIC cxx_std_17)
 set_target_properties(zeno_water_surface PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
