@@ -2,6 +2,7 @@
 #include "WaterFFT.cuh"
 #include "WaterSampling.h"
 #include "WaterKelvin.cuh"
+#include "WaterSwash.cuh"
 #include <cufft.h>
 #include <limits>
 #include <cfloat>
@@ -62,6 +63,7 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
         d={};
         wave=sample(s,x,z,lateral?&d:nullptr);
         if(!lateral || rest){best=0.f;break;}
+        if(s.shore.cells)addShore(s.shore,x,z,wave,nullptr,nullptr,nullptr,&d);
         const float ex=(x-target.x)+d.x,ez=(z-target.z)+d.z;
         const float err=ex*ex+ez*ez;
         if(err<best){best=err;bestX=x;bestZ=z;}
@@ -76,6 +78,9 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
         } else {
             x=target.x-d.x;z=target.z-d.z;
         }
+    }
+    if(s.shore.cells && lateral && !rest) {
+        d={};wave=sample(s,x,z,&d);
     }
     Surface rate=s;rate.field=rates;
     Horizontal speed{};
@@ -96,6 +101,8 @@ struct QueryField::Impl {
     cufftHandle plan=0;
     Buffer<float2> initial,work;
     Buffer<float4> field;
+    shore::Swash swash;
+    Buffer<float4> bathymetry,surf;
     std::array<Buffer<float>,MaxWakes> wakeHeights;
     std::array<kelvin::Cache,MaxWakes> wakes;
     Buffer<Probe> input;
@@ -148,6 +155,15 @@ struct QueryField::Impl {
         surface.choppiness=fft::strength(variance,s.choppiness);surface.boundaryWidth=s.boundaryWidth;
         surface.resolution=s.resolution;surface.cascades=s.cascades;surface.ellipse=s.ellipse;
         surface.ocean.width=s.infinite?1.f:0.f;
+        if(!s.shore.file.empty()) {
+            swash.prepare(s,[&](size_t count) {
+                bathymetry.reserve(count);
+                return bathymetry.data;
+            },stream);
+            surf.reserve(swash.pixels());
+            surface.shore=swash.update(s,surf.data,nullptr,stream);
+            check(cudaGetLastError());
+        }
         surface.wakeCount=unsigned(s.wakes.size());
         for(unsigned i=0;i<surface.wakeCount;++i) {
             auto& source=surface.wakes[i];

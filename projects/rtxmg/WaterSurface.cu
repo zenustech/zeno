@@ -6,6 +6,7 @@
 #include "WaterSampling.h"
 #include "WaterKelvin.cuh"
 #include "WaterWhitewater.cuh"
+#include "WaterSwash.cuh"
 #include "ClusterRuntime.h"
 #include "AllocatorBudget.h"
 #include "OtkGeometryPool.h"
@@ -25,6 +26,7 @@
 
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
+    if(!(shore==b.shore))return false;
     const auto fields=[](const auto& w){return std::tie(w.x,w.z,w.fx,w.fz,w.speed,w.width,w.length,w.hullLength,w.wavelength,w.amplitude,w.foam,w.phase,w.phaseRate,w.propeller);};
     if(wakes.size()!=b.wakes.size())return false;
     for(size_t i=0;i<wakes.size();++i)if(fields(wakes[i])!=fields(b.wakes[i]))return false;
@@ -103,6 +105,7 @@ std::array<float,4> wakeBounds(const Settings& s,const zeno_water_device::Wake& 
     return {x.first,z.first,x.second,z.second};
 }
 bool sameTopology(const Settings& a,const Settings& b) {
+    if(!(a.shore==b.shore))return false;
     // The ocean selector uses the spectrum's slope and curvature. Advancing
     // wave time alone still allows both kinds of water to reuse the cut.
     if(a.wakes.size()!=b.wakes.size())return false;
@@ -241,6 +244,7 @@ struct Runtime::Impl {
         struct ShipWave { Buffer heights,whitewater;kelvin::Cache cache; };
         Buffer patches,surfaces,arguments,clas,clasHandles,gas,gasHandle,gasArgs,tessellationInputs,tessellationStats,tessellationTotal,instanceTransforms;
         std::vector<std::unique_ptr<Buffer>> fields;
+        std::vector<std::unique_ptr<Buffer>> surf;
         std::vector<std::array<std::unique_ptr<ShipWave>,zeno_water_device::MaxWakes>> shipWaves;
         std::vector<float> fieldTimes,fieldLoopDurations,fieldFoamLifetimes;
         std::vector<uint64_t> fieldGenerations;
@@ -286,6 +290,8 @@ struct Runtime::Impl {
     bool templateReady=false;
     Pinned<OptixClusterAccelBuildInputGridsArgs> templateUpload;
     std::vector<std::unique_ptr<Spectrum>> spectra;
+    struct ShoreMap { shore::Swash solver; Buffer cells; };
+    std::vector<std::unique_ptr<ShoreMap>> shores;
     std::vector<uint64_t> generations;
     std::vector<Settings> plannedSettings;
     View plannedView{};
@@ -549,9 +555,11 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     if(b.wasAuxiliary)check(cudaStreamWaitEvent(p.stream,b.auxiliary.event,0));
     p.initializeTemplate(ctx,maxSbt);
     while(p.spectra.size()<settings.size()){p.spectra.emplace_back();p.generations.push_back(0);}
+    if(p.shores.size()<settings.size())p.shores.resize(settings.size());
     while(b.fields.size()<settings.size()) {
         b.fields.push_back(std::make_unique<Buffer>());
         b.shipWaves.emplace_back();
+        b.surf.emplace_back();
         b.fieldTimes.push_back(std::numeric_limits<float>::quiet_NaN());
         b.fieldLoopDurations.push_back(0);b.fieldFoamLifetimes.push_back(0);b.fieldGenerations.push_back(0);
     }
@@ -593,6 +601,16 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             t.oceanFadeEnd=domains[i].fadeEnd;
             const auto& variance=p.spectra[i]->variance;
             std::copy(variance.begin(),variance.end(),t.variance);
+            if(!s.shore.file.empty()) {
+                const auto& coast=s.shore;
+                const float radius=.5f*coast.width;
+                const float h2=.09f*coast.height*coast.height;
+                auto& region=t.wakes[t.wakeCount++];
+                region.variance=make_float3(h2,h2*2.f,h2*12.f);
+                region.bounds=make_float4(coast.center[0]-radius,coast.center[1]-radius,
+                                          coast.center[0]+radius,coast.center[1]+radius);
+                t.amplitude+=.25f*coast.height;
+            }
             for(const auto& w:s.wakes)if(w.amplitude>0.f) {
                 // A camera-independent bound also works on an otherwise flat ocean.
                 const float k=6.2831853f/std::min(w.width,w.wavelength);
@@ -649,6 +667,24 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         auto& d=b.uploadSurfaces.data[i];d={};d.field=ptr<const float4>(b.fields[i]->p);d.ocean=domains[i];
         std::copy(s.center.begin(),s.center.end(),d.center);std::copy(s.size.begin(),s.size.end(),d.size);
         d.foamThreshold=s.foamThreshold;d.foamLifetime=lifetime;
+        auto& map=p.shores[i];
+        auto& surf=b.surf[i];
+        if(!s.shore.file.empty()) {
+            if(!map)map=std::make_unique<Impl::ShoreMap>();
+            map->solver.prepare(s,[&](size_t count) {
+                map->cells.reserve(count*sizeof(float4),p.stream);
+                return ptr<float4>(map->cells.p);
+            },p.stream);
+            if(!surf)surf=std::make_unique<Buffer>();
+            const size_t pixels=map->solver.pixels();
+            surf->reserve(pixels*(sizeof(float4)+sizeof(uint2)),p.stream);
+            auto* waves=ptr<float4>(surf->p);
+            d.shore=map->solver.update(s,waves,reinterpret_cast<uint2*>(waves+pixels),p.stream);
+            check(cudaGetLastError());
+        } else {
+            if(surf){surf->release(p.stream);surf.reset();}
+            if(map){map->cells.release(p.stream);map.reset();}
+        }
         d.wakeCount=unsigned(s.wakes.size());
         auto& ships=b.shipWaves[i];
         for(unsigned j=0;j<ships.size();++j) {
@@ -784,7 +820,7 @@ void Runtime::commitMotion() {
         // both horizontal offsets; normal derivatives and foam stay in the render bank.
         const auto bytes=size_t(surface.resolution)*surface.resolution*surface.cascades*sizeof(float4);
         if(!sameFields) {
-            size_t total=bytes;
+            size_t total=bytes+size_t(surface.shore.size)*surface.shore.size*sizeof(float4);
             for(unsigned j=0;j<surface.wakeCount;++j)
                 if(surface.wakes[j].grid.heights)total+=kelvin::gridBytes;
             p.motionFields[i]->reserve(total,0);
@@ -792,6 +828,13 @@ void Runtime::commitMotion() {
         }
         // Own each moving source's history before either render bank can be reused.
         auto dst=p.motionFields[i]->p+bytes;
+        if(surface.shore.cells) {
+            const size_t size=size_t(surface.shore.size)*surface.shore.size*sizeof(float4);
+            if(!sameFields)check(cudaMemcpyAsync(ptr<void>(dst),surface.shore.cells,size,cudaMemcpyDeviceToDevice,0));
+            surface.shore.cells=ptr<const float4>(dst);
+            surface.shore.contact=nullptr;
+            dst+=size;
+        }
         for(unsigned j=0;j<surface.wakeCount;++j) {
             auto& grid=surface.wakes[j].grid;
             grid.whitewater=nullptr;
@@ -825,11 +868,13 @@ Statistics Runtime::statistics() const {
     for(const auto& b:p.banks) {
         s.bytes+=b.patches.bytes+b.surfaces.bytes+b.arguments.bytes+b.clas.bytes+b.clasHandles.bytes+b.gas.bytes+b.gasHandle.bytes+b.gasArgs.bytes+b.tessellationInputs.bytes+b.tessellationStats.bytes+b.tessellationTotal.bytes+b.instanceTransforms.bytes;
         for(const auto& field:b.fields)s.bytes+=field->bytes;
+        for(const auto& surf:b.surf)if(surf)s.bytes+=surf->bytes;
         for(const auto& ships:b.shipWaves)for(const auto& ship:ships)if(ship)s.bytes+=ship->heights.bytes+ship->whitewater.bytes;
     }
     for(const auto& spectrum:p.spectra)if(spectrum)s.bytes+=spectrum->initial.bytes+spectrum->workspace.bytes;
     s.bytes+=p.motionSurfaces.bytes;
     for(const auto& field:p.motionFields)s.bytes+=field->bytes;
+    for(const auto& map:p.shores)if(map)s.bytes+=map->cells.bytes;
     return s;
 }
 }

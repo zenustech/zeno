@@ -377,9 +377,92 @@ __device__ __forceinline__ void addWake(const Surface& s,const WakeSource& sourc
     if(foam)*foam+=(1.f-*foam)*w.foam*froth;
     if(bubbles)*bubbles+=(1.f-*bubbles)*w.foam*air;
 }
+__device__ __forceinline__ void addShore(const ShoreField& grid,float x,float z,Sample& wave,
+                                         float* foam,SlopeFilter* guide,float3* velocity,Horizontal* lateral=nullptr) {
+    const float u=(x-grid.x)*grid.scale,v=(z-grid.z)*grid.scale;
+    if(!(u>=0.f && v>=0.f && u<grid.size-1 && v<grid.size-1))return;
+    const unsigned i=unsigned(u),j=unsigned(v);
+    const float a=u-i,b=v-j;
+    const auto* p=grid.cells+j*grid.size+i;
+    const auto l=p[0],r=p[1],s=p[grid.size],t=p[grid.size+1];
+    const float h=wave.height;
+    const float gain=(1-b)*((1-a)*l.y+a*r.y)+b*((1-a)*s.y+a*t.y);
+    // Pin the contact line to the bottom. A fading height alone still lets
+    // horizontal FFT motion carry a thin sheet through the sloping beach.
+    const float gx=grid.scale*((1-b)*(r.y-l.y)+b*(t.y-s.y));
+    const float gz=grid.scale*((1-a)*(s.y-l.y)+a*(t.y-r.y));
+    auto damp=[&](Horizontal& d) {
+        d.xx=gain*d.xx+d.x*gx;d.xz=gain*d.xz+d.x*gz;
+        d.zz=gain*d.zz+d.z*gz;d.zx=gain*d.zx+d.z*gx;
+        d.x*=gain;d.z*=gain;
+    };
+    if(lateral)damp(*lateral);
+    if(guide)damp(guide->horizontal);
+    if(velocity){velocity->x*=gain;velocity->z*=gain;}
+    const float h0=l.x+h*l.y,h1=r.x+h*r.y,h2=s.x+h*s.y,h3=t.x+h*t.y;
+    wave.height=(1-b)*((1-a)*h0+a*h1)+b*((1-a)*h2+a*h3);
+    // A derivative of the bilinear height jumps at every texel boundary.
+    // Interpolate central differences instead. Position-only calls discard
+    // the slopes, so building geometry needs only the four samples above.
+    float dx=grid.scale*((h1-h0)*(1-b)+(h3-h2)*b);
+    float dz=grid.scale*((h2-h0)*(1-a)+(h3-h1)*a);
+    if(gain<1.f && i && j && i+2<grid.size && j+2<grid.size) {
+        const int row=int(grid.size);
+        const auto at=[&](int k){return p[k].x+h*p[k].y;};
+        dx=.5f*grid.scale*((1-b)*((1-a)*(h1-at(-1))+a*(at(2)-h0))+
+                                b*((1-a)*(h3-at(row-1))+a*(at(row+2)-h2)));
+        dz=.5f*grid.scale*((1-a)*((1-b)*(h2-at(-row))+b*(at(2*row)-h0))+
+                                a*((1-b)*(h3-at(1-row))+b*(at(2*row+1)-h1)));
+    }
+    wave.dx=gain*wave.dx+dx;
+    wave.dz=gain*wave.dz+dz;
+    if(guide) {
+        guide->dx=gain*guide->dx+dx;
+        guide->dz=gain*guide->dz+dz;
+        guide->variance*=gain*gain;
+    }
+    if(foam) {
+        float wash=(1-b)*((1-a)*l.z+a*r.z)+b*((1-a)*s.z+a*t.z);
+        // Band-limit each octave by its spatial footprint and by how far
+        // the pattern travels between samples. Leave the simulated foam
+        // envelope intact, including when a wave deposits foam on sand.
+        if(wash>0.f) {
+            float X=x-grid.x,Z=z-grid.z,speed=0.f;
+            if(grid.contact) {
+                const auto* q=grid.contact+j*grid.size+i;
+                const auto flow=[&](uint2 texel,float weight) {
+                    speed+=weight*float(texel.x>>24)*(1.f/64.f);
+                    X-=weight*float(short(texel.y&65535u))*(1.f/4096.f);
+                    Z-=weight*float(short(texel.y>>16))*(1.f/4096.f);
+                };
+                flow(q[0],(1-b)*(1-a));flow(q[1],(1-b)*a);
+                flow(q[grid.size],b*(1-a));flow(q[grid.size+1],b*a);
+            }
+            // A fixed reference interval keeps seeks, stills and playback
+            // identical even when the renderer skips timeline frames.
+            const float travel=speed*(1.f/24.f);
+            const float variance=(guide?guide->pixelVariance:0.f)+travel*travel;
+            const float curl=foamNoise(4.5f*X-1.7f*Z,4.5f*Z+1.7f*X)-.5f;
+            const float filaments=foamNoise(14.f*X+4.f*Z+1.05f*curl,14.f*Z-4.f*X-1.57f*curl)-.5f;
+            const float pores=foamNoise(49.f*X-24.f*Z,49.f*Z+24.f*X)-.5f;
+            const float detail=.66f*curl*rsqrtf(1.f+variance*278.f)
+                              +.81f*filaments*rsqrtf(1.f+variance*3200.f)
+                              +.67f*pores*rsqrtf(1.f+variance*35000.f);
+            // Break up only the exposed fraction of each patch. Hard clipping
+            // additive noise to zero used to punch clear-water holes straight
+            // through fading foam. Bound the modulation below one and let the
+            // simulated concentration determine when the last bubbles vanish.
+            const float contrast=detail*rsqrtf(.0625f+1.25f*detail*detail);
+            wash+=wash*(1.f-wash)*contrast;
+        }
+        *foam=wash+(1.f-wash)*gain*(*foam);
+    }
+    if(velocity)velocity->y=velocity->y*gain+(1-b)*((1-a)*l.w+a*r.w)+b*((1-a)*s.w+a*t.w);
+}
 __device__ __forceinline__ void addInteraction(const Surface& s,float x,float z,Sample& wave,
-                    const Horizontal* d,float* foam=nullptr,SlopeFilter* guide=nullptr,float3* velocity=nullptr,
+                    Horizontal* d,float* foam=nullptr,SlopeFilter* guide=nullptr,float3* velocity=nullptr,
                     float* bubbles=nullptr) {
+    if(s.shore.cells)addShore(s.shore,x,z,wave,foam,guide,velocity,d);
 #ifndef ZENO_WATER_NO_WAKE
     // Combine coverage before masking submerged bubbles with all surface foam.
     float air=0.f;

@@ -8,6 +8,32 @@
 #include "IOMat.h"
 #include "Bevel.h"
 
+// Evaluated only by materials requesting a shoreline attribute. The receiving
+// bed and WaterShore map share local X/Z, independent of camera translation.
+static __forceinline__ __device__ float3 shoreContact(float3 point) {
+    float3 result=make_float3(0.f,0.f,0.f);
+    for(unsigned slot=0;slot<params.water.objectCount;++slot) {
+        const auto& entry=params.water.objects[slot];
+        for(unsigned i=0;i<entry.surfaceCount;++i) {
+            const auto& g=entry.surfaces[i].shore;
+            if(!g.contact)continue;
+            const float u=(point.x-g.x)*g.scale,v=(point.z-g.z)*g.scale;
+            if(!(u>=0.f && v>=0.f && u<g.size-1 && v<g.size-1))continue;
+            const unsigned x=unsigned(u),y=unsigned(v);
+            const auto* p=g.contact+y*g.size+x;
+            const auto decode=[](uint2 texel) {
+                const unsigned q=texel.x;
+                return make_float3(float(q&255u),float((q>>8)&255u),float((q>>16)&255u))*(1.f/255.f);
+            };
+            const float a=u-x,b=v-y;
+            const float3 c=(1.f-b)*((1.f-a)*decode(p[0])+a*decode(p[1]))+
+                             b*((1.f-a)*decode(p[g.size])+a*decode(p[g.size+1]));
+            result=make_float3(fmaxf(result.x,c.x),fmaxf(result.y,c.y),fmaxf(result.z,c.z));
+        }
+    }
+    return result;
+}
+
 //COMMON_CODE
 __device__ __forceinline__ vec4 parallaxCall(TriangleInput& attrs, cudaTextureObject_t tex, float2 uv, float2 uvtiling, vec4 h) {
 

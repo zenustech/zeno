@@ -92,7 +92,7 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
         zeno_water_device::wavePhase(origin.z,dir.z,t,s.center[2],s.period)+offset.y/s.period);
     auto wave=zeno_water_device::sampleWaves(s,phase.x,phase.y,guide,d);
     if(foam && d)*foam=zeno_water_device::foamMask(s,*d,phase,1.f);
-    if(s.wakeCount)
+    if(s.wakeCount || s.shore.cells)
         zeno_water_device::addInteraction(s,fmaf(dir.x,t,origin.x)+offset.x,fmaf(dir.z,t,origin.z)+offset.y,wave,d,foam,guide,nullptr,bubbles);
     return wave;
 }

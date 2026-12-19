@@ -15,7 +15,7 @@ namespace zeno {
 enum struct SurfaceAttr {
     pos, clr, nrm, uv, tang, bitang, NoL, LoV, N, T, L, V, H, reflectance, fresnel,
     worldNrm, worldTan, worldBTn, 
-    camFront, camUp, camRight, waterFoam, waterBubbles
+    camFront, camUp, camRight, waterFoam, waterBubbles, shoreWetness, shoreFoam, shoreFilm
 };
 
 enum struct InstAttr {
@@ -62,7 +62,8 @@ struct ShaderInputAttr : ShaderNodeClone<ShaderInputAttr> {
         const auto attr=get_input2<std::string>("attr");
         if (attr=="priIdx" || attr=="instId" || attr=="instIdx") return "uint";
         if (attr=="isBackFace" || attr=="isShadowRay") return "bool";
-        if (attr=="waterFoam" || attr=="waterBubbles" || attr=="rayLength" || attr=="NoL" || attr=="LoV" ||
+        if (attr=="shoreWetness" || attr=="shoreFoam" || attr=="shoreFilm" ||
+            attr=="waterFoam" || attr=="waterBubbles" || attr=="rayLength" || attr=="NoL" || attr=="LoV" ||
             attr=="attrs.area()" || attr=="prd.rndf()") return "float";
         return "vec3";
     }
@@ -79,6 +80,10 @@ struct ShaderInputAttr : ShaderNodeClone<ShaderInputAttr> {
         auto type = resolvedType();
         const auto alter=get_input2<int>("alter",0);
         if (alter) return em->emitCode(type+"(attrs."+attr+"("+std::to_string(alter)+"))");
+        if (attr=="shoreWetness" || attr=="shoreFoam" || attr=="shoreFilm") {
+            const char* channel=attr=="shoreWetness"?".x":attr=="shoreFoam"?".y":".z";
+            return em->emitCode(type+"(shoreContact(attrs.objPos)"+channel+")");
+        }
 
         if (attr.back() == ')') {
             return em->emitCode(type + "(" + attr + ")");

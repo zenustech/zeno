@@ -28,6 +28,14 @@ struct Patch {
 struct OceanDomain {
     float x, z, width, fadeEnd; // width == 0 for a finite pool
 };
+struct ShoreField {
+    const float4* cells;
+    float x,z,scale;
+    unsigned size;
+    // Per-bank wetness, stranded foam, film and foam speed (1/64 m/s), plus
+    // the transported foam displacement in local X/Z (two signed shorts).
+    const uint2* contact;
+};
 struct Surface {
     const float4* field;
     float center[3], size[2];
@@ -41,6 +49,7 @@ struct Surface {
     float2 slopeMoments[MaxCascades]; // slope variance, slope-weighted mean k^2
     unsigned wakeCount;
     WakeSource wakes[MaxWakes];
+    ShoreField shore;
 };
 struct Launch {
     const Surface* surfaces;

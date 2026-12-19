@@ -19,18 +19,28 @@ struct SeaState {
                swellSpread==b.swellSpread && swellDirection==b.swellDirection;
     }
 };
+struct ShoreSettings {
+    std::string file;
+    std::array<float,2> center{0,0},direction{0,-1};
+    float width=100, height=1, period=5, foam=1;
+    bool operator==(const ShoreSettings& b) const {
+        return file==b.file && center==b.center && direction==b.direction &&
+               width==b.width && height==b.height && period==b.period && foam==b.foam;
+    }
+};
 struct Settings {
     std::array<float,3> center{0,0,0};
     std::array<float,2> size{10,10}, wind{1,0};
     float amplitude=.008f, period=12.f, windSpeed=3.f, depth=1.f;
     SeaState sea;
+    ShoreSettings shore;
     std::vector<zeno_water_device::Wake> wakes;
     float wakeAmplitude() const {
         float total=0.f;
         for(const auto& w:wakes)total+=w.amplitude;
         return total;
     }
-    float extentScale() const { return rmsHeight()+wakeAmplitude(); }
+    float extentScale() const { return rmsHeight()+wakeAmplitude()+(shore.file.empty()?0.f:shore.height); }
     void wrapTime() {
         if(loopDuration>0.f) {
             time=std::fmod(time,loopDuration);
@@ -78,6 +88,21 @@ Settings readSettings(const Json& json) {
     s.loopDuration=json.value("loopDuration",0.f);
     s.infinite=json.value("infinite",false);
     s.stabilizeRR=json.value("stabilizeRR",false);
+    if(json.contains("shore")) {
+        const auto& a=json.at("shore");
+        auto& b=s.shore;
+        b.file=a.at("file").template get<std::string>();
+        b.center=a.at("center").template get<std::array<float,2>>();
+        b.direction=a.at("direction").template get<std::array<float,2>>();
+        b.width=a.at("width");b.height=a.at("height");b.period=a.at("period");b.foam=a.at("foam");
+        const float length=std::hypot(b.direction[0],b.direction[1]);
+        if(b.file.empty() || !std::isfinite(length) || length<1.e-5f ||
+           !std::isfinite(b.center[0]) || !std::isfinite(b.center[1]) ||
+           !(b.width>=1 && b.width<=100000 && b.height>0 && b.height<=50 &&
+             b.period>=1 && b.period<=60 && b.foam>=0 && b.foam<=2))
+            throw std::runtime_error("Invalid WaterShore bathymetry, direction or breaker settings");
+        b.direction[0]/=length;b.direction[1]/=length;
+    }
     s.choppiness=json.value("choppiness",0.f);
     s.foamThreshold=json.value("foamThreshold",s.foamThreshold);
     s.foamLifetime=json.value("foamLifetime",s.foamLifetime);

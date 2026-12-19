@@ -127,6 +127,31 @@ ZENDEFNODE(FloatOnWater,{
     {},{"water"}
 });
 
+struct WaterShore : INode {
+    void apply() override {
+        auto water=get_input<PrimitiveObject>("surface");
+        auto json=descriptor(water);
+        auto c=get_input2<vec2f>("center"),d=get_input2<vec2f>("direction");
+        json["shore"]={{"file",get_input2<std::string>("bathymetry")},{"width",get_input2<float>("width")},
+                       {"center",{c[0],c[1]}},{"direction",{d[0],d[1]}},{"period",get_input2<float>("period")},
+                       {"height",get_input2<float>("height")},{"foam",get_input2<float>("foam")}};
+        water::readSettings(json);
+        auto out=std::make_shared<PrimitiveObject>(*water);
+        out->userData().set2("waterSettings",json.dump());
+        set_output("surface",std::move(out));
+    }
+};
+ZENDEFNODE(WaterShore,{
+    {{"prim","surface","","Connect MakeWaterSurface before buoyancy or wakes."},
+     {"readpath","bathymetry","","Square grayscale PFM. Depth in metres below still water, negative on land. First file row is minimum Z."},
+     {"vec2f","center","0,0","Map centre in local X,Z."},
+     {"float","width","100","Map width in metres."},
+     {"vec2f","direction","0,-1","Direction of incoming swell in local X,Z."},
+     {"float","height","1","Incident wave height in metres."},
+     {"float","period","5","Seconds between breakers. Rounded to repeat within the water loop."},
+     {"float","foam","1","Breaking foam strength from 0 to 2. Use waterFoam in the bound shader."}},
+    {{"prim","surface"}},{},{"water"}});
+
 struct WaterWake : INode {
     void apply() override {
         auto water=get_input<PrimitiveObject>("surface");

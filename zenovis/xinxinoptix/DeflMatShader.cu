@@ -296,7 +296,11 @@ __forceinline__ __device__ void evaluateShadowCutout()
         const float ior=fmaxf(mats.ior,1.e-4f);
         const float directionNormal=dot(normalize(ray_dir),attrs.wldNorm);
         const float cosine=fminf(1.f,fabsf(dot(normalize(ray_dir),static_cast<float3>(mats.nrm))));
-        const float eta=directionNormal>0.f?ior:1.f/ior;
+        // Sky visibility uses the external light direction, even when traced
+        // from the seafloor. Treating it as an internal ray falsely applies
+        // total internal reflection to sunlight on the front of each breaker.
+        const bool skyThroughWater=structuredGeometry::water && prd->maxDistance==FLT_MAX;
+        const float eta=directionNormal>0.f && !skyThroughWater?ior:1.f/ior;
         const float f0=pbrt::Sqr((ior-1.f)/(ior+1.f));
         const float fresnel=f0+(1.f-f0)*powf(1.f-cosine,5.f);
         const float interfaceTransmission=eta*eta*(1.f-cosine*cosine)>1.f?0.f:transmission*(1.f-fresnel);
