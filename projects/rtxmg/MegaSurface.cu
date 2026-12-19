@@ -71,11 +71,27 @@ __global__ void initMinimumRates(const Face *faces, size_t count, unsigned char 
       rate = 2;
   rates[i] = f.hole ? 0 : rate;
 }
+// Inputs to an OpenSubdiv refinement stencil are always control points.
+// Both the full-table kernel and the on-demand path use this summation order.
+__device__ __forceinline__ float3 stencil(unsigned i, const int *offsets,
+                                          const int *indices, const float *weights,
+                                          const float3 *source) {
+  float3 value{};
+  for (int k = offsets[i]; k < offsets[i + 1]; ++k)
+    value += weights[k] * source[indices[k]];
+  return value;
+}
+struct DeferredStencils {
+  const int *offsets = nullptr, *indices = nullptr;
+  const float *weights = nullptr;
+  unsigned controls = 0;
+};
 struct MeshGPU {
   std::shared_ptr<const MeshSource> mesh;
   SurfaceTopology topology;
   Buffer frames, faces, minimumRates, patches, nodes, indices, materials;
   StencilGPU quadrangulation, refinement;
+  DeferredStencils deferred;
   bool linear = false, haveMaterials = false;
   std::vector<Material> materialSource;
   MeshGPU(std::shared_ptr<const MeshSource> source, bool subd,
@@ -103,6 +119,17 @@ struct MeshGPU {
     indices.upload(topology.patchIndices, stream);
     quadrangulation.upload(topology.quadrangulation, stream);
     refinement.upload(topology.refinement, stream);
+    // Each of the four LOD corners can read at most one 20-point Gregory
+    // patch. For animated cages with even more stencils, resolve them at
+    // the samples instead. Interior vertices and motion use the same basis.
+    constexpr size_t maxCornerPoints = 4 * 20;
+    if (mesh->frames.size() > 1 && topology.refinement.size() > maxCornerPoints * topology.faces.size()) {
+      deferred = {ptr<int>(refinement.offsets.p), ptr<int>(refinement.indices.p),
+                  ptr<float>(refinement.weights.p), topology.controlCount};
+    }
+  }
+  unsigned pointCount() const {
+    return deferred.offsets ? topology.controlCount : topology.refinedCount;
   }
 };
 struct Evaluation {
@@ -113,6 +140,7 @@ struct Evaluation {
   const float3 *points;
   const Material *materials;
   bool linear, animated, displace;
+  DeferredStencils deferred;
 };
 struct CornerSample {
   float3 position, normal;
@@ -137,11 +165,35 @@ __device__ __forceinline__ void accumulatePatch(const Evaluation& e, const Patch
   const int n = OsdEvaluatePatchBasis(Count ? Type : int(p.type), param, uv.x, uv.y,
                                       w, wu, wv, wuu, wuv, wvv);
   for (int k = 0; k < (Count ? Count : n); ++k) {
-    const auto q = e.points[e.indices[p.offset + k]];
+    const int id = e.indices[p.offset + k];
+    float3 q{};
+    const auto &d = e.deferred;
+    if (d.offsets && unsigned(id) >= d.controls) {
+      // A zero position weight can still contribute to the shading normal.
+      if (w[k] == 0 && wu[k] == 0 && wv[k] == 0)
+        continue;
+      q = stencil(unsigned(id) - d.controls, d.offsets, d.indices, d.weights, e.points);
+    } else {
+      q = e.points[id];
+    }
     position += w[k] * q;
     du += wu[k] * q;
     dv += wv[k] * q;
   }
+}
+
+__device__ __forceinline__ int patchAt(const Evaluation &e, unsigned root, float2 uv) {
+  int n = int(root);
+  float u = fminf(uv.x, .99999994f), v = fminf(uv.y, .99999994f);
+  for (unsigned level = 0; level < 16 && e.nodes[n].patch < 0; ++level) {
+    const unsigned quadrant = (u >= .5f ? 1u : 0u) | (v >= .5f ? 2u : 0u);
+    n = e.nodes[n].children[quadrant];
+    if (n < 0)
+      return -1;
+    u = u * 2.f - floorf(u * 2.f);
+    v = v * 2.f - floorf(v * 2.f);
+  }
+  return e.nodes[n].patch;
 }
 
 __device__ void evaluate(Evaluation e, unsigned face, float2 uv,
@@ -163,20 +215,13 @@ __device__ void evaluate(Evaluation e, unsigned face, float2 uv,
     if (!e.animated && dot(n, n) > 1.e-12f)
       normal = normalize(n);
   } else {
-    int n = int(f.root);
-    float u = fminf(uv.x, .99999994f), v = fminf(uv.y, .99999994f);
-    for (unsigned level = 0; level < 16 && e.nodes[n].patch < 0; ++level) {
-      const unsigned quadrant = (u >= .5f ? 1u : 0u) | (v >= .5f ? 2u : 0u);
-      n = e.nodes[n].children[quadrant];
-      if (n < 0) {
-        position = make_float3(0);
-        normal = make_float3(0, 1, 0);
-        return;
-      }
-      u = u * 2.f - floorf(u * 2.f);
-      v = v * 2.f - floorf(v * 2.f);
+    const auto index = patchAt(e, f.root, uv);
+    if (index < 0) {
+      position = make_float3(0);
+      normal = make_float3(0, 1, 0);
+      return;
     }
-    const auto p = e.patches[e.nodes[n].patch];
+    const auto p = e.patches[index];
     if (p.type == OSD_PATCH_DESCRIPTOR_REGULAR)
       accumulatePatch<OSD_PATCH_DESCRIPTOR_REGULAR, 16>(e, p, uv, position, du, dv);
     else if (p.type == OSD_PATCH_DESCRIPTOR_GREGORY_BASIS)
@@ -231,10 +276,7 @@ __global__ void stencils(unsigned count, const int *offsets, const int *indices,
   const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count)
     return;
-  float3 value{};
-  for (int k = offsets[i]; k < offsets[i + 1]; ++k)
-    value += weights[k] * source[indices[k]];
-  target[i] = value;
+  target[i] = stencil(i, offsets, indices, weights, source);
 }
 __device__ __forceinline__ unsigned selectRate(unsigned i, unsigned rate,
     const CornerSample *corners, const float *transforms, unsigned placements,
@@ -534,7 +576,7 @@ void evaluatePoints(const MeshGPU& mesh,FrameSample sample,Buffer& control,
   control.reserve(size_t(count)*sizeof(float3),stream,pool);
   animate<<<(count+127)/128,128,0,stream>>>(ptr<float3>(mesh.frames.p),count,
       sample.first,sample.second,sample.blend,ptr<float3>(control.p));
-  points.reserve(size_t(topology.refinedCount)*sizeof(float3),stream,pool);
+  points.reserve(size_t(mesh.pointCount())*sizeof(float3),stream,pool);
   const Buffer* input=&control;
   if(topology.quadrangulation.size()) {
     quad.reserve(size_t(topology.controlCount)*sizeof(float3),stream,pool);
@@ -542,12 +584,48 @@ void evaluatePoints(const MeshGPU& mesh,FrameSample sample,Buffer& control,
   }
   check(cudaMemcpyAsync(ptr<void>(points.p),ptr<void>(input->p),
       size_t(topology.controlCount)*sizeof(float3),cudaMemcpyDeviceToDevice,stream));
-  evalStencils(mesh.refinement,*input,points,topology.controlCount,stream);
+  if (!mesh.deferred.offsets)
+    evalStencils(mesh.refinement,*input,points,topology.controlCount,stream);
 }
 struct MotionDescriptor {
   Evaluation current,previous;
   unsigned valid;
 };
+// Both poses share topology and the same parametric hit. For an
+// undisplaced limit surface, only positions contribute to the motion.
+__device__ float3 previousHit(const MotionDescriptor &object, unsigned face, float2 uv, float3 hit) {
+  const auto &e = object.current;
+  const auto index = patchAt(e, e.faces[face].root, uv);
+  if (index < 0)
+    return hit;
+  const auto p = e.patches[index];
+  const auto param = OsdPatchParamInit(p.field0, p.field1, 0);
+  float w[20], wu[20], wv[20], wuu[20], wuv[20], wvv[20];
+  const int n = OsdEvaluatePatchBasis(int(p.type), param, uv.x, uv.y,
+                                      w, wu, wv, wuu, wuv, wvv);
+  const auto d = e.deferred;
+  float3 current{}, previous{};
+  for (int k = 0; k < n; ++k) {
+    if (w[k] == 0)
+      continue;
+    const unsigned id = e.indices[p.offset + k];
+    float3 a{}, b{};
+    if (id < d.controls) {
+      a = e.points[id];
+      b = object.previous.points[id];
+    } else {
+      const unsigned i = id - d.controls;
+      for (int j = d.offsets[i]; j < d.offsets[i + 1]; ++j) {
+        const int source = d.indices[j];
+        a += d.weights[j] * e.points[source];
+        b += d.weights[j] * object.previous.points[source];
+      }
+    }
+    current += w[k] * a;
+    previous += w[k] * b;
+  }
+  return previous + (hit - current);
+}
 // Index the existing GPU descriptors by the same scene slots used by hits.
 // Passing this small table by value avoids a per-frame allocation and upload.
 struct MotionDirectory {
@@ -582,6 +660,10 @@ __global__ void resolveSurfaceMotion(SurfaceMotionInput input,
         previous=(1-hit.uv.x-hit.uv.y)*a+hit.uv.x*b+hit.uv.y*c;
       } else previous=(1-hit.uv.x-hit.uv.y)*object.previous.points[f.vertices[0]]+
           hit.uv.x*object.previous.points[f.vertices[1]]+hit.uv.y*object.previous.points[f.vertices[2]];
+    } else if (object.current.deferred.offsets &&
+               (!object.current.displace || !object.current.materials ||
+                !hasTexture(object.current.materials[object.current.faces[face].material].displacementMap))) {
+      previous = previousHit(object, face, hit.uv, hit.point);
     } else {
       float3 current,normal;
       evaluate(object.current,face,hit.uv,current,normal);
@@ -992,7 +1074,7 @@ Evaluation SurfaceRuntime::Impl::evaluation(const Bank &b, size_t i, bool displa
   const auto &m = *b.models[i];
   return {ptr<Face>(mesh.faces.p), ptr<Patch>(mesh.patches.p), ptr<Node>(mesh.nodes.p),
           ptr<int>(mesh.indices.p), ptr<float3>(m.refined.p), ptr<Material>(mesh.materials.p),
-          mesh.linear, mesh.mesh->frames.size() > 1, displace};
+          mesh.linear, mesh.mesh->frames.size() > 1, displace, mesh.deferred};
 }
 CornerSample *SurfaceRuntime::Impl::cornerSamples(size_t i) const {
   const auto &cache = models[i].corners;
@@ -1004,31 +1086,10 @@ void SurfaceRuntime::Impl::evaluatePose(Bank &b, size_t i, const SurfaceSettings
   auto &mesh = *model.mesh;
   auto &m = *b.models[i];
   const auto &t = mesh.topology;
-  const auto vertices = unsigned(mesh.mesh->frames[0].size()),
-             frames = unsigned(mesh.mesh->frames.size());
   const auto sample = animationSample(double(settings.frame) + model.offset,
-                                      frames, settings.playback);
+                                      unsigned(mesh.mesh->frames.size()), settings.playback);
   ++p.evaluatedPoses;
-  m.control.reserve(size_t(vertices) * sizeof(float3), p.stream, &p.buildPool);
-  animate<<<(vertices + 127) / 128, 128, 0, p.stream>>>(
-      ptr<float3>(mesh.frames.p), vertices, sample.first, sample.second, sample.blend,
-      ptr<float3>(m.control.p));
-  m.refined.reserve(size_t(t.refinedCount) * sizeof(float3), p.stream, &p.buildPool);
-  if (t.quadrangulation.size()) {
-    m.quad.reserve(size_t(t.controlCount) * sizeof(float3), p.stream, &p.buildPool);
-    evalStencils(mesh.quadrangulation, m.control, m.quad, 0, p.stream);
-    check(cudaMemcpyAsync(ptr<void>(m.refined.p), ptr<void>(m.quad.p),
-                          t.controlCount * sizeof(float3),
-                          cudaMemcpyDeviceToDevice, p.stream));
-    evalStencils(mesh.refinement, m.quad, m.refined, t.controlCount,
-                 p.stream);
-  } else {
-    check(cudaMemcpyAsync(ptr<void>(m.refined.p), ptr<void>(m.control.p),
-                          t.controlCount * sizeof(float3),
-                          cudaMemcpyDeviceToDevice, p.stream));
-    evalStencils(mesh.refinement, m.control, m.refined, t.controlCount,
-                 p.stream);
-  }
+  evaluatePoints(mesh, sample, m.control, m.quad, m.refined, p.stream, &p.buildPool);
   const auto faces = unsigned(t.faces.size());
   if (withCorners && !mesh.linear) {
     if (!model.corners)
@@ -1738,9 +1799,8 @@ void SurfaceRuntime::Impl::prepareMotion(MotionDirectory& directory) {
     auto& model=p.models[i];const auto& mesh=*model.mesh;
     MotionDescriptor descriptor{};
     descriptor.valid=p.haveMotionHistory && p.motionSourceMaterials==p.previousMotionSourceMaterials;
-    descriptor.current={ptr<Face>(mesh.faces.p),ptr<Patch>(mesh.patches.p),ptr<Node>(mesh.nodes.p),
-        ptr<int>(mesh.indices.p),nullptr,ptr<Material>(mesh.materials.p),mesh.linear,mesh.mesh->frames.size()>1,
-        p.motionSourceMaterials};
+    descriptor.current=p.evaluation(bank,i,p.motionSourceMaterials);
+    descriptor.current.points=nullptr;
     descriptor.previous=descriptor.current;
     if(descriptor.current.animated) {
       if(!model.motion)model.motion=std::make_unique<Impl::MotionPose>();
