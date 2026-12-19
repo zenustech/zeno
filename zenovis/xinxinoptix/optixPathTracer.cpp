@@ -3168,7 +3168,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         state.dlss->beginFrame(state.params.cam,
             state.dlssReset || state.dlssMaxBounce!=state.params.max_bounce,
             state.params.dlss,state.params.dlss_previous_camera,
-            bool(defaultScene.water || defaultScene.megaSurfaces), progressiveOcean);
+            bool(defaultScene.water || defaultScene.megaSurfaces), progressiveOcean, bool(defaultScene.water));
         state.dlssReset=false;
         state.dlssMaxBounce=state.params.max_bounce;
     }
@@ -3448,7 +3448,8 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     if(useDlss)output_buffer_o->setStream(nullptr);
     if(useDlss && state.params.dlss.surfaceHits) {
         SurfaceMotionInput input{state.params.dlss.surfaceHits,state.params.dlss.instances,state.params.dlss.motion,
-            state.params.cam,state.params.dlss_previous_camera,unsigned(state.params.width),unsigned(state.params.height),state.params.dlss.historyValid,state.params.dlss.jitter};
+            state.params.cam,state.params.dlss_previous_camera,unsigned(state.params.width),unsigned(state.params.height),state.params.dlss.historyValid,state.params.dlss.jitter,
+            state.params.dlss.refraction};
         if(defaultScene.megaSurfaces)defaultScene.megaSurfaces->resolveMotion(input);
         if(defaultScene.water)defaultScene.water->resolveMotion(input);
     } else {

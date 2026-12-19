@@ -403,7 +403,7 @@ bool DlssDenoiser::reflectionMotionEnabled() const
 }
 
 void DlssDenoiser::beginFrame(const CameraInfo &c, bool reset, DlssLaunchParameters &launch,
-                              CameraInfo &previous,bool proceduralMotion, bool progressiveJitter)
+                              CameraInfo &previous,bool proceduralMotion, bool progressiveJitter, bool waterMotion)
 {
 #ifdef ZENO_WITH_DLSS
     auto &s = *impl;
@@ -434,13 +434,24 @@ void DlssDenoiser::beginFrame(const CameraInfo &c, bool reset, DlssLaunchParamet
     launch.depth = static_cast<float *>(s.depth.staging);
     launch.specularHitDistance = static_cast<float *>(s.specularHitDistance.staging);
     launch.motion = static_cast<float2 *>(s.motion.staging);
-    const auto surfaceBytes=proceduralMotion?size_t(s.width)*s.height*sizeof(SurfaceMotionHit):0;
+    const size_t pixels=size_t(s.width)*s.height;
+    const unsigned columns=(s.width+7)/8, tiles=columns*((s.height+7)/8);
+    const size_t bank=waterMotion && proceduralMotion && !s.reflectionMotion ? tiles+1 : 0;
+    const auto surfaceBytes=proceduralMotion?pixels*sizeof(SurfaceMotionHit)+2*bank*sizeof(unsigned):0;
     if(surfaceBytes!=s.surfaceHitBytes) {
+        s.reset=true;
         if(s.surfaceHits)CUDA_CHECK(cudaFreeAsync(s.surfaceHits,0));
         s.surfaceHits=nullptr;s.surfaceHitBytes=surfaceBytes;
         if(surfaceBytes)CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&s.surfaceHits),surfaceBytes,0));
     }
     launch.surfaceHits=s.surfaceHits;
+    launch.refraction={};
+    if (bank) {
+        auto* base=reinterpret_cast<unsigned*>(s.surfaceHits+pixels);
+        auto* current=base+(s.frame&1u)*bank;
+        CUDA_CHECK(cudaMemsetAsync(current,0,bank*sizeof(unsigned),0));
+        launch.refraction={current,base+((s.frame&1u)^1u)*bank,columns,tiles};
+    }
     launch.jitter = s.jitter;
     launch.sampleIndex = 0;
     launch.frameIndex = s.frame;

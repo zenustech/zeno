@@ -831,6 +831,7 @@ extern "C" __global__ void __closesthit__radiance()
         }
     }
 
+    float reflectionFloor = .75f;
     if (prd->denoise && prd->depth==0) {
 
         prd->denoiser_albedo = denoiserPack3(vec3(mats.basecolor));
@@ -851,7 +852,18 @@ extern "C" __global__ void __closesthit__radiance()
                         auto& hit=params.dlss.surfaceHits[guideIndex];
                         const unsigned transform=motion?unsigned(motion-params.dlss.instances):SurfaceMotionInvalid;
                         structuredGeometry::motionHit(hit, objPos, transform, proceduralUVs);
-                        if (oceanInterface && mats.specTrans == 1.f) hit.instance=zeno_water_device::OceanGlassHit;
+                        if constexpr (structuredGeometry::water) {
+                            if (oceanInterface && mats.specTrans == 1.f)
+                                hit.instance=zeno_water_device::OceanGlassHit;
+                            const auto& tiles=params.dlss.refraction;
+                            if (tiles.current && mats.specTrans==1.f && !mats.thin && !mats.doubleSide &&
+                                mats.metallic==0.f && mats.clearcoat==0.f && mats.roughness<.2f &&
+                                mats.ior>1.f && dot(ray_dir,prd->geometryNormal)<0.f) {
+                                hit.instance |= __float_as_uint(1.f/mats.ior) & ~zeno_water_device::OceanGlassHit;
+                                if (oceanInterface)
+                                    reflectionFloor-=.52f*tiles.transmissionBoost(tiles.index(pixel.x,pixel.y));
+                            }
+                        }
                     }
 #endif
                     const auto previous=dlssPreviousPoint(*motion,objPos,params.dlss_previous_camera.eye);
@@ -941,6 +953,80 @@ extern "C" __global__ void __closesthit__radiance()
             }
         }
     }
+#if !defined(ZENO_WATER_ONLY) && _P_TYPE_ != 2
+    // Only the first opaque hit through a single clear surface is eligible.
+    // Leave the primary depth, material and reflection guides on the water.
+    // The SHARC update shares the hit programs, but has no camera guides.
+    if (prd->depth==1 && !cacheIncomingVacuum && params.dlss.enabled && params.denoise &&
+        params.dlss.historyValid && params.dlss.refraction.current && mats.specTrans==0.f &&
+        mats.opacity==0.f && !mats.isHair) {
+        const auto pixel=optixGetLaunchIndex();
+        const unsigned guide=(params.height-1-pixel.y)*params.width+pixel.x;
+        auto& h=params.dlss.surfaceHits[guide];
+        if ((h.object^SurfaceMotionWater)<zeno_water_device::MaxSceneSurfaces &&
+            h.instance>zeno_water_device::OceanGlassHit && h.transform!=SurfaceMotionInvalid) {
+            const auto* m=dlssFindInstance(params.dlss.instances,params.dlss.instanceCount,gas,optixGetInstanceId());
+            const float3 water=optixGetWorldRayOrigin();
+            if (m && (m->flags&DlssMotionHistoryValid) && dot(water,water)>1.e-6f) {
+                float3 previous=objPos;
+                bool valid=true;
+#if _P_TYPE_ == 0 && !defined(ZENO_CLAS_ONLY) && !defined(ZENO_MEGA_SURFACE_ONLY)
+                if (!(m->flags&DlssMotionPositionsUnchanged)) {
+                    const auto tri=attrs.vertex_idx;
+                    valid=m->vertices && tri.x<m->vertexCount && tri.y<m->vertexCount && tri.z<m->vertexCount;
+                    if (valid) previous=interp(attrs.barys2,m->vertices[tri.x],m->vertices[tri.y],m->vertices[tri.z]);
+                }
+#endif
+                // Snell's law scales tangential travel by eta. The real
+                // point and its virtual image differ along the local normal.
+                const float eta=__uint_as_float(h.instance & ~zeno_water_device::OceanGlassHit);
+                const float d=length(water);
+                const float3 apparent=water*(1.f+optixGetRayTmax()*eta/d);
+                const float3 prior=dlssPreviousPoint(*m,previous,params.cam.eye);
+                const float3 delta=prior-wldPos;
+                const float halfPixel=.5f*d*params.cam.width/(params.width*params.cam.focal_length);
+                const bool moving=dot(delta,delta)>halfPixel*halfPixel;
+                float3 priorApparent=apparent+delta+(params.cam.eye-params.dlss_previous_camera.eye);
+                // Recover the interface normal from both rays. One iteration
+                // on the tangent plane accounts for changes in angle and
+                // submerged depth without tracing a second camera ray.
+                const float3 incident=water/d;
+                const float3 n=normalize(eta*incident-ray_dir);
+                const float projected=fmaxf(0.f,-dot(n,normalize(priorApparent)));
+                const float r=fmaxf(0.f,-dot(n,ray_dir));
+                const float q=eta*projected*rsqrtf(1.f-eta*eta*(1.f-projected*projected));
+                priorApparent+=n*((1.f-q)*(r*optixGetRayTmax()-dot(n,delta))-
+                    (r+eta*dot(n,incident))*optixGetRayTmax());
+                if (valid && dot(priorApparent,params.dlss_previous_camera.front)>1.e-6f) {
+                    const unsigned key=unsigned(m-params.dlss.instances);
+                    const unsigned waterTransform=h.transform;
+                    const auto& tiles=params.dlss.refraction;
+#if defined(ZENO_MEGA_SURFACE_ONLY)
+                    SurfaceMotionHit next;
+                    structuredGeometry::motionHit(next,priorApparent,key,proceduralUVs);
+                    if (next.object!=SurfaceMotionInvalid) {
+                        next.instance=waterTransform;
+                        next.object|=SurfaceMotionRefracted;
+                        h=next;
+                    }
+#else
+                    const auto p=dlssProject(params.dlss_previous_camera,priorApparent,params.width,params.height);
+                    const float2 mv={p.x-(pixel.x+.5f+params.dlss.jitter.x),(pixel.y+.5f+params.dlss.jitter.y)-p.y};
+                    const float2 shift=mv-params.dlss.motion[guide];
+                    if (moving || dot(shift,shift)>.25f) {
+                        h.object=SurfaceMotionProjected;
+                        h.instance=waterTransform;
+                        h.transform=key;
+                        params.dlss.motion[guide]=mv;
+                    }
+#endif
+                    if (moving && (h.object&SurfaceMotionRefracted))
+                        tiles.vote(tiles.index(pixel.x,pixel.y));
+                }
+            }
+        }
+    }
+#endif
     if(params.dlss.enabled && params.dlss.reflectionMotion && prd->denoise && prd->depth==1){
         const auto pixel=optixGetLaunchIndex();const unsigned image=pixel.y*params.width+pixel.x;
         const unsigned guide=(params.height-1-pixel.y)*params.width+pixel.x;
@@ -1150,7 +1236,7 @@ extern "C" __global__ void __closesthit__radiance()
                 isSS,
                 isTrans,
                 prd->minSpecRough,
-                oceanInterface ? .75f * fminf(mats.specTrans,1.f) : 0.f,
+                oceanInterface ? reflectionFloor * fminf(mats.specTrans,1.f) : 0.f,
                 branchWeight
                 )  == false)
         {

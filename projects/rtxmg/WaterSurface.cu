@@ -164,6 +164,36 @@ struct MotionDirectory {
     } slots[zeno_water_device::MaxSceneSurfaces];
 };
 static_assert(sizeof(MotionDirectory) + sizeof(SurfaceMotionInput) <= 4096);
+
+// Only read vectors written by the completed trace or MegaSurface pass.
+// Neighboring water pixels are being resolved concurrently.
+__device__ bool neighboringRefraction(const SurfaceMotionInput& input,unsigned pixel,
+                                      unsigned waterTransform) {
+    const unsigned x=pixel%input.width, y=pixel/input.width;
+    if (!x || !y || x+1>=input.width || y+1>=input.height) return false;
+    const auto& tiles=input.refraction;
+    if (!tiles.current || tiles.current[tiles.index(x,input.height-1-y)]<2u) return false;
+    float2 sum={0,0};
+    unsigned valid=0, source=SurfaceMotionInvalid;
+    #pragma unroll
+    for (int j=0;j<9;++j) {
+        if (j==4) continue;
+        const unsigned k=pixel+input.width*(j/3-1)+(j%3-1);
+        const auto& h=input.hits[k];
+        if (h.object==SurfaceMotionInvalid || !(h.object&SurfaceMotionRefracted) ||
+            h.instance!=waterTransform) continue;
+        const float2 v=input.output[k];
+        if (!(fabsf(v.x)<256.f && fabsf(v.y)<256.f)) continue;
+        if (valid && (source!=h.transform || fabsf(sum.x-valid*v.x)>2.f*valid ||
+                      fabsf(sum.y-valid*v.y)>2.f*valid)) return false;
+        source=h.transform;
+        sum.x+=v.x;sum.y+=v.y;
+        ++valid;
+    }
+    if (valid<2) return false;
+    input.output[pixel]={sum.x/valid,sum.y/valid};
+    return true;
+}
 __global__ void resolveWaterMotion(SurfaceMotionInput input,
                                    const __grid_constant__ MotionDirectory directory) {
     const unsigned pixel = blockIdx.x * blockDim.x + threadIdx.x;
@@ -178,6 +208,14 @@ __global__ void resolveWaterMotion(SurfaceMotionInput input,
     const auto hit = input.hits[pixel];
     if (hit.face >= entry.count || hit.face >= entry.previousCount || hit.transform == SurfaceMotionInvalid) {
         input.output[pixel]=make_float2(1.e9f,1.e9f);return;
+    }
+    if (hit.instance>zeno_water_device::OceanGlassHit && neighboringRefraction(input,pixel,hit.transform))
+        return;
+    // With identical waves and coverage, the two displacement samples
+    // cancel. The placement and camera may still have moved.
+    if (entry.current==entry.previous) {
+        surfaceMotionWrite(input,pixel,hit,hit.point);
+        return;
     }
     const auto& a = entry.current[hit.face];
     const auto& b = entry.previous[hit.face];
@@ -230,6 +268,16 @@ struct Runtime::Impl {
     unsigned motionCount=0;
     int motionActive=-1;
     uint64_t motionRevision=~uint64_t(0);
+    bool matchesMotionHistory(const Bank& bank) const {
+        if (motionRevision!=bank.stats.contentRevision || motionCount!=bank.settings.size())
+            return false;
+        // Ocean snapping can move the displacement envelope at fixed time.
+        for (size_t i=0;i<bank.settings.size();++i)
+            if (bank.settings[i].infinite &&
+                !sameDomain(motionUpload.data[i].ocean,bank.uploadSurfaces.data[i].ocean))
+                return false;
+        return true;
+    }
     Buffer staging,scratch{true},templateData,templateHandle,templateArgs,templateClasSize;
     Buffer counters,workCut,hashKeys,hashValues,split;
     unsigned cooperativeBlocks=0;
@@ -708,8 +756,9 @@ void Runtime::resolveMotion(const SurfaceMotionInput& input, Runtime* const* sou
         p.motionActive = p.active;
         const auto& bank = p.banks[p.active];
         const unsigned slot = bank.settings.front().clusterIdBase / zeno_water_device::ObjectClusterSpan;
-        directory.slots[slot] = {ptr<const zeno_water_device::Surface>(bank.surfaces.p),
-                                 ptr<const zeno_water_device::Surface>(p.motionSurfaces.p),
+        const auto* current=ptr<const zeno_water_device::Surface>(bank.surfaces.p);
+        directory.slots[slot] = {current,
+                                 p.matchesMotionHistory(bank)?current:ptr<const zeno_water_device::Surface>(p.motionSurfaces.p),
                                  unsigned(bank.settings.size()), p.motionCount};
     }
     if (input.historyValid) {
@@ -725,14 +774,7 @@ void Runtime::commitMotion() {
     auto& p=*impl;if(p.motionActive<0)return;
     const auto& bank=p.banks[p.motionActive];
     const bool sameFields=p.motionRevision==bank.stats.contentRevision;
-    if(sameFields) {
-        // Snapping moves the outer displacement envelope even when wave
-        // time is paused. Keep the previous domain without copying the FFT.
-        bool moved=false;
-        for(size_t i=0;i<bank.settings.size();++i)if(bank.settings[i].infinite)
-            moved|=!sameDomain(p.motionUpload.data[i].ocean,bank.uploadSurfaces.data[i].ocean);
-        if(!moved)return;
-    }
+    if(p.matchesMotionHistory(bank))return;
     if(p.haveMotionCopy)check(cudaEventSynchronize(p.motionCopied.event));
     const auto count=unsigned(bank.settings.size());p.motionUpload.reserve(count);
     while(p.motionFields.size()<count)p.motionFields.push_back(std::make_unique<Buffer>());

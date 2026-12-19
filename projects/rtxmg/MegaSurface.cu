@@ -637,15 +637,20 @@ __global__ void resolveSurfaceMotion(SurfaceMotionInput input,
   const auto pixel = blockIdx.x * blockDim.x + threadIdx.x;
   if (pixel >= input.width * input.height)
     return;
-  const unsigned slot = input.hits[pixel].object;
+  const unsigned slot = input.hits[pixel].object & ~SurfaceMotionRefracted;
   if (slot >= MaxObjects || !directory.objects[slot])
     return;
   const auto hit = input.hits[pixel];
+  const bool refracted=(hit.object & SurfaceMotionRefracted)!=0;
   const auto& object = *directory.objects[slot];
   if(!object.valid || hit.transform==SurfaceMotionInvalid) {
+    if (refracted) return;
     input.output[pixel]=make_float2(1.e9f);return;
   }
-  float3 previous=hit.point;
+  // A refracted hit already includes rigid motion. Evaluate the deformation
+  // as a vector so object rotation never rotates the optical offset.
+  const float3 origin=refracted?make_float3(0.f):hit.point;
+  float3 previous=origin;
   if(object.current.animated && object.current.points!=object.previous.points) {
     const unsigned face=hit.face&~SurfaceMotionRaw;
     if(hit.face&SurfaceMotionRaw) {
@@ -660,20 +665,33 @@ __global__ void resolveSurfaceMotion(SurfaceMotionInput input,
         previous=(1-hit.uv.x-hit.uv.y)*a+hit.uv.x*b+hit.uv.y*c;
       } else previous=(1-hit.uv.x-hit.uv.y)*object.previous.points[f.vertices[0]]+
           hit.uv.x*object.previous.points[f.vertices[1]]+hit.uv.y*object.previous.points[f.vertices[2]];
+      if (refracted) {
+        float3 a,b,c,normal;
+        evaluate(object.current,face,edgeUV(0,0),a,normal);
+        evaluate(object.current,face,edgeUV(1,0),b,normal);
+        evaluate(object.current,face,edgeUV(2,0),c,normal);
+        previous-=(1-hit.uv.x-hit.uv.y)*a+hit.uv.x*b+hit.uv.y*c;
+      }
     } else if (object.current.deferred.offsets &&
                (!object.current.displace || !object.current.materials ||
                 !hasTexture(object.current.materials[object.current.faces[face].material].displacementMap))) {
-      previous = previousHit(object, face, hit.uv, hit.point);
+      previous = previousHit(object, face, hit.uv, origin);
     } else {
       float3 current,normal;
       evaluate(object.current,face,hit.uv,current,normal);
       evaluate(object.previous,face,hit.uv,previous,normal);
       // Move material displacement with the deformed frame, while preserving
       // the residual between the tessellated hit and the evaluated surface.
-      previous+=hit.point-current;
+      previous+=origin-current;
     }
   }
-  surfaceMotionWrite(input,pixel,hit,previous);
+  if (refracted) {
+    const auto* m=input.transforms[hit.transform].previous;
+    const float3 delta=make_float3(m[0]*previous.x+m[1]*previous.y+m[2]*previous.z,
+                                  m[4]*previous.x+m[5]*previous.y+m[6]*previous.z,
+                                  m[8]*previous.x+m[9]*previous.y+m[10]*previous.z);
+    surfaceMotionProject(input,pixel,hit.point+delta);
+  } else surfaceMotionWrite(input,pixel,hit,previous);
 }
 } // namespace
 struct SurfaceRuntime::Impl {

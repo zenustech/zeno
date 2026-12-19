@@ -15,8 +15,8 @@ constexpr unsigned MaxCascades = 4;
 constexpr unsigned CascadeRatio = 8;
 // Stripe the bitset so a full-screen pond does not serialize every hit on one word.
 constexpr unsigned HitMaskStripes = 64;
-// Water correspondence already stores the placement in transform. Its otherwise
-// unused instance field distinguishes a primary ocean glass hit from other water.
+// Water uses transform for placement. The low bit of instance identifies
+// clear ocean for reconstruction. Other bits hold the relative IOR, if needed.
 constexpr unsigned OceanGlassHit = 1;
 struct HitMask {
     unsigned long long detail[HitMaskStripes];

@@ -42,7 +42,7 @@ __device__ bool locate(const Frame& f, unsigned x, unsigned y, unsigned tiles, L
     const auto& hit = f.hits[i];
     const unsigned slot = hit.object ^ SurfaceMotionWater;
     if (slot >= zeno_water_device::MaxSceneSurfaces || !(f.slots & (1ull << slot)) ||
-        hit.instance != zeno_water_device::OceanGlassHit || hit.transform == SurfaceMotionInvalid)
+        !(hit.instance & zeno_water_device::OceanGlassHit) || hit.transform == SurfaceMotionInvalid)
         return false;
     const auto m = f.motion[i];
     const float speed = fmaxf(fabsf(m.x), fabsf(m.y));

@@ -47,7 +47,7 @@ class DlssDenoiser
     bool prepare(unsigned width, unsigned height, std::string &reason, unsigned preset = 5,
                  unsigned outputWidth = 0, unsigned outputHeight = 0);
     void beginFrame(const CameraInfo &camera, bool reset, DlssLaunchParameters &launch, CameraInfo &previous,
-                    bool proceduralMotion=false, bool progressiveJitter=false);
+                    bool proceduralMotion=false, bool progressiveJitter=false, bool waterMotion=false);
     // A caller requesting deferred output must unpack the borrowed surface on
     // stream 0 before the next evaluation. This preserves the previous display.
     bool evaluate(const CameraInfo &camera, const ushort4 *normal, float3 *output, std::string &reason,
