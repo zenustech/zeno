@@ -115,6 +115,7 @@ private:
     QImage m_viewportSpare;
     QTimer* m_pTimer;           //optix sample timer
     bool m_bRecording;
+    bool m_offline = false;
     double m_captureCameraInputMs=0;
     VideoRecInfo m_recordInfo;
     int m_slidFeq = 1000 / 24;

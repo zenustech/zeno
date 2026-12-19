@@ -243,7 +243,7 @@ OptixWorker::OptixWorker(QObject* parent)
     , m_pTimer(nullptr)
     , m_bRecording(false)
 {
-    //used by offline worker.
+    m_offline = true;
     m_pTimer = new QTimer(this);
     m_pTimer->setTimerType(Qt::PreciseTimer);
     m_zenoVis = new Zenovis(this);
@@ -285,7 +285,9 @@ void OptixWorker::updateFrame()
     if (m_bRecording)
         return;
     initializeCameraSessionFromEnvironment();
-    zeno::getSession().globalComm->requestPlaybackFrames();
+    // An offline export finishes its timeline on the last frame. Starting
+    // playback prefetch then can leave a worker running at DLL teardown.
+    if (!m_offline) zeno::getSession().globalComm->requestPlaybackFrames();
 
     const char* timing=std::getenv("ZENO_OPTIX_RENDER_TIMING");
     const bool verbose=timing && timing[0]=='1';
