@@ -39,20 +39,30 @@ __device__ __forceinline__ Sample sampleGrid(const float4* field,unsigned resolu
     const int ix=int(floorf(u)),iy=int(floorf(v)),mask=int(resolution)-1;
     float wx[4],wy[4];cubicWeights(u-floorf(u),wx);cubicWeights(v-floorf(v),wy);
     Sample out{};
-    for(int j=0;j<4;++j)for(int i=0;i<4;++i) {
-        const unsigned index=((iy+j-1)&mask)*resolution+((ix+i-1)&mask);
-        const auto f=field[index];
-        const float w=wx[i]*wy[j];
-        out.height+=w*f.x;
-        if(lateral) {
-            lateral->x+=w*f.y;lateral->z+=w*f.z;
-            if(!PositionOnly) {
-                const auto a=field[index+stride];
-                lateral->xx+=w*a.z;lateral->zz+=w*a.w;lateral->xz+=w*f.w;
-                out.dx+=w*a.x;out.dz+=w*a.y;
+    // Limit live tap data in the water hit programs. Keep all 16 cubic
+    // weights and the same accumulation order for every frequency band.
+#if defined(ZENO_WATER_ONLY)
+    #pragma unroll 2
+#endif
+    for(int j=0;j<4;++j) {
+#if defined(ZENO_WATER_ONLY)
+        #pragma unroll
+#endif
+        for(int i=0;i<4;++i) {
+            const unsigned index=((iy+j-1)&mask)*resolution+((ix+i-1)&mask);
+            const auto f=field[index];
+            const float w=wx[i]*wy[j];
+            out.height+=w*f.x;
+            if(lateral) {
+                lateral->x+=w*f.y;lateral->z+=w*f.z;
+                if(!PositionOnly) {
+                    const auto a=field[index+stride];
+                    lateral->xx+=w*a.z;lateral->zz+=w*a.w;lateral->xz+=w*f.w;
+                    out.dx+=w*a.x;out.dz+=w*a.y;
+                }
+            } else {
+                out.dx+=w*f.y;out.dz+=w*f.z;
             }
-        } else {
-            out.dx+=w*f.y;out.dz+=w*f.z;
         }
     }
     if(lateral)lateral->zx=lateral->xz;

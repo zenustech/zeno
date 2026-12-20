@@ -2063,7 +2063,10 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             auto variant = key;
             variant.second |= feature;
             const bool background = refresh && !required.count(variant);
-            auto build = [variant, index, macros, opaqueShadowProgram, background, layout = std::move(layout)] {
+            auto shaderMacros = macros;
+            if (std::get<2>(variant.first) == MegaGeometryKind::Water && feature == OptixUtil::ShaderFeatureReducedBsdf)
+                shaderMacros.emplace_back("--define-macro=ZENO_WATER_EARLY_BSDF=1");
+            auto build = [variant, index, macros = std::move(shaderMacros), opaqueShadowProgram, background, layout = std::move(layout)] {
                 auto core = std::make_shared<OptixUtil::OptixShaderCore>(
                     sutil::lookupIncFile("DeflMatShader.cu"), "__closesthit__radiance", "__anyhit__shadow_cutout");
                 const auto kind = std::get<2>(variant.first);

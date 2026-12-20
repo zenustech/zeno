@@ -1612,7 +1612,15 @@ extern "C" __global__ void __closesthit__radiance()
         else
 #endif
         {
-            DirectLighting<true>(shadowPRD, shadingP, directRayDir, evalBxDF, &taskAux, oppositeOrigin);
+            // Reject zero-contribution sky samples before tracing through waves.
+            // Only the reduced water layout rules out both shadow receivers
+            // (which need visibility) and hair (which consumes path RNG).
+#ifdef ZENO_WATER_EARLY_BSDF
+            constexpr bool evaluateFirst = true;
+#else
+            constexpr bool evaluateFirst = false;
+#endif
+            DirectLighting<true, evaluateFirst>(shadowPRD, shadingP, directRayDir, evalBxDF, &taskAux, oppositeOrigin);
         }
 
         if(mats.shadowReceiver && 0==prd->depth)
