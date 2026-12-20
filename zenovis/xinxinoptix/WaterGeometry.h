@@ -34,6 +34,14 @@ __forceinline__ __device__ const zeno_water_device::Surface* surface() {
     const auto index=o->patches[id].surface;
     return index<o->surfaceCount?o->surfaces+index:nullptr;
 }
+__forceinline__ __device__ const zeno_water_device::Sheet* sheet(unsigned* slot=nullptr) {
+    auto id=optixGetClusterId();const auto* o=object(id);
+    if(!o || id>=o->patchCount)return nullptr;
+    const auto p=o->patches[id];
+    if(p.depth!=zeno_water_device::SheetDepth)return nullptr;
+    if(slot)*slot=p.x;
+    return o->surfaces[p.surface].flow.sheets+p.x;
+}
 // Rebuild the rest triangle from the same lattice and stitching rules as
 // the CLAS fill kernel. Interpolate only displacement, so the distant ocean
 // retains the ray-based phase precision of the height-only path.
@@ -151,8 +159,59 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float*
 }
 __forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float* variance=nullptr,float footprint=0.f,float2* foamSlope=nullptr) {
     const auto* s=surface();
+    if(s && s->flow.sheets)if(const auto* film=sheet()) {
+        auto edge=attrs.vertices[1]-attrs.vertices[0];
+        const auto tri=structuredGeometry::triangle(optixGetPrimitiveIndex(),zeno_water_device::GridSegments);
+        for(unsigned k=0;k<3;++k) {
+            const unsigned index=k==0?tri.x:k==1?tri.y:tri.z;
+            uv[k]=make_float2((index%9)*.125f,(index/9)*.125f);
+        }
+        attrs.N=attrs.wldNorm;
+        attrs.T=normalize(transformVector(edge,attrs.objectToWorld));
+        attrs.B=cross(attrs.T,attrs.N);
+        attrs.proceduralTriangle=true;attrs.triangleUVs=uv;attrs.vertex_idx=make_uint3(0,1,2);
+        const auto b=optixGetTriangleBarycentrics();
+        const float tip=uv[0].y*(1-b.x-b.y)+uv[1].y*b.x+uv[2].y*b.y;
+        attrs.waterFoam=film->intensity*(.035f+.13f*tip*tip);
+        attrs.waterBubbles=0.f;
+        return;
+    }
     if(s && horizontal(*s)) return waveAttributes<true>(attrs,uv,variance,footprint,foamSlope);
     waveAttributes<false>(attrs,uv,variance,footprint,foamSlope);
+}
+// Integrate the aerated layer on the refracted view line. The transported
+// column density decays with depth. The resulting scattering fraction is
+// shaded with the scene lights and replaces that part of the transmitted lobe.
+__device__ inline float aeration(const MatInput& attrs,float3 ray,float ior) {
+    const auto* s=surface();
+    if(!s || !s->flow.cells || s->flow.scattering<=0.f || attrs.waterFoam>=.98f)return 0.f;
+    const auto& f=s->flow;
+    const auto local=s->transformed?zeno_water_device::transformPoint(s->geometryToObject,attrs.objPos):attrs.objPos;
+    const float3 n=attrs.N;
+    const float cosine=-dot(n,ray);
+    const float eta=1.f/fmaxf(1.f,ior);
+    const float ct=sqrtf(fmaxf(0.f,1.f-eta*eta*(1.f-cosine*cosine)));
+    const float3 dir=cosine>0.f?eta*ray+(eta*cosine-ct)*n:-ray;
+    const auto object=transformVector(dir,attrs.worldToObject);
+    const auto v=normalize(s->transformed?zeno_water_device::transformVector(s->geometryToObject,object):object);
+    const float reach=fminf(2.2f,.84f/fmaxf(.18f,-v.y));
+    const float u=(local.x-f.x)*f.scale,w=(local.z-f.z)*f.scale;
+    if(u< -reach*f.scale || w< -reach*f.scale || u>512.f+reach*f.scale || w>512.f+reach*f.scale)return 0.f;
+    float optical=0.f;
+    #pragma unroll 1
+    for(int k=0;k<6;++k) {
+        const float t=(k+.5f)*reach/6.f;
+        const float a=u+v.x*t*f.scale,b=w+v.z*t*f.scale;
+        constexpr int stride=zeno_water_device::FlowSize;
+        if(!(a>=0.f && b>=0.f && a<stride-1 && b<stride-1))continue;
+        const auto* q=f.cells+int(b)*stride+int(a);
+        const float x=a-int(a),z=b-int(b);
+        auto air=[](float4 p){return float(__float_as_uint(p.w)>>16)*(1.f/65535.f);};
+        const float d=(1.f-z)*((1.f-x)*air(q[0])+x*air(q[1]))+
+                       z*((1.f-x)*air(q[stride])+x*air(q[stride+1]));
+        optical+=d*expf(-t*fmaxf(.18f,-v.y)/(.075f+.52f*d));
+    }
+    return 1.f-expf(-2.25f*f.scattering*optical*(reach/6.f));
 }
 // The BSDF sees the relief of the foam fraction only. Keep the actual
 // wave normal for shadow rays, medium transitions and displacement.
@@ -171,6 +230,13 @@ __device__ inline void motionHit(SurfaceMotionHit& hit,float3 point,unsigned tra
     const auto& s=o->surfaces[hit.face];
     const auto local=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,point):point;
     hit.object=SurfaceMotionWater|slot;hit.point=point;hit.transform=transform;hit.instance=0;
+    unsigned packet;
+    if(s.flow.sheets && sheet(&packet)) {
+        hit.face|=zeno_water_device::SheetMotion|(packet<<8);
+        const auto b=optixGetTriangleBarycentrics();
+        hit.uv=uv[0]*(1.f-b.x-b.y)+uv[1]*b.x+uv[2]*b.y;
+        return;
+    }
     if(horizontal(s)) {
         const auto b=optixGetTriangleBarycentrics();
         hit.uv=uv[0]*(1.f-b.x-b.y)+uv[1]*b.x+uv[2]*b.y-make_float2(.5f);
@@ -186,6 +252,7 @@ __forceinline__ __device__ float3 debug(unsigned int mode) {
         unsigned int h=id*747796405u+2891336453u;h=((h>>((h>>28u)+4u))^h)*277803737u;h=(h>>22u)^h;
         return make_float3(.15f+.85f*(h&255u)/255.f,.15f+.85f*((h>>8)&255u)/255.f,.15f+.85f*((h>>16)&255u)/255.f);
     }
+    if(patch.depth==zeno_water_device::SheetDepth)return make_float3(.18f,.85f,1.f);
     if(mode==zeno_cluster_device::Lod) {
         const auto depth=o->surfaces[patch.surface].ocean.width>0.f?
             zeno_water_device::OceanMaxDepth:zeno_water_device::MaxDepth;

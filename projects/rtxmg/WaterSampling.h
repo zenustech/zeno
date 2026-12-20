@@ -749,6 +749,11 @@ __device__ __forceinline__ float2 restPosition(const Surface& s,const Patch& p,u
     return make_float2(x,z);
 }
 __device__ __forceinline__ float3 position(const Surface& s,const Patch& p,unsigned int i,unsigned int j) {
+    if(p.depth==SheetDepth) {
+        const auto& sheet=s.flow.sheets[p.x];
+        const auto point=sheet.points[j*(GridSegments+1)+i];
+        return s.transformed?transformPoint(s.objectToGeometry,point):point;
+    }
     const auto uv=restPosition(s,p,i,j);
     const auto point=displaced(s,uv.x,uv.y);
     return s.transformed?transformPoint(s.objectToGeometry,point):point;

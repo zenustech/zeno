@@ -41,12 +41,26 @@ struct ShoreField {
     float foamLift;
 };
 constexpr int FlowSize=512;
+// Detached sheets use the regular structured triangle template. Their
+// persistent slot and generation identify the previous surface for RR.
+constexpr unsigned SheetsPerSide=8;
+constexpr unsigned SheetsPerHull=2*SheetsPerSide;
+constexpr unsigned SheetDepth=OceanMaxDepth+1;
+constexpr unsigned SheetMotion=1u<<30;
+struct Sheet {
+    unsigned generation;
+    float intensity;
+    float3 points[GridVertices];
+};
 struct FlowField {
     // Immutable per render bank. Height, slopes, packed foam and entrained air.
     const float4* cells;
     float x,z,scale;
     unsigned hulls;
     float blend[MaxWakes];
+    const Sheet* sheets;
+    unsigned sheetSlots;
+    float scattering;
 };
 struct Surface {
     const float4* field;

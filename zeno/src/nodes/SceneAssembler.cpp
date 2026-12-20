@@ -1221,8 +1221,14 @@ struct MakeSceneNode_v2 : zeno::INode {
         scene_tree->scene_tree[scene_tree->root_name] = root_node;
 
         if (has_input("xforms")) {
-            auto xforms = get_xform_from_prim(get_input2<PrimitiveObject>("xforms"));
-            scene_tree->node_to_matrix[scene_tree->root_name + "_m"] = xforms;
+            auto instances = get_input2<PrimitiveObject>("xforms");
+            if (instances->size() == 0 && instances->userData().get2<int>("omitEmptyInstances", 0)) {
+                // Empty particle emitters have no prototype at the origin.
+                scene_tree->scene_tree[scene_tree->root_name].meshes.clear();
+                scene_tree->prim_list.erase(obj_name);
+            } else {
+                scene_tree->node_to_matrix[scene_tree->root_name + "_m"] = get_xform_from_prim(instances);
+            }
         }
         auto scene = scene_tree->to_list();
         set_output2("scene", scene);

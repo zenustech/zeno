@@ -67,6 +67,7 @@ struct Settings {
     float time=0, loopDuration=0, edgePixels=2.f, boundaryWidth=.1f;
     uint32_t resolution=256, seed=42, maxClusters=8192, ellipse=0;
     bool infinite=false;
+    float bubbleScattering=1.f,splashScale=1.f;
     bool localFlip=false;
     bool stabilizeRR=false; // Scene-level postprocessing, independent of the FFT and GAS.
     float choppiness=0.f, foamThreshold=.24f, foamLifetime=0.f;
@@ -121,7 +122,11 @@ Settings readSettings(const Json& json) {
     s.choppiness=json.value("choppiness",0.f);
     s.foamThreshold=json.value("foamThreshold",s.foamThreshold);
     s.foamLifetime=json.value("foamLifetime",s.foamLifetime);
+    s.bubbleScattering=json.value("bubbleScattering",1.f);
+    s.splashScale=json.value("splashScale",1.f);
     s.localFlip=json.value("localFlip",false);
+    if(!(s.bubbleScattering>=0.f && s.bubbleScattering<=4.f && s.splashScale>=0.f && s.splashScale<=4.f))
+        throw std::runtime_error("Invalid water interaction parameters");
     s.cascades=json.value("cascades",1u);
     s.boundaryWidth=json.at("boundaryWidth");s.resolution=json.at("resolution");s.seed=json.at("seed");
     s.maxClusters=json.at("maxClusters");s.ellipse=json.at("ellipse");

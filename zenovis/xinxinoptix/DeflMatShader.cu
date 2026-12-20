@@ -281,6 +281,7 @@ __forceinline__ __device__ void evaluateShadowCutout()
 
     attrs.isShadowRay = true;
     MatOutput mats = surfaceMaterial(rt_data, attrs, prd->textureConeWidth, prd->textureConeSpread);
+    if constexpr (structuredGeometry::water)if(waterGeometry::sheet())mats.thin=true;
     shadingNorm = mats.nrm;
     shadingNorm = faceforward( shadingNorm, -ray_dir, shadingNorm );
 
@@ -716,6 +717,21 @@ extern "C" __global__ void __closesthit__radiance()
                                prd->depth == 0 ? &prd->primaryTextureMissing : nullptr);
     }
 
+#if defined(ZENO_WATER_ONLY)
+    if(waterGeometry::sheet()) {
+        // The sheet is an open interface. Never push it on the volume stack.
+        mats.thin=true;
+        mats.smoothness=0.f;
+    } else if(mats.specTrans>0.f && mats.metallic<1.f) {
+        const float scattered=mats.specTrans*waterGeometry::aeration(attrs,ray_dir,mats.ior);
+        if(scattered>0.f) {
+            const float diffuse=1.f-mats.specTrans;
+            const vec3 tint(.36f,.56f,.62f);
+            mats.basecolor=(diffuse*vec3(mats.basecolor)+scattered*tint)/(scattered+diffuse);
+            mats.specTrans-=scattered;
+        }
+    }
+#endif
     if(mats.shadowReceiver && 1<=prd->depth)
     {
         prd->origin = ray_orig;

@@ -20,7 +20,13 @@ struct Waves {
     float2 gravity[2][pixels]; // radiated height and vertical velocity
     float4 state[2][pixels]; // height, two current components, entrained air
 };
+struct Packet {
+    float4 origin[9],velocity[9];
+    float birth,launch,rx,rz;
+    unsigned generation;
+};
 struct Whitewater {
+    Packet packets[SheetsPerHull*MaxWakes];
     uint2 density[pixels];
     Particle drops[capacity];
 };
@@ -28,6 +34,7 @@ struct Storage { Waves waves; Whitewater white; };
 struct Frame {
     float time,cell,x,z;
     unsigned count,mask,anchor,flipEnabled;
+    float splashScale,scattering;
     Wake wakes[MaxWakes];
     Waterline shape[MaxWakes];
     float depth;
@@ -41,7 +48,7 @@ struct Hull {
 struct Forces {
     Hull hulls[MaxWakes];
     int count;
-    float x,z,cell,time,dt,breakerGain,depth;
+    float x,z,cell,time,dt,splashScale,breakerGain,depth;
 };
 
 }
@@ -225,6 +232,46 @@ static __global__ void advect(Particle* particles,const float4* field,const floa
 }
 
 
+// Integrate the contact impulse on each side independently. The lateral
+// flow, the rising face of a wave and steering into it all increase lift.
+static __global__ void launchPackets(const float4* state,const float2* gravity,Packet* packets,Forces f,unsigned tick) {
+    const auto& w=f.hulls[blockIdx.x/2];
+    const int side=blockIdx.x%2?1:-1;
+    const unsigned col=threadIdx.x;
+    const float rx=side*w.fz,rz=-side*w.fx;
+    const float x=w.x+.32f*w.length*w.fx+.39f*w.beam*rx;
+    const float z=w.z+.32f*w.length*w.fz+.39f*w.beam*rz;
+    const int i=int((x-f.x)/f.cell),j=int((z-f.z)/f.cell);
+    if(i<2 || i>=N-2 || j<2 || j>=N-2 || col>=9)return;
+    const auto* water=state+j*N+i;
+    const auto current=water[0];
+    const float face=.5f*(w.fx*(water[1].x-water[-1].x)+w.fz*(water[N].x-water[-N].x))/f.cell;
+    const float speed=fmaxf(0.f,w.speed-w.fx*current.y-w.fz*current.z);
+    const auto swell=gravity[j*N+i];
+    const float impact=.28f*fmaxf(0.f,swell.y)+speed*(.153f+fmaxf(0.f,face)+.052f*side*w.turn)+
+                       .68f*fmaxf(0.f,current.y*rx+current.z*rz);
+    unsigned seed=tick*953u+w.index*17u+blockIdx.x*891u;
+    const float energy=fminf(1.5f,impact*f.splashScale*__saturatef(w.draft*13.f/w.beam));
+    if(energy<.33f || rand01(seed)>.75f*energy)return;
+    const float lift=fminf(3.1f,energy*(1.40f+1.13f*rand01(seed)));
+    const float yaw=.42f+.43f*rand01(seed);
+    const float drift=w.speed*(.32f+.31f*rand01(seed));
+    // A packet spans a short segment of the rail. Correlated lateral
+    // velocity makes a curling lip instead of nine independent flat facets.
+    const float ribbon=fminf(.19f,w.beam*(.054f+.068f*rand01(seed)));
+    const float u=(int(col)-4)*.25f;
+    const float phase=6.2831853f*rand01(seed);
+    const float edge=__sinf(4.f*u+phase);
+    const float lateral=lift*(yaw+.08f*edge-.08f*u*u);
+    auto& q=packets[w.index*SheetsPerHull+(blockIdx.x%2)*SheetsPerSide+tick%SheetsPerSide];
+    const float strip=ribbon*u;
+    const float cy=current.x+swell.x+.012f;
+    q.origin[col]=make_float4(x+strip*(w.fx-.26f*rx),cy,z+strip*(w.fz-.26f*rz),phase);
+    const float vy=lift*(1.f-.15f*u*u+.057f*edge);
+    q.velocity[col]=make_float4(drift*w.fx+lateral*rx,vy,drift*w.fz+lateral*rz,ribbon*(.21f+.085f*edge));
+    if(!col){q.birth=f.time;q.generation=tick+1;q.launch=lift;q.rx=rx;q.rz=rz;}
+}
+
 static __global__ void publish(const float4* state,const float2* gravity,const uint2* bins,float4* cells,float cell) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x,j=blockIdx.y*blockDim.y+threadIdx.y;
     const int id=j*N+i;
@@ -277,6 +324,7 @@ class Solver {
     unsigned current=0,sequence=0;
     float remainder=0.f,age=0.f;
     bool initialized3D=false;
+    int lastTick=0;
 public:
     unsigned phase() const {return current;}
     const Frame& frame() const {return last;}
@@ -287,6 +335,7 @@ public:
         Frame a{};
         a.count=unsigned(s.wakes.size());a.cell=spacing(s);a.time=s.time;
         a.flipEnabled=s.localFlip;a.depth=s.depth;
+        a.splashScale=s.splashScale;a.scattering=s.bubbleScattering;
         float longest=0.f;
         for(unsigned i=0;i<a.count;++i) {
             a.shape[i]=s.waterlines[i];
@@ -323,11 +372,13 @@ public:
             if(white)checked(cudaMemsetAsync(white,0,sizeof(Whitewater),stream));
             if(local)checked(cudaMemsetAsync(local,0,sizeof(flip::History),stream));
             initialized3D=false;
+            lastTick=int(std::floor(a.time*12.f));
             current=sequence=0;age=remainder=0.f;last=a;delta=0.f;
         }
         if(a.anchor!=last.anchor || !local)initialized3D=false;
         age+=delta;
         FlowField out{};
+        out.scattering=a.scattering;
         out.x=a.x;out.z=a.z;out.scale=1.f/a.cell;out.cells=cells;out.hulls=a.mask;
         for(unsigned i=0;i<a.count;++i)if(a.mask&(1u<<i)) {
             const auto& w=a.wakes[i];
@@ -339,7 +390,7 @@ public:
         const int steps=delta>0.f?std::max(1,int(std::ceil(delta*std::max(72.f,5.f/a.cell)-.0001f))):0;
         for(int k=0;k<steps;++k) {
             const float t=(k+.5f)/steps;
-            Forces f{};f.depth=a.depth;
+            Forces f{};f.splashScale=a.splashScale;f.depth=a.depth;
             f.cell=a.cell;f.dt=delta/steps;f.time=last.time+delta*t;f.x=a.x;f.z=a.z;
             for(unsigned i=0;i<a.count;++i)if(a.mask&(1u<<i)) {
                 const auto& w=a.wakes[i];const auto& v=last.wakes[i];
@@ -373,6 +424,10 @@ public:
                 initialized3D=true;
             }
             if(!white)continue;
+            const int tick=int(floorf((f.time+.5f*f.dt)*12.f));
+            if(f.count && f.splashScale>0.f && tick!=lastTick)
+                launchPackets<<<2*f.count,32,0,stream>>>(pool->state[current],pool->gravity[current],white->packets,f,unsigned(tick));
+            lastTick=tick;
             const bool draw=k==steps-1;
             if(draw)checked(cudaMemsetAsync(white->density,0,sizeof(white->density),stream));
             // Keep at least 10.5 seconds of history even with all eight

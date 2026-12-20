@@ -23,6 +23,11 @@ struct MakeWaterSurface : INode {
             throw std::runtime_error("Water choppiness must be between 0 and 2");
         if(choppiness>0.f)settings["choppiness"]=choppiness;
         const float foamThreshold=get_input2<float>("foamThreshold",.24f);
+        for(const char* name:{"bubbleScattering","splashScale"}) {
+            const float scale=get_input2<float>(name,1.f);
+            if(!(scale>=0.f && scale<=4.f))throw std::runtime_error(std::string(name)+" must be between 0 and 4");
+            settings[name]=scale;
+        }
         settings["localFlip"]=get_input2<bool>("localFlip",false);
         const float foamLifetime=get_input2<float>("foamLifetime",0.f);
         if(!std::isfinite(foamThreshold)||foamThreshold<0.f||foamThreshold>1.f||
@@ -136,6 +141,8 @@ ZENDEFNODE(MakeWaterSurface,{
      {"float","foamLifetime","0","Trail duration in seconds. Zero uses only current crests. Foam requires choppiness."},
 
      {"group-line","Wake interaction"},
+     {"float","bubbleScattering","1","Submerged bubble scattering strength from 0 to 4. Zero disables the aerated layer."},
+     {"float","splashScale","1","Impact spray and detached sheet strength from 0 to 4. Zero disables splashes."},
      {"bool","localFlip","0","Offline 3D particle and pressure simulation around the longest moving wake. Extra GPU time and memory."},
 
      {"group-line","FFT grid"},
