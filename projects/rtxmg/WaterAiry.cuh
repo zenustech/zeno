@@ -14,6 +14,20 @@ __device__ inline float equilibrium(float i,float j,const Forces& f) {
         const auto& w=f.hulls[n];
         const float dx=x-w.x,dz=z-w.z;
         const float along=dx*w.fx+dz*w.fz,side=dx*w.fz-dz*w.fx;
+        if(w.bow>w.stern) {
+            if(along<w.stern || along>w.bow)continue;
+            const auto q=envelope(w,along);
+            const float width=fmaxf(1.6f*f.cell,q.z-.48f*fminf(0.f,q.y));
+            const float r=(side-q.x)/width;
+            if(fabsf(r)>3.f)continue;
+            const float t=(along-w.stern)/(w.bow-w.stern);
+            const float weight=surfaceWeight(q.y,w.beam)*__saturatef(14.f*t*(1.f-t));
+            // A lateral pressure dipole changes sign on each tail stroke.
+            const float slip=bounded(q.w*.32f,1.5f);
+            sum+=weight*w.draft*bell(r)*((.55f+.85f*exposure(q.y,w.beam))*
+                (2.f*r*r-1.f)*__saturatef(.33f*w.speed)+1.65f*r*slip);
+            continue;
+        }
         const bool profiled=w.shape.bow>w.shape.stern;
         const float stern=profiled?w.shape.stern:-.5f*w.length;
         const float length=profiled?w.shape.bow-stern:w.length;

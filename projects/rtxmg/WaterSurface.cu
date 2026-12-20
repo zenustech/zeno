@@ -30,7 +30,8 @@
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
     if(!(shore==b.shore) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
-       bubbleScattering!=b.bubbleScattering || waterlines!=b.waterlines)return false;
+       bubbleScattering!=b.bubbleScattering || bubbleFeedback!=b.bubbleFeedback ||
+       waterlines!=b.waterlines || profiles!=b.profiles)return false;
     const auto fields=[](const auto& w){return std::tie(w.x,w.z,w.fx,w.fz,w.speed,w.width,w.length,w.hullLength,w.wavelength,w.amplitude,w.foam,w.phase,w.phaseRate,w.propeller);};
     if(wakes.size()!=b.wakes.size())return false;
     for(size_t i=0;i<wakes.size();++i)if(fields(wakes[i])!=fields(b.wakes[i]))return false;

@@ -1,4 +1,6 @@
 #include "WaterQuery.h"
+#include "WaterHull.h"
+#include "WaterHydrostatics.h"
 #include <zeno/zeno.h>
 #include <zeno/types/PrimitiveObject.h>
 #include <zeno/types/UserData.h>
@@ -109,6 +111,79 @@ ZENDEFNODE(QueryWaterSurface,{
 
 struct FloatOnWater : INode {
     water::QueryField field;
+    water::boat::Response body;
+
+    void physical(water::Settings s,water::Probe center,float heading,vec2f size,float draft,float tilt) {
+        if(!has_input("hull"))throw std::runtime_error("Physical FloatOnWater requires a local hull mesh");
+        auto mesh=get_input<PrimitiveObject>("hull");
+        const float sn=std::sin(heading),cs=std::cos(heading);
+        const vec3f right(cs,0,-sn),forward(sn,0,cs),up(0,1,0);
+        // Exclude the driven hull from its own incident wave field.
+        float speed=0.f;
+        if(!s.wakes.empty()) {
+            const auto& w=s.wakes.back();
+            if(std::hypot(center.x-w.x,center.z-w.z)<.001f) {
+                speed=w.speed;s.wakes.pop_back();
+            }
+        }
+        water::boat::Hull hull(size[0],size[1],0.f);
+        auto face=[&](int i,int j,int k) {
+            const auto& v=mesh->verts.values;
+            hull.triangle(v.at(i),v.at(j),v.at(k));
+        };
+        for(const auto& f:mesh->tris)face(f[0],f[1],f[2]);
+        for(const auto& f:mesh->quads){face(f[0],f[1],f[2]);face(f[0],f[2],f[3]);}
+        for(const auto& p:mesh->polys)for(int j=2;j<p[1];++j) {
+            const auto& v=mesh->loops.values;
+            face(v.at(p[0]),v.at(p[0]+j-1),v.at(p[0]+j));
+        }
+        const auto cg=get_input2<vec3f>("centerOfGravity",vec3f(0.f,.1f,0.f));
+        const auto inertia=get_input2<vec2f>("inertia",vec2f(0.f));
+        const water::boat::Body model(hull,draft,get_input2<float>("mass",0.f),inertia[0],inertia[1],
+                                       cg[0],cg[1],cg[2],get_input2<float>("drag",1.f));
+        std::vector<water::Probe> probes;probes.reserve(hull.cells.size());
+        for(auto q:hull.cells)probes.push_back({center.x+cs*q.x+sn*q.z,center.z-sn*q.x+cs*q.z});
+        const auto water=field.evaluate(s,probes);
+        float level=0.f;
+        vec3f flowVelocity(0.f);
+        bool all=true;
+        // The same timeline time can be revisited with a new mesh or waves.
+        uint64_t key=14695981039346656037ull;
+        auto hash=[&](const auto& value) {
+            const auto* p=reinterpret_cast<const unsigned char*>(&value);
+            for(size_t i=0;i<sizeof(value);++i)key=(key^p[i])*1099511628211ull;
+        };
+        hash(model);hash(hull);hash(center);hash(speed);hash(heading);
+        for(const auto& c:water) {
+            level+=c.y;flowVelocity+=vec3f(c.vx,c.vy,c.vz);
+            all=all && c.valid;hash(c);
+        }
+        level/=water.size();
+        water::boat::Pose p{};
+        if(all)p=body.advance(hull,model,{s.time,speed,heading,level,center.x,center.z,key},water.data());
+        else {body.clear();p.heave=level-model.line;}
+        const auto normal=normalize(up-right*(tilt*p.roll)-forward*(tilt*p.pitch));
+        const auto side=normalize(cross(normal,forward));
+        const auto bow=cross(side,normal);
+        Frames out(1);
+        out.right[0]=side;out.up[0]=normal;out.forward[0]=bow;
+        // Rotate the mesh about its mass centre, leaving XZ on the track.
+        out.prim->verts[0]={center.x,p.heave-model.cx*side[1]-model.cz*bow[1],center.z};
+        out.prim->add_attr<vec3f>("vel")[0]=flowVelocity/float(water.size());
+        out.prim->add_attr<float>("waterLevel")[0]=level;
+        out.prim->add_attr<int>("valid")[0]=int(all);
+        vec3f heights{},impact{};
+        for(int i=0;i<3;++i) {
+            const int j=(hull.rows-2)*hull.cols+1+i*(hull.cols/2-1);
+            const auto& q=hull.cells[j];const auto& c=water[j];
+            const float relative=c.vy-speed*(sn*c.nx+cs*c.nz)/std::max(.4f,c.ny);
+            heights[i]=c.y;
+            impact[i]=all?relative-p.v-p.dr*(q.x-model.cx)-p.dp*(q.z-model.cz):0.f;
+        }
+        out.prim->add_attr<vec3f>("bowWaterline")[0]=heights;
+        out.prim->add_attr<vec3f>("bowImpact")[0]=impact;
+        set_output("xforms",std::move(out.prim));
+    }
     void apply() override {
         const auto s=water::readSettings(descriptor(get_input<PrimitiveObject>("surface")));
         auto points=has_input("points")?get_input<PrimitiveObject>("points"):nullptr;
@@ -118,6 +193,11 @@ struct FloatOnWater : INode {
         const float angle=radians*get_input2<float>("heading");
         if(!(size[0]>0.f && size[1]>0.f && heel>=0.f && heel<=1.f && std::isfinite(size[0]+size[1]+angle+draft)))
             throw std::runtime_error("FloatOnWater requires positive hull dimensions, finite pose and tilt in [0,1]");
+        if(get_input2<std::string>("response","Plane")=="Physical") {
+            if(origins.size()!=1)throw std::runtime_error("Physical FloatOnWater expects one hull per node");
+            physical(s,origins.front(),angle,size,draft,heel);return;
+        }
+        body.clear();
         const float sn=std::sin(angle),cs=std::cos(angle);
         const vec3f right(cs,0.f,-sn),forward(sn,0.f,cs),up(0.f,1.f,0.f);
         std::vector<water::Probe> probes;probes.reserve(origins.size()*9);
@@ -131,10 +211,12 @@ struct FloatOnWater : INode {
         auto& waterline=frames.prim->add_attr<vec3f>("bowWaterline");
         auto& impact=frames.prim->add_attr<vec3f>("bowImpact");
         auto& valid=frames.prim->add_attr<int>("valid");
+        auto& level=frames.prim->add_attr<float>("waterLevel");
         for(size_t k=0;k<origins.size();++k) {
             // Least-squares plane over the hull. Short waves average out
             // without a time filter or state that can go stale on seek.
             const auto* c=contacts.data()+9*k;
+            level[k]=c[4].y;
             float height=0.f,roll=0.f,pitch=0.f;
             vec3f v(0.f);
             bool all=true;
@@ -173,7 +255,13 @@ ZENDEFNODE(FloatOnWater,{
      {"float","heading","0","Degrees from local +Z towards +X."},
      {"vec2f","footprint","1,2","Beam and length of the waterline in metres."},
      {"float","draft","0","Metres to lower the object pivot below the mean waterline."},
-     {"float","tilt","1","Fraction of wave slope used for pitch and roll, from 0 to 1."}},
+     {"float","tilt","1","Fraction of wave slope used for pitch and roll, from 0 to 1."},
+     {"enum Plane Physical","response","Plane","Plane follows the surface. Physical integrates a single hull on the authored path."},
+     {"prim","hull","","Local boat mesh with a keel, +Z forward. Set footprint to cover the submerged hull."},
+     {"float","mass","0","Kilograms. Zero balances the submerged volume at the draft line."},
+     {"vec3f","centerOfGravity","0,0.1,0","X and Z offsets from the buoyancy centre, Y above waterline in metres."},
+     {"vec2f","inertia","0,0","Roll and pitch inertia in kg m². Zero estimates from hull dimensions."},
+     {"float","drag","1","Relative water resistance, from 0 to 4."}},
     {{"prim","xforms","","Set matrixMode to TotalChange on MakeSceneNode_v2 and MergeMultiScenes. Includes mean water velocity and valid flag."}},
     {},{"water"}
 });
@@ -204,6 +292,7 @@ ZENDEFNODE(WaterShore,{
     {{"prim","surface"}},{},{"water"}});
 
 struct WaterWake : INode {
+    water::HullSequence sequence;
     void apply() override {
         auto water=get_input<PrimitiveObject>("surface");
         auto json=descriptor(water);
@@ -231,8 +320,33 @@ struct WaterWake : INode {
         json["wakes"].push_back({{"x",pos[0]},{"z",pos[1]},{"fx",fx},{"fz",fz},{"speed",speed},{"width",width},
                       {"length",length},{"hullLength",hull},{"wavelength",wavelength},{"amplitude",amplitude},{"foam",foam},
                       {"phase",speed>0.f?0.f:omega*s.time},{"phaseRate",omega},{"propeller",get_input2<bool>("propeller")}});
-        if(has_input("hull"))
-            json["wakes"].back()["waterline"]=waterlineProfile(*get_input<PrimitiveObject>("hull"),get_input2<float>("waterline",0.f));
+        if(has_input("hull")) {
+            const auto mesh=get_input<PrimitiveObject>("hull");
+            const auto& data=mesh->userData();
+            const float line=get_input2<float>("waterline",0.f);
+            auto& wake=json["wakes"].back();
+            if(data.has<std::string>("megaSurfaceSettings")) {
+                const auto asset=Json::parse(data.get2<std::string>("megaSurfaceSettings"));
+                const auto shape=sequence.sample(asset.at("source").get<std::string>(),
+                    asset.at("frame").get<double>(),mega::playbackMode(asset.value("playback",std::string("Loop"))));
+                vec3f axisX(fz,0,-fx),axisY(0,1,0),axisZ(fx,0,fz);
+                float height=-line;
+                if(has_input("hullPose")) {
+                    const auto pose=get_input<PrimitiveObject>("hullPose");
+                    if(pose->size()!=1)throw std::runtime_error("WaterWake expects one animated hull transform");
+                    axisX=pose->attr<vec3f>("r0")[0];axisY=pose->attr<vec3f>("r1")[0];axisZ=pose->attr<vec3f>("r2")[0];
+                    height=pose->verts[0][1]-(pose->has_attr("waterLevel")?pose->attr<float>("waterLevel")[0]:s.center[1]);
+                }
+                Json a=Json::array({shape.stern,shape.bow});
+                for(int i=0;i<water::HullProfile::count;++i) {
+                    const auto q=shape.slices[i];
+                    const float z=shape.stern+(shape.bow-shape.stern)*(i+.5f)/water::HullProfile::count;
+                    const auto ridge=q.center*axisX+q.top*axisY+z*axisZ;
+                    a.push_back(ridge[0]*fz-ridge[2]*fx);a.push_back(height+ridge[1]);a.push_back(q.radius);
+                }
+                wake["profile"]=std::move(a);
+            } else wake["waterline"]=waterlineProfile(*mesh,line);
+        }
         auto out=std::make_shared<PrimitiveObject>(*water);
         out->userData().set2("waterSettings",json.dump());
         set_output("surface",std::move(out));
@@ -252,7 +366,8 @@ ZENDEFNODE(WaterWake,{
      {"float","amplitude","0.08","Wave height scale in metres."},
      {"float","foam","0.85","Contribution to the material's waterFoam attribute, from 0 to 1."},
      {"bool","propeller","1","Include a turbulent jet and aerated trail behind powered vessels."},
-     {"prim","hull","","Optional local hull mesh, bow along +Z. Connect before applying the floating transform."},
+     {"prim","hull","","Local hull mesh or animated MegaGeometryAsset OBJ sequence, bow along +Z."},
+     {"prim","hullPose","","FloatOnWater xforms for an animated hull. Without a pose, use waterline for immersion."},
      {"float","waterline","0","Local Y of the resting water plane, normally the FloatOnWater draft."}},
     {{"prim","surface"},{"vec2f","position"},{"float","heading"}},{},{"water"}
 });

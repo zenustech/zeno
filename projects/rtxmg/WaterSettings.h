@@ -41,6 +41,23 @@ struct Waterline {
     }
 };
 
+// Local cross-sections of an animated control cage. The submerged depth
+// changes per frame, independently of the wake strength or propeller.
+struct HullProfile {
+    static constexpr int count=12;
+    float stern=0.f,bow=0.f;
+    struct Slice {
+        float center,top,radius;
+        bool operator==(const Slice& b) const {
+            return center==b.center && top==b.top && radius==b.radius;
+        }
+    };
+    std::array<Slice,count> slices{};
+    bool operator==(const HullProfile& b) const {
+        return stern==b.stern && bow==b.bow && slices==b.slices;
+    }
+};
+
 struct Settings {
     std::array<float,3> center{0,0,0};
     std::array<float,2> size{10,10}, wind{1,0};
@@ -49,6 +66,8 @@ struct Settings {
     ShoreSettings shore;
     std::vector<zeno_water_device::Wake> wakes;
     std::array<Waterline,zeno_water_device::MaxWakes> waterlines{};
+    std::array<HullProfile,zeno_water_device::MaxWakes> profiles{};
+    float bubbleFeedback=0.f;
     float wakeAmplitude() const {
         float total=0.f;
         for(const auto& w:wakes)total+=w.amplitude;
@@ -124,6 +143,9 @@ Settings readSettings(const Json& json) {
     s.foamLifetime=json.value("foamLifetime",s.foamLifetime);
     s.bubbleScattering=json.value("bubbleScattering",1.f);
     s.splashScale=json.value("splashScale",1.f);
+    s.bubbleFeedback=json.value("bubbleFeedback",0.f);
+    if(!(s.bubbleFeedback>=0.f && s.bubbleFeedback<=2.f))
+        throw std::runtime_error("Water bubble feedback must be in [0,2]");
     s.localFlip=json.value("localFlip",false);
     if(!(s.bubbleScattering>=0.f && s.bubbleScattering<=4.f && s.splashScale>=0.f && s.splashScale<=4.f))
         throw std::runtime_error("Invalid water interaction parameters");
@@ -143,6 +165,21 @@ Settings readSettings(const Json& json) {
             for(int i=0;i<2*Waterline::stations;++i) {
                 shape.edge[i]=a[2+i];
                 if(!std::isfinite(shape.edge[i]) || (i%2 && shape.edge[i]<shape.edge[i-1]))bad();
+            }
+        }
+        if(w.contains("profile")) {
+            auto& shape=s.profiles[s.wakes.size()];
+            const auto& a=w.at("profile");
+            if(!a.is_array() || a.size()!=2+3*HullProfile::count)
+                throw std::runtime_error("Invalid wake profile size");
+            shape.stern=a[0];shape.bow=a[1];
+            if(!(shape.bow-shape.stern>.001f) || !std::isfinite(shape.bow-shape.stern))
+                throw std::runtime_error("Invalid animated hull length");
+            for(int j=0;j<HullProfile::count;++j) {
+                auto& q=shape.slices[j];
+                q={a[2+3*j],a[3+3*j],a[4+3*j]};
+                if(!(q.radius>=0.f) || !std::isfinite(q.center+q.top+q.radius))
+                    throw std::runtime_error("Invalid animated hull section");
             }
         }
         s.wakes.push_back({w.at("x"),w.at("z"),w.at("fx"),w.at("fz"),w.at("speed"),w.at("width"),
