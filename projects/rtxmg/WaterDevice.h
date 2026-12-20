@@ -41,6 +41,8 @@ struct ShoreField {
     float foamLift;
 };
 constexpr int FlowSize=512;
+constexpr int BubbleLayers=8;
+constexpr float BubbleStep=.035f; // metres below the instantaneous surface
 // Detached sheets use the regular structured triangle template. Their
 // persistent slot and generation identify the previous surface for RR.
 constexpr unsigned SheetsPerSide=8;
@@ -61,6 +63,7 @@ struct FlowField {
     const Sheet* sheets;
     unsigned sheetSlots;
     float scattering;
+    const unsigned* bubbleLayers; // Two planes of four packed extinction samples. Render banks only.
 };
 struct Surface {
     const float4* field;
@@ -72,11 +75,15 @@ struct Surface {
     unsigned int resolution, cascades, ellipse, sbt, clusterIdBase;
     float objectToGeometry[12],geometryToObject[12];
     unsigned int flipWinding,transformed;
-    float2 slopeMoments[MaxCascades]; // slope variance, slope-weighted mean k^2
+    float4 slopeMoments[MaxCascades]; // trace, slope-weighted mean k^2, xx - zz, 2*xz
     unsigned wakeCount;
     WakeSource wakes[MaxWakes];
     ShoreField shore;
     FlowField flow;
+    unsigned long long foamTexture;
+    float2 foamPulse;
+    unsigned long long bubbleTexture;
+    float bubblePhase;
 };
 struct Launch {
     const Surface* surfaces;

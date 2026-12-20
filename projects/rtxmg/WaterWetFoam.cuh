@@ -28,6 +28,62 @@ static __global__ void collectAir(const Particle* particles,int4* moments,Forces
     splat(id+N,(1-u)*v);splat(id+N+1,u*v);
 }
 
+// Reconstruct depths only when publishing a render bank. Keeping these
+// moments out of the timeline also handles a rewind with zero integration steps.
+static_assert(BubbleLayers==8);
+constexpr size_t profileBytes=2*pixels*sizeof(unsigned);
+static __global__ void depositBubbles(const Particle* particles,unsigned* bins,FlowField field) {
+    const auto p=particles[blockIdx.x*blockDim.x+threadIdx.x];
+    if(p.life<=0.f || p.y>=0.f)return;
+    const float x=(p.x-field.x)*field.scale,z=(p.z-field.z)*field.scale;
+    if(!(x>=0.f && z>=0.f && x<N-1 && z<N-1))return;
+    const int i=int(x),j=int(z);
+    const float u=x-i,v=z-j;
+    const float y=fminf(BubbleLayers-1.f,fmaxf(0.f,-p.y/BubbleStep-.5f));
+    const int k=int(y);
+    const float amount=4096.f*__saturatef(p.life)*fminf(6.f,p.weight);
+    auto add=[&](int cell,float weight) {
+        const unsigned mass=__float2uint_rn(amount*weight);
+        const unsigned upper=__float2uint_rn(mass*(y-k));
+        if(mass>upper)atomicAdd(bins+cell+k*pixels,mass-upper);
+        if(upper)atomicAdd(bins+cell+(k+1)*pixels,upper);
+    };
+    const int id=j*N+i;
+    add(id,(1-u)*(1-v));add(id+1,u*(1-v));add(id+N,(1-u)*v);add(id+N+1,u*v);
+}
+
+static __global__ void bubbleProfile(const float4* field,const unsigned* bins,unsigned* layers) {
+    const int id=blockIdx.x*blockDim.x+threadIdx.x;
+    const float d=float(__float_as_uint(field[id].w)>>16)*(1.f/65535.f);
+    if(d==0.f || id%N==0 || id%N==N-1 || id<N || id>=pixels-N) {
+        layers[id]=layers[id+pixels]=0;return;
+    }
+    float weights[BubbleLayers],total=0.f;
+    #pragma unroll
+    for(int k=0;k<BubbleLayers;++k) {
+        const auto* b=bins+id+k*pixels;
+        const float w=4.f*b[0]+2.f*(b[1]+b[-1]+b[N]+b[-N])+b[N+1]+b[N-1]+b[-N+1]+b[-N-1];
+        weights[k]=w;total+=w;
+    }
+    // Conserve normal-incidence optical depth. Sparse parcels transition
+    // continuously into the background of unresolved entrained air.
+    const float h=.075f+.52f*d;
+    const float tau=d*h*(1.f-__expf(-.84f/h));
+    const float decay=__expf(-BubbleStep/h);
+    float base=4096.f*(1.f-decay)/(1.f-__expf(-(BubbleLayers*BubbleStep)/h));
+    const float scale=tau/(BubbleStep*(total+4096.f));
+    unsigned lo=0,hi=0;
+    #pragma unroll
+    for(int k=0;k<BubbleLayers;++k) {
+        const float extinction=scale*(weights[k]+base);
+        const unsigned code=__float2uint_rn(255.f*sqrtf(__saturatef(.25f*extinction)));
+        if(k<4)lo|=code<<(8*k);
+        else hi|=code<<(8*(k-4));
+        base*=decay;
+    }
+    layers[id]=lo;layers[id+pixels]=hi;
+}
+
 __device__ inline float2 guideFoam(Particle& p,const int4* grid,float u,float v,float cell,float dt) {
     // Compact kernels with distinct radii for contact and capillary attraction.
     // Continuous weights keep a moving patch from snapping at cell boundaries.

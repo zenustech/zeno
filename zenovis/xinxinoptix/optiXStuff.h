@@ -1010,6 +1010,7 @@ struct cuTexture{
     uint8_t channel;
     uint32_t width, height;
     float average = 0.0f;
+    float4 skyHighlight{}; // Texture-space direction and contrast of the dominant sky highlight.
 
     std::vector<float> cdf;
     std::vector<float> pdf;
@@ -1433,6 +1434,8 @@ inline void calc_sky_cdf_map(cuTexture* tex, int nx, int ny, int nc, std::functi
     tex->height = ny;
 
     auto &sky_avg = tex->average;
+    float peak = 0.f;
+    int peakX = 0, peakY = 0;
 
     auto &sky_cdf = tex->cdf;
     auto &sky_pdf = tex->pdf;
@@ -1455,7 +1458,8 @@ inline void calc_sky_cdf_map(cuTexture* tex, int nx, int ny, int nc, std::functi
             float illum = 0.0f;
             auto color = zeno::vec3f(look(idx2+0), look(idx2+1), look(idx2+2));
             illum = zeno::dot(color, zeno::vec3f(0.2722287, 0.6740818, 0.0536895));
-            //illum = illum > 0.5? illum : 0.0f;
+            // Track the source before weighting the distribution by solid angle.
+            if (illum > peak) { peak = illum; peakX = ii; peakY = jj; }
             illum = abs(illum) * sinf(3.1415926f*((float)jj + 0.5f)/(float)ny) * 2.0f * 3.1415926 * 3.1415926 ;
 
             sky_cdf[idx] += illum + (idx>0? sky_cdf[idx-1]:0);
@@ -1463,6 +1467,16 @@ inline void calc_sky_cdf_map(cuTexture* tex, int nx, int ny, int nc, std::functi
     }
     float total_illum = sky_cdf[sky_cdf.size()-1];
     sky_avg = total_illum / ((float)nx * (float)ny) ;
+    tex->skyHighlight = {};
+    if (sky_avg > 0.f && peak > 0.f) {
+        // Same lat-long convention as ImportanceSampleEnv. Uniform or
+        // overcast skies should not give water a preferred sun direction.
+        const float az = ((peakX + .5f) / nx * 2.f - .5f) * 3.14159265f;
+        const float el = ((peakY + .5f) / ny - .5f) * 3.14159265f;
+        const float contrast = peak * (4.f * 3.14159265f) / sky_avg;
+        const float w = fmaxf(0.f, fminf(1.f,(contrast - 6.f) / 24.f));
+        tex->skyHighlight = make_float4(cosf(el)*cosf(az), sinf(el), cosf(el)*sinf(az), w);
+    }
     for(int ii=0;ii<sky_cdf.size();ii++)
     {
         sky_cdf[ii] /= total_illum;

@@ -231,6 +231,13 @@ static __global__ void publishSheet(State s,const Sheet* sheet,const Sheet* prev
     const float coverage=__saturatef(density+riding*(1.f-transmittance-density));
     const float fringe=coverage*afloat;
     w.x+=blend*(level-w.x);
+    if(contact) {
+        // Young wet foam is supported by the aerated column. The film
+        // collapses as the water drains, before it reaches the dry beach.
+        const float volume=strength*(.38f*filmFoam+.62f*fresh);
+        const float thickness=fminf(.032f*H,.30f*h);
+        w.x+=blend*riding*thickness*volume/(.45f+volume);
+    }
     w.y*=1.f-blend*film;
     w.z+=blend*(fringe-w.z);
     const float cloud=1.f-expf(-1.65f*strength*riding*(.5f*froth+.5f*fresh));

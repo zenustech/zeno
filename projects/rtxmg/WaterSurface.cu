@@ -4,6 +4,7 @@
 #include "../../zenovis/xinxinoptix/SurfaceMotion.h"
 #include "WaterTessellation.h"
 #include "WaterSampling.h"
+#include "WaterFoam.cuh"
 #include "WaterKelvin.cuh"
 #include "WaterWhitewater.cuh"
 #include "WaterSheets.cuh"
@@ -126,6 +127,7 @@ bool sameTopology(const Settings& a,const Settings& b) {
 struct Spectrum {
     Settings settings;
     std::array<float3,MaxCascades> variance{};
+    spectrum::DirectionalMoments direction{};
     float strength(float requested) const {return fft::strength(variance,requested);}
     Buffer initial,workspace;
     size_t transformBytes=0;
@@ -136,7 +138,7 @@ struct Spectrum {
         settings=s;const uint32_t n=s.resolution;const size_t count=size_t(n)*n;
         const size_t total=count*s.cascades;
         source.reserve(total);
-        spectrum::generate(s,source.data,variance);
+        spectrum::generate(s,source.data,variance,&direction);
         initial.reserve(total*sizeof(cufftComplex),stream);
         const unsigned planes=s.choppiness>0.f?(s.foamLifetime>0.f?6:4):3;
         transformBytes=planes*total*sizeof(cufftComplex);
@@ -267,6 +269,7 @@ struct Runtime::Impl {
         std::vector<std::unique_ptr<Buffer>> surf,flowFields;
         std::vector<std::array<std::unique_ptr<ShipWave>,zeno_water_device::MaxWakes>> shipWaves;
         std::vector<float> fieldTimes,fieldLoopDurations,fieldFoamLifetimes;
+        std::vector<float2> fieldFoamShapes;
         std::vector<uint64_t> fieldGenerations;
         std::vector<Settings> settings;
         Pinned<zeno_water_device::Surface> uploadSurfaces;
@@ -310,6 +313,7 @@ struct Runtime::Impl {
     Pinned<uint32_t> templateSizeResult;
     bool templateReady=false;
     Pinned<OptixClusterAccelBuildInputGridsArgs> templateUpload;
+    foam::Atlas foamAtlas;
     std::vector<std::unique_ptr<Spectrum>> spectra;
     struct ShoreMap { shore::Swash solver; Buffer cells; };
     std::vector<std::unique_ptr<ShoreMap>> shores;
@@ -592,6 +596,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         b.surf.emplace_back();b.flowFields.emplace_back();
         b.fieldTimes.push_back(std::numeric_limits<float>::quiet_NaN());
         b.fieldLoopDurations.push_back(0);b.fieldFoamLifetimes.push_back(0);b.fieldGenerations.push_back(0);
+        b.fieldFoamShapes.push_back({});
     }
     for(size_t i=0;i<settings.size();++i) {
         if(!p.spectra[i] || !sameSpectrum(p.spectra[i]->settings,settings[i])) {
@@ -693,8 +698,11 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         const float strength=spectrum.strength(s.choppiness);
         const bool horizontal=strength>0.f;
         const float lifetime=horizontal?s.foamLifetime:0.f;
+        const bool loft=s.infinite && horizontal && s.foamThreshold<1.f;
+        const auto shape=loft?make_float2(strength,s.foamThreshold):float2{};
         b.fields[i]->reserve(total*sizeof(float4)*(lifetime>0.f?3:horizontal?2:1),p.stream);
         if(b.fieldTimes[i]!=s.time || b.fieldLoopDurations[i]!=s.loopDuration ||
+           shape.x!=b.fieldFoamShapes[i].x || shape.y!=b.fieldFoamShapes[i].y ||
            b.fieldFoamLifetimes[i]!=lifetime || b.fieldGenerations[i]!=p.generations[i]) {
             // When the fill count is already known, reserve the larger use
             // once. Growing between FFT and fill can pin an extra pool block.
@@ -703,12 +711,32 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             fft::evolve<<<dim3((size+255)/256,s.cascades),256,0,p.stream>>>(ptr<const float2>(spectrum.initial.p),ptr<float2>(p.staging.p),s.resolution,s.period,s.depth,s.time,s.loopDuration,horizontal,lifetime);
             fftCheck(cufftExecC2C(spectrum.plan,ptr<cufftComplex>(p.staging.p),ptr<cufftComplex>(p.staging.p),CUFFT_INVERSE));
             fft::packField<<<(total+255)/256,256,0,p.stream>>>(ptr<const float2>(p.staging.p),ptr<float4>(b.fields[i]->p),size,total,horizontal,lifetime>0.f);
+            if(loft) {
+                // The displacement plane also drives shadow, reflection
+                // and previous-frame queries. Buoyancy samples liquid only.
+                auto* h=ptr<float>(p.staging.p);
+                auto* field=ptr<float4>(b.fields[i]->p);
+                foam::loft<<<(total+255)/256,256,0,p.stream>>>(field,h,s.resolution,total,s.period,s.rmsHeight(),strength,s.foamThreshold,lifetime>0.f);
+                foam::raiseField<<<(total+255)/256,256,0,p.stream>>>(field,h,s.resolution,total,s.period);
+                check(cudaGetLastError());
+            }
+            b.fieldFoamShapes[i]=shape;
             b.fieldFoamLifetimes[i]=lifetime;
             b.fieldTimes[i]=s.time;b.fieldLoopDurations[i]=s.loopDuration;b.fieldGenerations[i]=p.generations[i];
         }
         auto& d=b.uploadSurfaces.data[i];d={};d.field=ptr<const float4>(b.fields[i]->p);d.ocean=domains[i];
         std::copy(s.center.begin(),s.center.end(),d.center);std::copy(s.size.begin(),s.size.end(),d.size);
         d.foamThreshold=s.foamThreshold;d.foamLifetime=lifetime;
+        if((horizontal && s.foamThreshold<1.f) || !s.shore.file.empty() ||
+           std::any_of(s.wakes.begin(),s.wakes.end(),[](const auto& w){return w.foam>0.f && w.amplitude>0.f;})) {
+            p.foamAtlas.prepare(p.stream,p.staging);
+            d.foamTexture=p.foamAtlas.texture;
+            const float cycles=s.loopDuration>0.f?std::max(1.f,std::round(s.loopDuration*.67f))/s.loopDuration:.67f;
+            const float phase=6.283185307f*cycles*s.time;
+            d.foamPulse=make_float2(std::cos(phase),std::sin(phase));
+            d.bubbleTexture=p.foamAtlas.bubbles;
+            d.bubblePhase=cycles*s.time-std::floor(cycles*s.time);
+        }
         auto& map=p.shores[i];
         auto& surf=b.surf[i];
         if(!s.shore.file.empty()) {
@@ -735,9 +763,24 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             if(!interaction)interaction=std::make_unique<Impl::Interaction>();
             if(!output)output=std::make_unique<Buffer>();
             interaction->cells.reserve(flow::workspaceBytes(true,s.localFlip),p.stream);
-            output->reserve(flow::publishedBytes(flow::reservedSheets(s)),p.stream);
+            const size_t liquidBytes=flow::publishedBytes(flow::reservedSheets(s));
+            const bool aerated=frame.scattering>0.f;
+            output->reserve(liquidBytes+(aerated?flow::profileBytes:0),p.stream);
             auto* store=ptr<flow::Storage>(interaction->cells.p);
             d.flow=interaction->solver.update(frame,store,ptr<float4>(output->p),p.stream);
+            if(aerated) {
+                // The FFT, histogram and tessellator use the staging buffer
+                // successively on the same stream. Only the packed bank survives.
+                constexpr size_t bytes=flow::pixels*BubbleLayers*sizeof(unsigned);
+                p.staging.reserve(bytes,p.stream);
+                auto* bins=ptr<unsigned>(p.staging.p);
+                auto* layers=ptr<unsigned>(output->p+liquidBytes);
+                check(cudaMemsetAsync(bins,0,bytes,p.stream));
+                flow::depositBubbles<<<flow::capacity/256,256,0,p.stream>>>(store->white.drops,bins,d.flow);
+                flow::bubbleProfile<<<flow::pixels/256,256,0,p.stream>>>(d.flow.cells,bins,layers);
+                check(cudaGetLastError());
+                d.flow.bubbleLayers=layers;
+            }
         } else {
             if(output){output->release(p.stream);output.reset();}
             if(interaction){interaction->cells.release(p.stream);interaction.reset();}
@@ -775,7 +818,8 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         }
         for(unsigned band=0;band<s.cascades;++band) {
             const auto m=spectrum.variance[band];
-            d.slopeMoments[band]={m.y,m.y>0.f?m.z/m.y:0.f};
+            const auto axis=spectrum.direction[band];
+            d.slopeMoments[band]={m.y,m.y>0.f?m.z/m.y:0.f,axis.x,axis.y};
         }
     }
     b.fftEnd.record(p.stream);
@@ -902,6 +946,7 @@ void Runtime::commitMotion() {
             const auto n=flow::publishedBytes(surface.flow.sheetSlots);
             if(!sameFields)check(cudaMemcpyAsync(ptr<void>(dst),surface.flow.cells,n,cudaMemcpyDeviceToDevice,0));
             surface.flow.cells=ptr<const float4>(dst);
+            surface.flow.bubbleLayers=nullptr;
             if(surface.flow.sheetSlots)surface.flow.sheets=ptr<const Sheet>(dst+flow::outputBytes);
             dst+=n;
         }
@@ -933,7 +978,7 @@ zeno_water_device::Launch Runtime::launch() const {
 }
 Statistics Runtime::statistics() const {
     const auto& p=*impl;Statistics s=p.active>=0?p.banks[p.active].stats:Statistics{};s.pending=p.pending>=0 || p.selection.bank>=0;
-    s.bytes=p.staging.bytes+p.scratch.bytes+p.templateData.bytes+p.templateHandle.bytes+p.templateArgs.bytes+p.templateClasSize.bytes+
+    s.bytes=p.foamAtlas.bytes()+p.staging.bytes+p.scratch.bytes+p.templateData.bytes+p.templateHandle.bytes+p.templateArgs.bytes+p.templateClasSize.bytes+
         p.counters.bytes+p.workCut.bytes+p.hashKeys.bytes+p.hashValues.bytes+p.split.bytes;
     for(const auto& b:p.banks) {
         s.bytes+=b.patches.bytes+b.surfaces.bytes+b.arguments.bytes+b.clas.bytes+b.clasHandles.bytes+b.gas.bytes+b.gasHandle.bytes+b.gasArgs.bytes+b.tessellationInputs.bytes+b.tessellationStats.bytes+b.tessellationTotal.bytes+b.instanceTransforms.bytes;

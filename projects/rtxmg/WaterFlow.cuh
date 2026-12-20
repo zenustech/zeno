@@ -292,7 +292,7 @@ static __global__ void publish(const float4* state,const float2* gravity,const u
         cells[id]=make_float4(height,dx,dz,rate+w->y*fade);
         return;
     }
-    float mass=0.f,air=0.f;
+    float mass=0.f,air=0.f,mx=0.f,mz=0.f;
     #pragma unroll
     for(int k=-1;k<=1;++k) {
         #pragma unroll
@@ -300,6 +300,7 @@ static __global__ void publish(const float4* state,const float2* gravity,const u
             const auto d=bins[id+k*N+l];
             const int weight=(k?1:2)*(l?1:2);
             mass+=weight*d.x;air+=weight*d.y;
+            mx+=l*weight*float(d.x);mz+=k*weight*float(d.x);
         }
     }
     const float gain=.00034f/(65536.f*cell*cell);
@@ -312,7 +313,14 @@ static __global__ void publish(const float4* state,const float2* gravity,const u
     const float foam=fade*breaking+fade*.40f*(1.f-__expf(-gain*mass-.12f*m.w));
     const float bubbles=fade*.29f*(1.f-__expf(-1.9f*gain*air-.85f*m.w));
     const unsigned packed=unsigned(foam*65535.f+.5f)|(unsigned(bubbles*65535.f+.5f)<<16);
-    cells[id]=make_float4(height,dx,dz,__uint_as_float(packed));
+    // Coverage saturates even as parcels continue to pack together.
+    // Resolve their drained mass as an additional, smoothly limited foam
+    // layer. The gradient differentiates the binomial smoothing footprint.
+    const float column=gain*mass;
+    const float lift=fade*fminf(.042f,.30f*cell);
+    const float inv=1.f/(.8f+column);
+    const float grad=2.f*lift*.8f*gain*inv*inv/cell;
+    cells[id]=make_float4(height+lift*column*inv,dx+grad*mx,dz+grad*mz,__uint_as_float(packed));
 }
 
 inline void checked(cudaError_t err) {

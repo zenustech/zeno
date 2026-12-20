@@ -390,6 +390,27 @@ static void finalizeLightSelectionWeights(PathTracerState& state)
         plights.cdf.size() == plights.list.size() && LightSelection::positiveFinite(plights.cdf.back());
 
     state.params.lightSelection = LightSelection::fromScene(state.params, distant, portal);
+    // Only the orientation of the scattering approximation uses a dominant
+    // light. The path tracer still samples and shadows all lights normally.
+    state.params.waveLight = {};
+    if (distant) {
+        float best = 0.f;
+        for (const auto& light : dlights.list) {
+            const auto& d = light.direction;
+            const auto& c = light.color;
+            const float power = light.intensity * (c[0] + c[1] + c[2]);
+            const float length2 = d[0]*d[0] + d[1]*d[1] + d[2]*d[2];
+            if (power > best && length2 > 0.f) {
+                const float inv = 1.f / std::sqrt(length2);
+                state.params.waveLight = make_float4(d[0]*inv, d[1]*inv, d[2]*inv, 1.f);
+                best = power;
+            }
+        }
+    } else if (state.params.usingHdrSky && state.params.sky_strength > 0.f &&
+               state.params.skynx && state.params.skyny && OptixUtil::sky_tex_ptr &&
+               state.params.sky_texture == OptixUtil::sky_tex_ptr->texture) {
+        state.params.waveLight = OptixUtil::sky_tex_ptr->skyHighlight;
+    }
     state.lightSelectionDirty = false;
 
     if (const char* timing = std::getenv("ZENO_OPTIX_RENDER_TIMING"); timing && timing[0] == '1') {

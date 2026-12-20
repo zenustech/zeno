@@ -111,10 +111,10 @@ __forceinline__ __device__ void motionHit(SurfaceMotionHit& hit,float3 point,uns
 #endif
 }
 
-__forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool shadow, float* variance=nullptr, float footprint=0.f, float2* foamSlope=nullptr)
+__forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool shadow, float3* variance=nullptr, float footprint=0.f, float2* foamSlope=nullptr, float* crestLight=nullptr)
 {
 #if defined(ZENO_WATER_ONLY)
-    decoder::attributes(attrs, uv, variance, footprint, foamSlope);
+    decoder::attributes(attrs, uv, variance, footprint, foamSlope, crestLight);
 #else
     decoder::attributes(attrs, uv);
 #endif
@@ -418,7 +418,8 @@ vec3 FMA(vec3 a, vec3 b, vec3 c) {
 
 extern "C" __global__ void __closesthit__radiance()
 {
-    float waterVariance=0.f;
+    float3 waterVariance{};
+    float crestLight=0.f;
     float2 foamSlope{};
     const bool clusterHit = indexedClusterHit();
     RadiancePRD* prd = getPRD();
@@ -658,7 +659,7 @@ extern "C" __global__ void __closesthit__radiance()
         attrs.T={};
     } else if (structuredHit) {
         structuredGeometry::attributes(attrs, proceduralUVs, false, &waterVariance,
-            prd->textureConeWidth + optixGetRayTmax()*prd->textureConeSpread, &foamSlope);
+            prd->textureConeWidth + optixGetRayTmax()*prd->textureConeSpread, &foamSlope, &crestLight);
     } else {
         let gas_ptr = (void**)optixGetGASPointerFromHandle(gas);
         let idx_ptr = reinterpret_cast<uint3*>(  *(gas_ptr-1) );
@@ -717,17 +718,26 @@ extern "C" __global__ void __closesthit__radiance()
                                prd->depth == 0 ? &prd->primaryTextureMissing : nullptr);
     }
 
+    // Scattering through a translucent crest changes the BSDF weights,
+    // not the presence of the liquid interface or its refraction guide.
+    bool clearWater=false;
 #if defined(ZENO_WATER_ONLY)
     if(waterGeometry::sheet()) {
         // The sheet is an open interface. Never push it on the volume stack.
         mats.thin=true;
         mats.smoothness=0.f;
     } else if(mats.specTrans>0.f && mats.metallic<1.f) {
-        const float scattered=mats.specTrans*waterGeometry::aeration(attrs,ray_dir,mats.ior);
+        // Redistribute transmitted energy through the material's diffuse
+        // response, so visibility, exposure and indirect lighting still apply.
+        const float air=mats.specTrans*waterGeometry::aeration(attrs,ray_dir,mats.ior);
+        clearWater=mats.specTrans==1.f && air==0.f;
+        const float crest=mats.thin?0.f:(mats.specTrans-air)*crestLight*(1.f-attrs.waterFoam);
+        const float scattered=air+crest;
         if(scattered>0.f) {
             const float diffuse=1.f-mats.specTrans;
-            const vec3 tint(.36f,.56f,.62f);
-            mats.basecolor=(diffuse*vec3(mats.basecolor)+scattered*tint)/(scattered+diffuse);
+            const vec3 water=clamp(vec3(mats.transColor),vec3(0.f),vec3(1.f));
+            const vec3 tint=air*vec3(.36f,.56f,.62f)+crest*water;
+            mats.basecolor=(diffuse*vec3(mats.basecolor)+tint)/(scattered+diffuse);
             mats.specTrans-=scattered;
         }
     }
@@ -835,10 +845,30 @@ extern "C" __global__ void __closesthit__radiance()
         // GGX has an unbounded slope variance. Match the 99th percentile
         // of squared slope instead to limit glints in the heavy tail.
         // Rayleigh r^2 = -variance*log(.01), GGX r^2 = 99*alpha^2.
-        if (waterVariance > 0.f) {
+        if (waterVariance.x > 0.f) {
             const float alpha=mats.roughness*mats.roughness;
             constexpr float slopeToAlpha2=4.60517019f/99.f;
-            mats.roughness=sqrtf(sqrtf(fminf(1.f,alpha*alpha+slopeToAlpha2*waterVariance)));
+            const float mean=alpha*alpha+slopeToAlpha2*waterVariance.x;
+            mats.roughness=sqrtf(sqrtf(fminf(1.f,mean)));
+            // Diagonalize in the original water tangent frame. Keep authored
+            // anisotropy and clearcoat orientation intact. Both BSDF sampling
+            // and evaluation consume the same rotated frame below.
+            if(mats.anisotropic==0.f && mats.clearcoat==0.f && mats.roughness>=.02f && mean<1.f) {
+                const float x=waterVariance.y,y=waterVariance.z;
+                const float norm=sqrtf(x*x+y*y);
+                const float contrast=fminf(.87f,slopeToAlpha2*norm/mean);
+                if(contrast>.012f) {
+                    const float c=fminf(1.f,fmaxf(-1.f,x/norm));
+                    const float cs=sqrtf(.5f+.5f*c),sn=copysignf(sqrtf(.5f-.5f*c),y);
+                    const float3 tangent=static_cast<float3>(attrs.T),bitangent=static_cast<float3>(attrs.B);
+                    attrs.T=cs*tangent+sn*bitangent;
+                    attrs.B=cs*bitangent-sn*tangent;
+                    // Disney GGX uses alpha/aspect and alpha*aspect. Match
+                    // both squared widths, retaining the isotropic trace.
+                    mats.roughness=sqrtf(sqrtf(mean*sqrtf(1.f-contrast*contrast)));
+                    mats.anisotropic=1.f-sqrtf((1.f-contrast)/(1.f+contrast));
+                }
+            }
         }
         // A trace of foam must not abruptly turn off ocean reflection
         // sampling or put direct-light shadow origins underwater.
@@ -847,7 +877,7 @@ extern "C" __global__ void __closesthit__radiance()
         // to the sky. Apply the same compensated sampling to the next two
         // surface hits, but leave diffuse and underwater paths alone.
         const bool waveReflection = prd->depth <= 2 && cacheIncomingVacuum && !prd->diffDepth;
-        if ((prd->depth == 0 || waveReflection) && (mats.specTrans == 1.f || partialFoam) && mats.metallic == 0.f &&
+        if ((prd->depth == 0 || waveReflection) && (clearWater || partialFoam) && mats.metallic == 0.f &&
             !mats.thin && !mats.doubleSide && mats.subsurface == 0.f &&
             mats.clearcoat == 0.f && dot(ray_dir, prd->geometryNormal) < 0.f) {
             const auto* surface = waterGeometry::surface();
@@ -877,10 +907,10 @@ extern "C" __global__ void __closesthit__radiance()
                         const unsigned transform=motion?unsigned(motion-params.dlss.instances):SurfaceMotionInvalid;
                         structuredGeometry::motionHit(hit, objPos, transform, proceduralUVs);
                         if constexpr (structuredGeometry::water) {
-                            if (oceanInterface && mats.specTrans == 1.f)
+                            if (oceanInterface && clearWater)
                                 hit.instance=zeno_water_device::OceanGlassHit;
                             const auto& tiles=params.dlss.refraction;
-                            if (tiles.current && mats.specTrans==1.f && !mats.thin && !mats.doubleSide &&
+                            if (tiles.current && clearWater && !mats.thin && !mats.doubleSide &&
                                 mats.metallic==0.f && mats.clearcoat==0.f && mats.roughness<.2f &&
                                 mats.ior>1.f && dot(ray_dir,prd->geometryNormal)<0.f) {
                                 hit.instance |= __float_as_uint(1.f/mats.ior) & ~zeno_water_device::OceanGlassHit;

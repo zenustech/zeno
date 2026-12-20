@@ -260,6 +260,7 @@ struct Params
     float physical_camera_pupillary_distance;
 
     SharcLaunchParameters sharc;
+    float4 waveLight; // Distant light in world space or sky highlight before HDR rotation.
 };
 
 

@@ -79,7 +79,7 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
         auto wave=zeno_water_device::sample(s,x,z,d,&shore);
         if(foam && d) {
             const auto phase=make_float2((x-s.center[0])/s.period,(z-s.center[2])/s.period);
-            *foam=zeno_water_device::foamMask(s,*d,phase,shore);
+            *foam=zeno_water_device::foamMask(s,*d,phase,shore,wave);
         }
         zeno_water_device::addInteraction(s,x,z,wave,d,foam,nullptr,nullptr,bubbles);
         return wave;
@@ -99,7 +99,7 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
         zeno_water_device::wavePhase(origin.x,dir.x,t,s.center[0],s.period)+offset.x/s.period,
         zeno_water_device::wavePhase(origin.z,dir.z,t,s.center[2],s.period)+offset.y/s.period);
     auto wave=zeno_water_device::sampleWaves(s,phase.x,phase.y,guide,d);
-    if(foam && d)*foam=zeno_water_device::foamMask(s,*d,phase,1.f);
+    if(foam && d)*foam=zeno_water_device::foamMask(s,*d,phase,1.f,wave,guide);
     if(s.wakeCount || s.shore.cells || (foam && *foam>0.f))
         zeno_water_device::addInteraction(s,fmaf(dir.x,t,origin.x)+offset.x,fmaf(dir.z,t,origin.z)+offset.y,wave,d,foam,guide,nullptr,bubbles);
     return wave;
@@ -120,9 +120,33 @@ __forceinline__ __device__ float3 normal(float3 position,const float4* worldToOb
     const auto n=make_float3(-wave.dx,1.f,-wave.dz);
     return normalize(s->transformed?zeno_water_device::transformNormal(s->geometryToObject,n):n);
 }
+// Use the resolved slope field for crest scattering, independent of
+// whitecap threshold and history. Brightest HDR direction follows live
+// sky rotations. Only above-water, backlit faces scatter toward the eye.
+__forceinline__ __device__ float backlight(const zeno_water_device::Surface& s,
+    const MatInput& attrs,const zeno_water_device::Sample& wave,const zeno_water_device::Horizontal& d) {
+    const auto key=params.waveLight;
+    if(key.w<=0.f || s.ocean.width==0.f || s.amplitude<=0.f || wave.height<=0.f)return 0.f;
+    float3 light=make_float3(key.x,key.y,key.z);
+    if(params.lightSelection.pmf(LightSelection::Group::Distant)==0.f) {
+        const auto& rot=params.sky_onitator;
+        light=optix_impl::optixTransformVector(rot[0],rot[1],rot[2],light);
+    }
+    const auto ray=optixGetWorldRayDirection();
+    const float forward=dot(ray,light);
+    if(forward<=0.f)return 0.f;
+    const float3 y=make_float3(0.f,1.f,0.f);
+    const auto local=s.transformed?zeno_water_device::transformNormal(s.geometryToObject,y):y;
+    const auto up=normalize(transformNormal(local,attrs.worldToObject));
+    if(dot(ray,up)>=0.f || dot(light,up)<=0.f)return 0.f;
+    const float height=fminf(1.f,wave.height/(1.65f*s.amplitude));
+    const float squeeze=fminf(1.f,fmaxf(0.f,-(d.xx+d.zz)*4.f));
+    const float visibility=fminf(1.f,-dot(ray,up)*18.f)*fminf(1.f,dot(light,up)*18.f);
+    return .16f*key.w*visibility*forward*forward*height*(.18f+.82f*squeeze);
+}
 // Specialize the wave lookup so height-only hits carry no lateral derivatives.
 template<bool lateral>
-__forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float* variance,float footprint,float2* foamSlope) {
+__forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float3* variance,float footprint,float2* foamSlope,float* crestLight) {
     const auto* s=surface();
     // U follows +X and V follows +Z on the undisplaced surface.
     zeno_water_device::SlopeFilter filtered{};
@@ -136,9 +160,10 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float*
     if(filtered.pixelVariance>0.f) {
         wave.dx=filtered.dx;wave.dz=filtered.dz;
         if(lateral)d=filtered.horizontal;
-        *variance=filtered.variance;
+        *variance=make_float3(filtered.variance,filtered.direction.x,filtered.direction.y);
         if(foamSlope)*foamSlope=filtered.foamSlope;
     }
+    if(lateral && crestLight && s)*crestLight=backlight(*s,attrs,wave,d);
     auto localTangent=make_float3(1.f,wave.dx,0.f);
     if(lateral) {
         localTangent=make_float3(1.f+d.xx,wave.dx,d.zx);
@@ -157,7 +182,7 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float*
     }
     attrs.proceduralTriangle=true;attrs.triangleUVs=uv;attrs.vertex_idx=make_uint3(0,1,2);
 }
-__forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float* variance=nullptr,float footprint=0.f,float2* foamSlope=nullptr) {
+__forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float3* variance=nullptr,float footprint=0.f,float2* foamSlope=nullptr,float* crestLight=nullptr) {
     const auto* s=surface();
     if(s && s->flow.sheets)if(const auto* film=sheet()) {
         auto edge=attrs.vertices[1]-attrs.vertices[0];
@@ -176,15 +201,18 @@ __forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float* var
         attrs.waterBubbles=0.f;
         return;
     }
-    if(s && horizontal(*s)) return waveAttributes<true>(attrs,uv,variance,footprint,foamSlope);
-    waveAttributes<false>(attrs,uv,variance,footprint,foamSlope);
+    if(s && horizontal(*s)) return waveAttributes<true>(attrs,uv,variance,footprint,foamSlope,crestLight);
+    waveAttributes<false>(attrs,uv,variance,footprint,foamSlope,crestLight);
 }
-// Integrate the aerated layer on the refracted view line. The transported
-// column density decays with depth. The resulting scattering fraction is
-// shaded with the scene lights and replaces that part of the transmitted lobe.
+// Integrate one sample per submerged slab on the refracted view line.
+// Decode before interpolation to keep optical depth linear at the edge.
+__device__ __forceinline__ float extinction(unsigned word,int shift) {
+    const float root=float((word>>shift)&255u)*(2.f/255.f);
+    return root*root;
+}
 __device__ inline float aeration(const MatInput& attrs,float3 ray,float ior) {
     const auto* s=surface();
-    if(!s || !s->flow.cells || s->flow.scattering<=0.f || attrs.waterFoam>=.98f)return 0.f;
+    if(!s || !s->flow.bubbleLayers || attrs.waterFoam>=.98f)return 0.f;
     const auto& f=s->flow;
     const auto local=s->transformed?zeno_water_device::transformPoint(s->geometryToObject,attrs.objPos):attrs.objPos;
     const float3 n=attrs.N;
@@ -194,24 +222,25 @@ __device__ inline float aeration(const MatInput& attrs,float3 ray,float ior) {
     const float3 dir=cosine>0.f?eta*ray+(eta*cosine-ct)*n:-ray;
     const auto object=transformVector(dir,attrs.worldToObject);
     const auto v=normalize(s->transformed?zeno_water_device::transformVector(s->geometryToObject,object):object);
-    const float reach=fminf(2.2f,.84f/fmaxf(.18f,-v.y));
+    constexpr int stride=zeno_water_device::FlowSize;
+    constexpr int count=zeno_water_device::BubbleLayers;
+    const float step=zeno_water_device::BubbleStep/fmaxf(.18f,-v.y);
+    const float reach=count*step;
     const float u=(local.x-f.x)*f.scale,w=(local.z-f.z)*f.scale;
-    if(u< -reach*f.scale || w< -reach*f.scale || u>512.f+reach*f.scale || w>512.f+reach*f.scale)return 0.f;
+    if(u< -reach*f.scale || w< -reach*f.scale || u>stride+reach*f.scale || w>stride+reach*f.scale)return 0.f;
     float optical=0.f;
     #pragma unroll 1
-    for(int k=0;k<6;++k) {
-        const float t=(k+.5f)*reach/6.f;
+    for(int k=0;k<count;++k) {
+        const float t=(k+.5f)*step;
         const float a=u+v.x*t*f.scale,b=w+v.z*t*f.scale;
-        constexpr int stride=zeno_water_device::FlowSize;
         if(!(a>=0.f && b>=0.f && a<stride-1 && b<stride-1))continue;
-        const auto* q=f.cells+int(b)*stride+int(a);
+        const auto* q=f.bubbleLayers+(k>>2)*stride*stride+int(b)*stride+int(a);
+        const int shift=8*(k&3);
         const float x=a-int(a),z=b-int(b);
-        auto air=[](float4 p){return float(__float_as_uint(p.w)>>16)*(1.f/65535.f);};
-        const float d=(1.f-z)*((1.f-x)*air(q[0])+x*air(q[1]))+
-                       z*((1.f-x)*air(q[stride])+x*air(q[stride+1]));
-        optical+=d*expf(-t*fmaxf(.18f,-v.y)/(.075f+.52f*d));
+        optical+=(1.f-z)*((1.f-x)*extinction(q[0],shift)+x*extinction(q[1],shift))+
+                       z*((1.f-x)*extinction(q[stride],shift)+x*extinction(q[stride+1],shift));
     }
-    return 1.f-expf(-2.25f*f.scattering*optical*(reach/6.f));
+    return 1.f-expf(-2.25f*f.scattering*optical*step);
 }
 // The BSDF sees the relief of the foam fraction only. Keep the actual
 // wave normal for shadow rays, medium transitions and displacement.
