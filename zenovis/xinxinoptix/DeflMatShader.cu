@@ -111,10 +111,10 @@ __forceinline__ __device__ void motionHit(SurfaceMotionHit& hit,float3 point,uns
 #endif
 }
 
-__forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool shadow, float* variance=nullptr, float footprint=0.f)
+__forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool shadow, float* variance=nullptr, float footprint=0.f, float2* foamSlope=nullptr)
 {
 #if defined(ZENO_WATER_ONLY)
-    decoder::attributes(attrs, uv, variance, footprint);
+    decoder::attributes(attrs, uv, variance, footprint, foamSlope);
 #else
     decoder::attributes(attrs, uv);
 #endif
@@ -418,6 +418,7 @@ vec3 FMA(vec3 a, vec3 b, vec3 c) {
 extern "C" __global__ void __closesthit__radiance()
 {
     float waterVariance=0.f;
+    float2 foamSlope{};
     const bool clusterHit = indexedClusterHit();
     RadiancePRD* prd = getPRD();
 #if defined(ZENO_WATER_ONLY)
@@ -656,7 +657,7 @@ extern "C" __global__ void __closesthit__radiance()
         attrs.T={};
     } else if (structuredHit) {
         structuredGeometry::attributes(attrs, proceduralUVs, false, &waterVariance,
-            prd->textureConeWidth + optixGetRayTmax()*prd->textureConeSpread);
+            prd->textureConeWidth + optixGetRayTmax()*prd->textureConeSpread, &foamSlope);
     } else {
         let gas_ptr = (void**)optixGetGASPointerFromHandle(gas);
         let idx_ptr = reinterpret_cast<uint3*>(  *(gas_ptr-1) );
@@ -766,6 +767,9 @@ extern "C" __global__ void __closesthit__radiance()
         }
     }
     shadingNorm = geoNormalFlipped?-mats.nrm:mats.nrm;
+#if defined(ZENO_WATER_ONLY) && _P_TYPE_ == 0
+    shadingNorm=waterGeometry::foamNormal(attrs,foamSlope,shadingNorm,mats.specTrans);
+#endif
 #if (_P_TYPE_==0)
     if(clusterHit && mats.specTrans<=0.f) {
         // A normal map can face away from an exterior grazing view even when
@@ -1182,7 +1186,7 @@ extern "C" __global__ void __closesthit__radiance()
     float3 B = attrs.B;
     float3 N = shadingNorm;
 
-    if(clusterHit || (structuredHit && !structuredGeometry::water)) {
+    if(clusterHit || structuredHit) {
         // Normal mapping and the grazing correction change N. Project the
         // authored tangent onto that final normal so world/local BSDF
         // transforms remain inverses, retaining mirrored UV handedness.

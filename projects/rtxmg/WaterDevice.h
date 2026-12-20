@@ -29,12 +29,24 @@ struct OceanDomain {
     float x, z, width, fadeEnd; // width == 0 for a finite pool
 };
 struct ShoreField {
+    // Height, incident wave gain, foam coverage, then submerged air for
+    // render banks or vertical rate for the separate buoyancy query.
     const float4* cells;
     float x,z,scale;
     unsigned size;
     // Per-bank wetness, stranded foam, film and foam speed (1/64 m/s), plus
     // the transported foam displacement in local X/Z (two signed shorts).
     const uint2* contact;
+    // Survives in the position-only motion history. Zero for liquid queries.
+    float foamLift;
+};
+constexpr int FlowSize=512;
+struct FlowField {
+    // Immutable per render bank. Height, slopes, packed foam and entrained air.
+    const float4* cells;
+    float x,z,scale;
+    unsigned hulls;
+    float blend[MaxWakes];
 };
 struct Surface {
     const float4* field;
@@ -50,6 +62,7 @@ struct Surface {
     unsigned wakeCount;
     WakeSource wakes[MaxWakes];
     ShoreField shore;
+    FlowField flow;
 };
 struct Launch {
     const Surface* surfaces;

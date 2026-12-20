@@ -23,6 +23,7 @@ struct MakeWaterSurface : INode {
             throw std::runtime_error("Water choppiness must be between 0 and 2");
         if(choppiness>0.f)settings["choppiness"]=choppiness;
         const float foamThreshold=get_input2<float>("foamThreshold",.24f);
+        settings["localFlip"]=get_input2<bool>("localFlip",false);
         const float foamLifetime=get_input2<float>("foamLifetime",0.f);
         if(!std::isfinite(foamThreshold)||foamThreshold<0.f||foamThreshold>1.f||
            !std::isfinite(foamLifetime)||foamLifetime<0.f)
@@ -133,6 +134,9 @@ ZENDEFNODE(MakeWaterSurface,{
      {"float","choppiness","0","Move water toward wave crests. 0 disables horizontal motion, 1 is natural and 2 exaggerates crests. Steep spectra are limited."},
      {"float","foamThreshold","0.24","Fractional area compression where whitecaps start. Lower values give more foam. Connect ShaderInputAttr waterFoam to your material."},
      {"float","foamLifetime","0","Trail duration in seconds. Zero uses only current crests. Foam requires choppiness."},
+
+     {"group-line","Wake interaction"},
+     {"bool","localFlip","0","Offline 3D particle and pressure simulation around the longest moving wake. Extra GPU time and memory."},
 
      {"group-line","FFT grid"},
      {"float","period","12","Largest FFT tile length in metres. Use a tile longer than the longest peak wavelength."},

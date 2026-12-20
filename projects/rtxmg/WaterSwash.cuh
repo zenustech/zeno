@@ -16,6 +16,7 @@ struct Sheet {
     float wet;      // retained moisture
     float residue;  // foam stranded on the falling edge
     struct { float x,y; } drift; // parcel displacement for bubble detail
+    float fresh;    // remaining young fraction of the suspended foam
     float surfaced; // bubble concentration that has reached the surface
 };
 struct State {
@@ -29,7 +30,7 @@ static __global__ void still(State s,Sheet* sheet) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=s.count)return;
     const float h=fmaxf(0.f,s.cells[i].depth);
-    sheet[i]={h,0.f,h>0.f?1.f:0.f,0.f,{0,0},0.f};
+    sheet[i]={h,0.f,h>0.f?1.f:0.f,0.f,{0,0},0.f,0.f};
     s.velocity[i]=make_float2(0,0);
 }
 // Reconstruct each side above the higher bed. At rest both columns
@@ -45,7 +46,7 @@ static __global__ void transport(State s,const Sheet* sheet,Sheet* next,float2* 
     const float g=fminf(9.81f,.058f/(H*ratio*ratio));
     const float2 v=s.velocity[i];
     float2 driftFlux{};
-    float mass=0.f,bubbles=0.f,skinFlux=0.f,mx=0.f,mz=0.f;
+    float mass=0.f,bubbles=0.f,youngFlux=0.f,skinFlux=0.f,mx=0.f,mz=0.f;
     const auto face=[&](int j,float nx,float nz) {
         if(j<0)return;
         const Sheet b=sheet[j];
@@ -61,6 +62,7 @@ static __global__ void transport(State s,const Sheet* sheet,Sheet* next,float2* 
         const float viscosity=.28f*speed*fminf(l,r);
         mass+=q;
         bubbles+=q*(q>0.f?a.foam:b.foam);
+        youngFlux+=q*(q>0.f?a.fresh:b.fresh);
         skinFlux+=q*(q>0.f?a.surfaced:b.surfaced);
         driftFlux.x+=q*(q>0.f?a.drift.x:b.drift.x);
         driftFlux.y+=q*(q>0.f?a.drift.y:b.drift.y);
@@ -77,6 +79,10 @@ static __global__ void transport(State s,const Sheet* sheet,Sheet* next,float2* 
     // Air entrainment where an incoming bore meets the backwash.
     const float churn=fmaxf(0.f,delta-.12f*H*dt)/(.075f*H+.54f*h);
     froth+=__saturatef(.54f*churn)*(1.f-froth);
+    // Newly entrained air initially scatters as a dense layer. Advect
+    // its concentration, then let fine bubbles coalesce into a thin film.
+    float young=__saturatef((a.fresh*a.h-ratio*youngFlux)*inv)*expf(-dt*2.7f);
+    young+=(1.f-young)*__saturatef(.54f*churn);
     if(c.depth>.18f*H) {
         const unsigned k=c.texel,n=s.sea.n;
         const float4 wave=incident<false>(s.sea,k,map[k],time,1.f);
@@ -89,6 +95,7 @@ static __global__ void transport(State s,const Sheet* sheet,Sheet* next,float2* 
         const float speed=(surge-.055f*H*map[k].z)*sqrtf(g/c.depth)*rsqrtf(x*x+z*z+1.e-9f);
         vx+=relax*(x*speed-vx);vz+=relax*(z*speed-vz);
         h+=relax*(fmaxf(0.f,c.depth+surge)-h);
+        young+=relax*(.86f*wave.z-young);
         froth+=relax*(.86f*wave.z-froth);
     }
     const float speed=sqrtf(vx*vx+vz*vz);
@@ -114,7 +121,7 @@ static __global__ void transport(State s,const Sheet* sheet,Sheet* next,float2* 
     // the water flux so the response follows the bore at any render rate.
     const float surfaced=carried+(1.f-expf(-dt*10.f))*(froth-carried);
     next[i]={h,froth,wet,deposited,{drift(a.drift.x,driftFlux.x,flow[i].x),
-                                   drift(a.drift.y,driftFlux.y,flow[i].y)},surfaced};
+                                   drift(a.drift.y,driftFlux.y,flow[i].y)},fminf(froth,young),surfaced};
 }
 
 __device__ inline unsigned byteCoverage(float x) { return unsigned(__saturatef(x)*255.f+.5f); }
@@ -215,12 +222,19 @@ static __global__ void publishSheet(State s,const Sheet* sheet,const Sheet* prev
     const float visible=froth+.85f*riding*(lerp(b.surfaced,a.surfaced)-froth);
     const float floating=visible*(pattern+blur*(.78f-pattern)+.82f*film);
     const float loose=ramp(.055f*band,.8f*band,h);
-    const float coverage=__saturatef(strength*(bubbles+loose*(floating-bubbles)));
+    const float fresh=lerp(b.fresh,a.fresh);
+    const float youth=fresh/(.024f+froth);
+    const float density=fmaxf(0.f,strength*(bubbles+loose*(floating-bubbles)));
+    // Interpolate the optical depth of the young and drained layers.
+    // Leave the thin film on the beach on its existing coverage curve.
+    const float transmittance=expf(-density*(.78f+.89f*youth));
+    const float coverage=__saturatef(density+riding*(1.f-transmittance-density));
     const float fringe=coverage*afloat;
     w.x+=blend*(level-w.x);
     w.y*=1.f-blend*film;
     w.z+=blend*(fringe-w.z);
-    w.w+=blend*(rise-w.w);
+    const float cloud=1.f-expf(-1.65f*strength*riding*(.5f*froth+.5f*fresh));
+    w.w+=blend*((contact?cloud:rise)-w.w);
     wave[k]=w;
     if(contact) {
         const float strands=coverage-fringe;
@@ -235,13 +249,14 @@ static __global__ void publishSheet(State s,const Sheet* sheet,const Sheet* prev
         }
         const auto outer=contact[k];
         const float coast=1.f-blend;
-        // Fine bubbles mix with stranded foam in the surf. Let only part
-        // of the sheet's excursion move this detail. Match the velocity
-        // used for filtering to that same displacement.
-        const float driftWeight=entrainment*blend;
+        // Retained bubbles move less than the clumps carried by the bore.
+        // Filter against this same excursion so fine structure survives
+        // the fast front without crawling across the draining film.
+        constexpr float filmDrift=.30f;
+        const float driftWeight=filmDrift*entrainment*blend;
         auto motion=foamMotion(dx*driftWeight+coast*float(short(outer.y&65535u))/4096.f,
                                dz*driftWeight+coast*float(short(outer.y>>16))/4096.f,
-                               sqrtf(speed2)*blend+coast*float(outer.x>>24)/64.f);
+                               filmDrift*sqrtf(speed2)*blend+coast*float(outer.x>>24)/64.f);
         motion.x|=byteCoverage(wet*blend) | (byteCoverage(strands*blend)<<8) |
                   (byteCoverage(film*blend)<<16);
         contact[k]=motion;
@@ -299,7 +314,9 @@ struct Swash {
         if(!cells.empty())check(cudaMemcpyAsync(band,cells.data(),cells.size()*sizeof(Cell),cudaMemcpyHostToDevice,stream));
         check(cudaStreamSynchronize(stream));
         map.uploaded(s,n);
-        frequency=24*int(std::clamp(std::ceil(std::sqrt(9.81f*a.height)/(24.f*.24f*dx)),2.f,10.f));
+        // Fine local maps need shorter steps to keep the physical wave
+        // speed before the stability clamp in transport takes effect.
+        frequency=24*int(std::clamp(std::ceil(std::sqrt(9.81f*a.height)/(24.f*.24f*dx)),2.f,20.f));
         state={band,unsigned(cells.size()),1.f/frequency,
                {n,dx,map.period,0.f,a.height,make_float2(a.direction[0],a.direction[1])},flow};
         seeded=false;

@@ -6,6 +6,7 @@
 #include "WaterSampling.h"
 #include "WaterKelvin.cuh"
 #include "WaterWhitewater.cuh"
+#include "WaterTimeline.cuh"
 #include "WaterSwash.cuh"
 #include "ClusterRuntime.h"
 #include "AllocatorBudget.h"
@@ -26,7 +27,7 @@
 
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
-    if(!(shore==b.shore))return false;
+    if(!(shore==b.shore) || localFlip!=b.localFlip || waterlines!=b.waterlines)return false;
     const auto fields=[](const auto& w){return std::tie(w.x,w.z,w.fx,w.fz,w.speed,w.width,w.length,w.hullLength,w.wavelength,w.amplitude,w.foam,w.phase,w.phaseRate,w.propeller);};
     if(wakes.size()!=b.wakes.size())return false;
     for(size_t i=0;i<wakes.size();++i)if(fields(wakes[i])!=fields(b.wakes[i]))return false;
@@ -112,6 +113,7 @@ bool sameTopology(const Settings& a,const Settings& b) {
     for(size_t i=0;i<a.wakes.size();++i) {
         const auto& x=a.wakes[i];const auto& y=b.wakes[i];
         if(x.amplitude!=y.amplitude || x.wavelength!=y.wavelength || x.width!=y.width ||
+           x.length!=y.length || x.hullLength!=y.hullLength ||
            (a.infinite && wakeBounds(a,x)!=wakeBounds(b,y)))return false;
     }
     return a.choppiness==b.choppiness && a.infinite==b.infinite && (!a.infinite || sameSpectrum(a,b)) &&
@@ -244,7 +246,7 @@ struct Runtime::Impl {
         struct ShipWave { Buffer heights,whitewater;kelvin::Cache cache; };
         Buffer patches,surfaces,arguments,clas,clasHandles,gas,gasHandle,gasArgs,tessellationInputs,tessellationStats,tessellationTotal,instanceTransforms;
         std::vector<std::unique_ptr<Buffer>> fields;
-        std::vector<std::unique_ptr<Buffer>> surf;
+        std::vector<std::unique_ptr<Buffer>> surf,flowFields;
         std::vector<std::array<std::unique_ptr<ShipWave>,zeno_water_device::MaxWakes>> shipWaves;
         std::vector<float> fieldTimes,fieldLoopDurations,fieldFoamLifetimes;
         std::vector<uint64_t> fieldGenerations;
@@ -292,6 +294,8 @@ struct Runtime::Impl {
     std::vector<std::unique_ptr<Spectrum>> spectra;
     struct ShoreMap { shore::Swash solver; Buffer cells; };
     std::vector<std::unique_ptr<ShoreMap>> shores;
+    struct Interaction { flow::Timeline solver; Buffer cells; };
+    std::vector<std::unique_ptr<Interaction>> flows;
     std::vector<uint64_t> generations;
     std::vector<Settings> plannedSettings;
     View plannedView{};
@@ -556,10 +560,13 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     p.initializeTemplate(ctx,maxSbt);
     while(p.spectra.size()<settings.size()){p.spectra.emplace_back();p.generations.push_back(0);}
     if(p.shores.size()<settings.size())p.shores.resize(settings.size());
+    for(size_t i=settings.size();i<p.flows.size();++i)
+        if(p.flows[i])p.flows[i]->cells.release(p.stream);
+    p.flows.resize(settings.size());
     while(b.fields.size()<settings.size()) {
         b.fields.push_back(std::make_unique<Buffer>());
         b.shipWaves.emplace_back();
-        b.surf.emplace_back();
+        b.surf.emplace_back();b.flowFields.emplace_back();
         b.fieldTimes.push_back(std::numeric_limits<float>::quiet_NaN());
         b.fieldLoopDurations.push_back(0);b.fieldFoamLifetimes.push_back(0);b.fieldGenerations.push_back(0);
     }
@@ -610,6 +617,16 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
                 region.bounds=make_float4(coast.center[0]-radius,coast.center[1]-radius,
                                           coast.center[0]+radius,coast.center[1]+radius);
                 t.amplitude+=.25f*coast.height;
+            }
+            // Continue to refine the old track behind a turn. The region is
+            // deliberately coarser than the active bow and stern envelopes.
+            const auto interaction=p.flows[i]?p.flows[i]->solver.plan(s):flow::Solver{}.plan(s);
+            if(interaction.mask) {
+                auto& region=t.wakes[t.wakeCount++];
+                const float span=interaction.cell*FlowSize;
+                const float h2=.01f*s.wakeAmplitude()*s.wakeAmplitude();
+                region.variance=make_float3(h2,12.f*h2,144.f*h2);
+                region.bounds=make_float4(interaction.x,interaction.z,interaction.x+span,interaction.z+span);
             }
             for(const auto& w:s.wakes)if(w.amplitude>0.f) {
                 // A camera-independent bound also works on an otherwise flat ocean.
@@ -686,6 +703,20 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             if(map){map->cells.release(p.stream);map.reset();}
         }
         d.wakeCount=unsigned(s.wakes.size());
+        auto& interaction=p.flows[i];
+        auto& output=b.flowFields[i];
+        const auto frame=interaction?interaction->solver.plan(s):flow::Solver{}.plan(s);
+        if(frame.mask) {
+            if(!interaction)interaction=std::make_unique<Impl::Interaction>();
+            if(!output)output=std::make_unique<Buffer>();
+            interaction->cells.reserve(flow::workspaceBytes(true,s.localFlip),p.stream);
+            output->reserve(flow::outputBytes,p.stream);
+            auto* store=ptr<flow::Storage>(interaction->cells.p);
+            d.flow=interaction->solver.update(frame,store,ptr<float4>(output->p),p.stream);
+        } else {
+            if(output){output->release(p.stream);output.reset();}
+            if(interaction){interaction->cells.release(p.stream);interaction.reset();}
+        }
         auto& ships=b.shipWaves[i];
         for(unsigned j=0;j<ships.size();++j) {
             auto& ship=ships[j];
@@ -701,7 +732,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             if(!ship)ship=std::make_unique<Impl::Bank::ShipWave>();
             ship->heights.reserve(kelvin::gridBytes,p.stream);
             source.grid=ship->cache.update(s,source.wake,ptr<float>(ship->heights.p),p.stream);
-            if(source.wake.foam>0.f) {
+            if(source.wake.foam>0.f && d.flow.blend[j]<1.f) {
                 ship->whitewater.reserve(whitewater::bytes,p.stream);
                 whitewater::evaluate(source.grid,source.wake,ptr<unsigned>(ship->whitewater.p),p.stream);
             } else ship->whitewater.release(p.stream);
@@ -821,6 +852,7 @@ void Runtime::commitMotion() {
         const auto bytes=size_t(surface.resolution)*surface.resolution*surface.cascades*sizeof(float4);
         if(!sameFields) {
             size_t total=bytes+size_t(surface.shore.size)*surface.shore.size*sizeof(float4);
+            if(surface.flow.cells)total+=flow::outputBytes;
             for(unsigned j=0;j<surface.wakeCount;++j)
                 if(surface.wakes[j].grid.heights)total+=kelvin::gridBytes;
             p.motionFields[i]->reserve(total,0);
@@ -834,6 +866,11 @@ void Runtime::commitMotion() {
             surface.shore.cells=ptr<const float4>(dst);
             surface.shore.contact=nullptr;
             dst+=size;
+        }
+        if(surface.flow.cells) {
+            if(!sameFields)check(cudaMemcpyAsync(ptr<void>(dst),surface.flow.cells,flow::outputBytes,cudaMemcpyDeviceToDevice,0));
+            surface.flow.cells=ptr<const float4>(dst);
+            dst+=flow::outputBytes;
         }
         for(unsigned j=0;j<surface.wakeCount;++j) {
             auto& grid=surface.wakes[j].grid;
@@ -869,12 +906,14 @@ Statistics Runtime::statistics() const {
         s.bytes+=b.patches.bytes+b.surfaces.bytes+b.arguments.bytes+b.clas.bytes+b.clasHandles.bytes+b.gas.bytes+b.gasHandle.bytes+b.gasArgs.bytes+b.tessellationInputs.bytes+b.tessellationStats.bytes+b.tessellationTotal.bytes+b.instanceTransforms.bytes;
         for(const auto& field:b.fields)s.bytes+=field->bytes;
         for(const auto& surf:b.surf)if(surf)s.bytes+=surf->bytes;
+        for(const auto& output:b.flowFields)if(output)s.bytes+=output->bytes;
         for(const auto& ships:b.shipWaves)for(const auto& ship:ships)if(ship)s.bytes+=ship->heights.bytes+ship->whitewater.bytes;
     }
     for(const auto& spectrum:p.spectra)if(spectrum)s.bytes+=spectrum->initial.bytes+spectrum->workspace.bytes;
     s.bytes+=p.motionSurfaces.bytes;
     for(const auto& field:p.motionFields)s.bytes+=field->bytes;
     for(const auto& map:p.shores)if(map)s.bytes+=map->cells.bytes;
+    for(const auto& interaction:p.flows)if(interaction)s.bytes+=interaction->cells.bytes;
     return s;
 }
 }

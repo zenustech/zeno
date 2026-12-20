@@ -92,7 +92,7 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
         zeno_water_device::wavePhase(origin.z,dir.z,t,s.center[2],s.period)+offset.y/s.period);
     auto wave=zeno_water_device::sampleWaves(s,phase.x,phase.y,guide,d);
     if(foam && d)*foam=zeno_water_device::foamMask(s,*d,phase,1.f);
-    if(s.wakeCount || s.shore.cells)
+    if(s.wakeCount || s.shore.cells || (foam && *foam>0.f))
         zeno_water_device::addInteraction(s,fmaf(dir.x,t,origin.x)+offset.x,fmaf(dir.z,t,origin.z)+offset.y,wave,d,foam,guide,nullptr,bubbles);
     return wave;
 }
@@ -114,7 +114,7 @@ __forceinline__ __device__ float3 normal(float3 position,const float4* worldToOb
 }
 // Specialize the wave lookup so height-only hits carry no lateral derivatives.
 template<bool lateral>
-__forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float* variance,float footprint) {
+__forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float* variance,float footprint,float2* foamSlope) {
     const auto* s=surface();
     // U follows +X and V follows +Z on the undisplaced surface.
     zeno_water_device::SlopeFilter filtered{};
@@ -129,6 +129,7 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float*
         wave.dx=filtered.dx;wave.dz=filtered.dz;
         if(lateral)d=filtered.horizontal;
         *variance=filtered.variance;
+        if(foamSlope)*foamSlope=filtered.foamSlope;
     }
     auto localTangent=make_float3(1.f,wave.dx,0.f);
     if(lateral) {
@@ -148,10 +149,18 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float*
     }
     attrs.proceduralTriangle=true;attrs.triangleUVs=uv;attrs.vertex_idx=make_uint3(0,1,2);
 }
-__forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float* variance=nullptr,float footprint=0.f) {
+__forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float* variance=nullptr,float footprint=0.f,float2* foamSlope=nullptr) {
     const auto* s=surface();
-    if(s && horizontal(*s)) return waveAttributes<true>(attrs,uv,variance,footprint);
-    waveAttributes<false>(attrs,uv,variance,footprint);
+    if(s && horizontal(*s)) return waveAttributes<true>(attrs,uv,variance,footprint,foamSlope);
+    waveAttributes<false>(attrs,uv,variance,footprint,foamSlope);
+}
+// The BSDF sees the relief of the foam fraction only. Keep the actual
+// wave normal for shadow rays, medium transitions and displacement.
+__forceinline__ __device__ float3 foamNormal(const MatInput& attrs,float2 slope,float3 normal,float transmission) {
+    if(!(attrs.waterFoam>0.f) || transmission>=1.f || (slope.x==0.f && slope.y==0.f))return normal;
+    const float weight=fminf(1.f,(1.f-transmission)/attrs.waterFoam);
+    const float scale=weight*rsqrtf(1.f+4.f*dot(slope,slope));
+    return normalize(normal-scale*(slope.x*static_cast<float3>(attrs.T)+slope.y*static_cast<float3>(attrs.B)));
 }
 __device__ inline void motionHit(SurfaceMotionHit& hit,float3 point,unsigned transform,const float2* uv) {
     auto id=optixGetClusterId();const unsigned slot=id>>zeno_water_device::ObjectClusterBits;

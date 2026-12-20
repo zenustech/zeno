@@ -2,6 +2,7 @@
 #include "WaterFFT.cuh"
 #include "WaterSampling.h"
 #include "WaterKelvin.cuh"
+#include "WaterTimeline.cuh"
 #include "WaterSwash.cuh"
 #include <cufft.h>
 #include <limits>
@@ -102,6 +103,8 @@ struct QueryField::Impl {
     Buffer<float2> initial,work;
     Buffer<float4> field;
     shore::Swash swash;
+    flow::Timeline interaction;
+    Buffer<unsigned char> currents;
     Buffer<float4> bathymetry,surf;
     std::array<Buffer<float>,MaxWakes> wakeHeights;
     std::array<kelvin::Cache,MaxWakes> wakes;
@@ -165,6 +168,11 @@ struct QueryField::Impl {
             check(cudaGetLastError());
         }
         surface.wakeCount=unsigned(s.wakes.size());
+        const auto frame=interaction.plan(s);
+        if(frame.mask) {
+            currents.reserve(flow::workspaceBytes(false,s.localFlip));
+            surface.flow=interaction.update(frame,currents.data,nullptr,stream);
+        } else interaction={};
         for(unsigned i=0;i<surface.wakeCount;++i) {
             auto& source=surface.wakes[i];
             source.wake=s.wakes[i];

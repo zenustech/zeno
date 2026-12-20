@@ -1,0 +1,104 @@
+#pragma once
+
+namespace zeno::water::flow {
+
+// Particle/grid approximation of guided bubbles and wet foam. Particle mass
+// represents a parcel of air. Transfer integer moments rather than building a
+// variable-length neighbor list in the most congested part of the prop wash.
+// Use the consumed liquid time slice after both FFT and FLIP are finished.
+static __global__ void collectAir(const Particle* particles,int4* moments,Forces f) {
+    const auto p=particles[blockIdx.x*blockDim.x+threadIdx.x];
+    if(p.life<=0.f || p.y>0.f)return;
+    const float x=(p.x-f.x)/f.cell,z=(p.z-f.z)/f.cell;
+    if(!(x>=0.f && z>=0.f && x<N-1 && z<N-1))return;
+    const int i=int(x),j=int(z);
+    const float u=x-i,v=z-j;
+    const float mass=256.f*fminf(6.f,p.weight)*__saturatef(p.life);
+    auto splat=[&](int at,float b) {
+        const int q=int(mass*b+.5f);
+        if(!q)return;
+        int4& m=moments[at];
+        atomicAdd(&m.x,__float2int_rn(q*bounded(p.vx,8.f)));
+        atomicAdd(&m.z,__float2int_rn(q*bounded(p.vz,8.f)));
+        atomicAdd(&m.w,q);
+        if(p.y<0.f)atomicAdd(&m.y,q);
+    };
+    const int id=j*N+i;
+    splat(id,(1-u)*(1-v));splat(id+1,u*(1-v));
+    splat(id+N,(1-u)*v);splat(id+N+1,u*v);
+}
+
+__device__ inline float2 guideFoam(Particle& p,const int4* grid,float u,float v,float cell,float dt) {
+    // Compact kernels with distinct radii for contact and capillary attraction.
+    // Continuous weights keep a moving patch from snapping at cell boundaries.
+    float mx=0.f,mz=0.f,weight=0.f,foam=0.f,air=0.f;
+    float px=0.f,pz=0.f,cx=0.f,cz=0.f,crowd=0.f;
+    #pragma unroll
+    for(int j=-1;j<=2;++j) {
+        #pragma unroll
+        for(int i=-1;i<=2;++i) {
+            const auto q=grid[j*N+i];
+            const float x=i-u,z=j-v,r2=x*x+z*z;
+            const float a=fmaxf(0.f,1.f-.58f*r2);
+            const float b=fmaxf(0.f,1.f-.25f*r2);
+            const float w=a*a,wide=b*b;
+            const float surface=float(q.w-q.y);
+            mx+=w*q.x;mz+=w*q.z;weight+=w*q.w;
+            foam+=w*surface;air+=w*q.y;
+            px+=x*w*surface;pz+=z*w*surface;
+            cx+=x*wide*surface;cz+=z*wide*surface;crowd+=wide*surface;
+        }
+    }
+    // Local compression opposes clumping. In less crowded regions cohesive
+    // attraction retains rafts. Relative viscosity damps converging parcels.
+    const float inv=1.f/(weight+1.f);
+    const float dvx=(mx-weight*p.vx)*inv,dvz=(mz-weight*p.vz)*inv;
+    const float converging=__saturatef((dvx*px+dvz*pz)*inv*8.f);
+    const float viscosity=dt*(2.f+6.f*converging);
+    p.vx+=viscosity*dvx;p.vz+=viscosity*dvz;
+    const float density=foam*(.00034f/(256.f*1.8f*cell*cell));
+    if(p.y==0.f) {
+        const float pressure=.52f*__saturatef((density-.13f)*5.f)/(foam+1.f);
+        const float cohesion=.105f*__saturatef(1.f-density*3.f)/(crowd+64.f);
+        p.vx+=dt*bounded((cohesion*cx-pressure*px)/cell,2.5f);
+        p.vz+=dt*bounded((cohesion*cz-pressure*pz)/cell,2.5f);
+    }
+    return {__saturatef(density*4.f),air*inv};
+}
+
+__device__ inline void guideParcel(Particle& p,unsigned id,float ux,float uz,float slopeX,float slopeZ,
+                                   const int4* grid,float u,float v,const Forces& f) {
+    const float dt=f.dt;
+    if(p.y>0.f || (p.y==0.f && p.vy>0.f)) {
+        p.vx+=dt*.9f*(ux-p.vx);p.vz+=dt*.9f*(uz-p.vz);
+        p.vy-=9.81f*dt;
+        p.y=fmaxf(0.f,p.y+dt*p.vy);
+        if(p.y==0.f)p.vy=0.f;
+    } else {
+        const auto packing=guideFoam(p,grid,u,v,f.cell,dt);
+        if(p.y<0.f) {
+            // Solve linear + quadratic drag implicitly for the slip velocity
+            // of a buoyant bubble relative to the local guide water. Effective
+            // inertia includes displaced water. Radius stays fixed per slot.
+            unsigned seed=id^0xb87463f5u;
+            const float radius=.00022f*__expf(2.84f*rand01(seed));
+            const float a=1.f+dt*4.5e-6f/(radius*radius),b=dt*.375f/radius;
+            const float dx=p.vx-ux,dz=p.vz-uz,dy=p.vy+dt*9.81f*(1.f-.36f*packing.y);
+            const float speed=sqrtf(dx*dx+dy*dy+dz*dz);
+            const float slip=2.f/(a+sqrtf(a*a+4.f*b*speed));
+            p.vx=ux+dx*slip;p.vz=uz+dz*slip;p.vy=dy*slip;
+            p.y=fminf(0.f,p.y+dt*p.vy);
+            if(p.y==0.f)p.vy=0.f;
+        } else {
+            // y is relative to the animated surface. A constrained parcel
+            // slides down steep faces and drains faster in isolation.
+            const float drag=dt*3.2f/(1.f+dt*3.2f);
+            const float slide=dt*3.4f/(1.f+slopeX*slopeX+slopeZ*slopeZ);
+            p.vx+=(ux-p.vx)*drag-slide*slopeX;
+            p.vz+=(uz-p.vz)*drag-slide*slopeZ;
+        }
+        p.weight*=1.f-dt*(.42f-.23f*packing.x);
+    }
+    p.x+=dt*p.vx;p.z+=dt*p.vz;p.life-=dt;
+}
+}

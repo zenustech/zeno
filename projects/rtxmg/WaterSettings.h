@@ -28,6 +28,19 @@ struct ShoreSettings {
                width==b.width && height==b.height && period==b.period && foam==b.foam;
     }
 };
+// Waterline in hull coordinates (+Z forward). Each station records the
+// outer port and starboard intersections. Keep this off the ray payload.
+struct Waterline {
+    static constexpr int stations=24;
+    float stern=0.f,bow=0.f;
+    float edge[2*stations]{};
+    bool operator==(const Waterline& b) const {
+        if(stern!=b.stern || bow!=b.bow)return false;
+        for(int i=0;i<stations*2;++i)if(edge[i]!=b.edge[i])return false;
+        return true;
+    }
+};
+
 struct Settings {
     std::array<float,3> center{0,0,0};
     std::array<float,2> size{10,10}, wind{1,0};
@@ -35,6 +48,7 @@ struct Settings {
     SeaState sea;
     ShoreSettings shore;
     std::vector<zeno_water_device::Wake> wakes;
+    std::array<Waterline,zeno_water_device::MaxWakes> waterlines{};
     float wakeAmplitude() const {
         float total=0.f;
         for(const auto& w:wakes)total+=w.amplitude;
@@ -53,6 +67,7 @@ struct Settings {
     float time=0, loopDuration=0, edgePixels=2.f, boundaryWidth=.1f;
     uint32_t resolution=256, seed=42, maxClusters=8192, ellipse=0;
     bool infinite=false;
+    bool localFlip=false;
     bool stabilizeRR=false; // Scene-level postprocessing, independent of the FFT and GAS.
     float choppiness=0.f, foamThreshold=.24f, foamLifetime=0.f;
     uint32_t cascades=1; // period is the largest domain, resolution is per cascade
@@ -106,12 +121,25 @@ Settings readSettings(const Json& json) {
     s.choppiness=json.value("choppiness",0.f);
     s.foamThreshold=json.value("foamThreshold",s.foamThreshold);
     s.foamLifetime=json.value("foamLifetime",s.foamLifetime);
+    s.localFlip=json.value("localFlip",false);
     s.cascades=json.value("cascades",1u);
     s.boundaryWidth=json.at("boundaryWidth");s.resolution=json.at("resolution");s.seed=json.at("seed");
     s.maxClusters=json.at("maxClusters");s.ellipse=json.at("ellipse");
     const auto append=[&](const auto& w) {
         if(s.wakes.size()>=zeno_water_device::MaxWakes)
             throw std::runtime_error("Too many WaterWake sources on one surface");
+        if(w.contains("waterline")) {
+            auto& shape=s.waterlines[s.wakes.size()];
+            const auto& a=w.at("waterline");
+            const auto bad=[] {throw std::runtime_error("Invalid hull waterline");};
+            if(!a.is_array() || a.size()!=2+Waterline::stations*2)bad();
+            shape.stern=a[0];shape.bow=a[1];
+            if(!(shape.bow>shape.stern) || !std::isfinite(shape.bow-shape.stern))bad();
+            for(int i=0;i<2*Waterline::stations;++i) {
+                shape.edge[i]=a[2+i];
+                if(!std::isfinite(shape.edge[i]) || (i%2 && shape.edge[i]<shape.edge[i-1]))bad();
+            }
+        }
         s.wakes.push_back({w.at("x"),w.at("z"),w.at("fx"),w.at("fz"),w.at("speed"),w.at("width"),
                 w.at("length"),w.at("wavelength"),w.at("amplitude"),w.at("foam"),w.at("phase"),w.at("phaseRate"),
                 w.value("hullLength",0.f),w.value("propeller",true)});

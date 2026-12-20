@@ -167,9 +167,12 @@ __device__ inline float4 incident(const Forcing& boundary,unsigned k,float4 a,fl
     const float rate=withRate?amp*(pulse(p+.001f,shallow)-pulse(p-.001f,shallow))/(.002f*period):0.f;
     return make_float4(sea,gain,__saturatef(coverage),rate);
 }
-static __global__ void evolve(const float4* map,float4* out,Forcing boundary,float time,float foam) {
+static __global__ void evolve(const float4* map,float4* out,Forcing boundary,float time,float foam,bool render) {
     const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
-    if(k<boundary.n*boundary.n)out[k]=incident<true>(boundary,k,map[k],time,foam);
+    if(k>=boundary.n*boundary.n)return;
+    auto value=incident<true>(boundary,k,map[k],time,foam);
+    if(render)value.w=.55f*value.z;
+    out[k]=value;
 }
 // Store the displacement of the incoming breaker pattern and its speed.
 // This replaces clearing the contact buffer. Keep it separate from wave
@@ -196,8 +199,9 @@ inline ShoreField evaluate(const Settings& s,const Map& map,const float4* src,fl
     const Forcing boundary{map.size,step,map.period,s.loopDuration>0.f?s.loopDuration:4.f*map.period,
                            a.height,make_float2(a.direction[0],a.direction[1])};
     const unsigned blocks=(map.size*map.size+255)/256;
-    evolve<<<blocks,256,0,stream>>>(src,out,boundary,s.time,a.foam);
+    evolve<<<blocks,256,0,stream>>>(src,out,boundary,s.time,a.foam,contact!=nullptr);
     if(contact)offshoreFlow<<<blocks,256,0,stream>>>(src,contact,boundary,s.time);
-    return {out,a.center[0]-.5f*a.width,a.center[1]-.5f*a.width,1.f/step,map.size,contact};
+    const float lift=contact && a.foam>0.f ? .036f*std::min(1.f,a.height) : 0.f;
+    return {out,a.center[0]-.5f*a.width,a.center[1]-.5f*a.width,1.f/step,map.size,contact,lift};
 }
 }

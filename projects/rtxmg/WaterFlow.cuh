@@ -1,0 +1,401 @@
+#pragma once
+#include "WaterDevice.h"
+#include "WaterSettings.h"
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
+namespace zeno::water::flow {
+using namespace zeno_water_device;
+
+// One local interaction domain per surface. Velocities, particles and old
+// crests stay in water coordinates, even if the tracking source turns.
+constexpr int N=FlowSize, pixels=N*N, capacity=131072;
+constexpr size_t outputBytes=pixels*sizeof(float4);
+struct Particle {
+    float x,z,y,life; // y relative to the surface, negative for submerged air
+    float vx,vz,vy,weight;
+};
+struct Waves {
+    float2 gravity[2][pixels]; // radiated height and vertical velocity
+    float4 state[2][pixels]; // height, two current components, entrained air
+};
+struct Whitewater {
+    uint2 density[pixels];
+    Particle drops[capacity];
+};
+struct Storage { Waves waves; Whitewater white; };
+struct Frame {
+    float time,cell,x,z;
+    unsigned count,mask,anchor,flipEnabled;
+    Wake wakes[MaxWakes];
+    Waterline shape[MaxWakes];
+    float depth;
+};
+struct Hull {
+    float x,z,fx,fz,speed,turn,beam,length,draft,foam,jet;
+    unsigned index;
+    float wavelength;
+    Waterline shape;
+};
+struct Forces {
+    Hull hulls[MaxWakes];
+    int count;
+    float x,z,cell,time,dt,breakerGain,depth;
+};
+
+}
+#include "WaterFlip.cuh"
+namespace zeno::water::flow {
+
+inline float spacing(const Settings& s) {
+    float span=24.f;
+    for(const auto& w:s.wakes)
+        if(w.amplitude>0.f)
+            span=std::max(span,std::min(128.f,std::max(2.f*w.length,4.f*w.hullLength)));
+    return span/N;
+}
+
+__device__ inline float bell(float x) {return __expf(-x*x);}
+__device__ inline float bounded(float x,float r){return fminf(r,fmaxf(-r,x));}
+
+// Local coordinates are lateral and longitudinal metres. Smooth at
+// subcell scale so that a translating hull has no staircase in its forcing.
+__device__ inline float2 section(const Hull& w,float along) {
+    const auto& p=w.shape;
+    if(p.bow>p.stern) {
+        const float t=__saturatef((along-p.stern)/(p.bow-p.stern));
+        const float x=fminf(Waterline::stations-1.f,fmaxf(0.f,t*Waterline::stations-.5f));
+        const int i=min(int(x),Waterline::stations-2);
+        const auto* a=p.edge+2*i;
+        return make_float2(a[0]+(x-i)*(a[2]-a[0]),a[1]+(x-i)*(a[3]-a[1]));
+    }
+    const float t=__saturatef(.5f-along/w.length);
+    const float width=w.beam*(.07f+.43f*__saturatef(4.f*t*(1.f-t)+.88f*t*w.jet));
+    return make_float2(-width,width);
+}
+}
+
+#include "WaterAiry.cuh"
+namespace zeno::water::flow {
+
+// Linear gravity waves with a dissipative stencil. dt is bounded by the
+// smallest supported cell. Currents also transport their vorticity and air.
+static __global__ void integrate(const float4* src,float4* dst,int sx,int sz,Forces f) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x,j=blockIdx.y*blockDim.y+threadIdx.y;
+    const int u=i+sx,v=j+sz;
+    const int id=j*N+i;
+    if(u<1 || v<1 || u>=N-1 || v>=N-1) {dst[id]={};return;}
+    const auto* p=src+v*N+u;
+    const auto l=p[-1],r=p[1],b=p[-N],t=p[N],m=p[0];
+    const float dt=f.dt,k=dt/f.cell;
+    const float diff=.58f*k;
+    const float ax=bounded(.5f*k*m.y,.17f),az=bounded(.5f*k*m.z,.17f);
+    auto transport=[&](float c,float left,float right,float down,float up) {
+        return c+fmaxf(diff,fabsf(ax))*(left+right-2.f*c)+ax*(left-right)
+                +fmaxf(diff,fabsf(az))*(down+up-2.f*c)+az*(down-up);
+    };
+    float h=m.x+diff*(l.x+r.x+b.x+t.x-4.f*m.x)-.16f*k*(r.y-l.y+t.z-b.z);
+    float vx=transport(m.y,l.y,r.y,b.y,t.y)-4.905f*k*(r.x-l.x);
+    float vz=transport(m.z,l.z,r.z,b.z,t.z)-4.905f*k*(t.x-b.x);
+    float air=transport(m.w,l.w,r.w,b.w,t.w)*(1.f-.66f*dt);
+    const float x=f.x+i*f.cell,z=f.z+j*f.cell;
+    for(int n=0;n<f.count;++n) {
+        const auto& w=f.hulls[n];
+        const float X=x-w.x,Z=z-w.z;
+        const float a=-X*w.fx-Z*w.fz,q=(X*w.fz-Z*w.fx)/w.beam;
+        const float station=a/w.length+.5f;
+        if(station<-.17f || a>.5f*w.length+2.5f*w.beam || fabsf(q)>1.6f)continue;
+
+        // The volume swept through each cross section raises
+        // the bow wave, then draws down the free surface behind the stern.
+        const auto edges=section(w,-a);
+        const float halfBeam=fmaxf(.04f,.5f*(edges.y-edges.x)/w.beam);
+        const float wet=bell((q-.5f*(edges.x+edges.y)/w.beam)/halfBeam);
+        const float entry=bell((station-.15f)*6.f);
+        const float exit=bell((station-.92f)*7.f);
+        const float shove=w.draft*w.speed*dt/w.length;
+        h+=shove*wet*(entry-1.16f*exit);
+        float side=shove*(9.f*entry-4.f*exit)*q*wet/halfBeam;
+        float along=shove*wet*(1.7f*entry-.6f*exit);
+        const float rail=bell((fabsf(q)-halfBeam)*6.f)*entry;
+        air+=dt*w.foam*w.speed*.28f*rail;
+        // A propeller drives a stern jet with two counter-rotating shear
+        // layers. Shed alternating vortices into the current, then leave
+        // them to advect in the grid. The outside of a turn gets more wash.
+        const float aft=(a-.5f*w.length)/w.beam;
+        if(w.jet>0.f && aft>-.55f) {
+            const float swirl=__sinf(8.f*f.time+2.f*aft);
+            const float lane=q-.12f*swirl-.16f*w.turn;
+            const float jet=bell((aft-.28f)*1.7f)*bell(lane*3.5f);
+            const float impulse=dt*w.speed*__saturatef(12.f*w.draft/w.beam);
+            const float pulse=__sinf(18.f*f.time-5.f*aft+6.f*lane);
+            along-=(1.65f+.6f*pulse)*impulse*jet;
+            side+=impulse*jet*(3.1f*lane+.8f*swirl+.8f*w.turn);
+            // Pressure fluctuations shed short waves into the prop wash.
+            // Keep their phase in simulation time as the hull changes speed.
+            h+=w.draft*impulse*jet*(.72f*pulse+.5f*__sinf(9.f*lane-15.f*f.time))/w.beam;
+            for(int sign=-1;sign<=1;sign+=2) {
+                const float da=aft-.46f-.17f*sign*swirl,dq=lane-sign*.36f;
+                const float curl=sign*impulse*5.1f*__expf(-5.f*da*da-14.f*dq*dq);
+                along+=curl*dq;
+                side+=curl*da;
+            }
+            air+=impulse*w.foam*1.75f*jet;
+        }
+        vx+=w.fx*along+w.fz*side;
+        vz+=w.fz*along-w.fx*side;
+    }
+    const int edge=min(min(i,N-1-i),min(j,N-1-j));
+    const float absorb=__saturatef(edge/20.f);
+    const float loss=1.f-.22f*(1.f-absorb);
+    dst[id]=make_float4(loss*(1.f-.55f*dt)*bounded(h,.38f),loss*(1.f-.68f*dt)*bounded(vx,1.6f),
+                        loss*(1.f-.68f*dt)*bounded(vz,1.6f),loss*__saturatef(air));
+}
+
+__device__ inline float rand01(unsigned& state) {
+    state=state*747796405u+2891336453u;
+    unsigned x=((state>>((state>>28u)+4u))^state)*277803737u;
+    return float((x^(x>>22u))>>8)*5.96046448e-8f;
+}
+
+__device__ inline Particle emit(const Hull& w,unsigned seed,float dt) {
+    const float speed=__saturatef(w.speed*.18f);
+    if(w.foam<=0.f || speed<=0.f)return {};
+    const float side=rand01(seed)<.5f?-1.f:1.f;
+    const float r=rand01(seed),r2=rand01(seed);
+    const bool jet=w.jet && r<.61f;
+    const bool rail=!jet && r2<.63f;
+    const float a=jet?.49f*w.length+rand01(seed)*.35f*w.beam:
+        rail?(-.42f+.29f*rand01(seed))*w.length:(.32f+.19f*rand01(seed))*w.length;
+    const float q=jet?(rand01(seed)+rand01(seed)-1.f)*.39f:
+        side*(.29f+.22f*rand01(seed)+(rail?.36f*a/w.length:0.f));
+    const float outer=__saturatef(.5f+side*w.turn*.5f);
+    const float vx=w.speed*(jet?-.13f-.34f*rand01(seed):.04f+.22f*rand01(seed));
+    const float vz=w.speed*side*(jet?.16f*rand01(seed):(.015f+.18f*rand01(seed))*
+                                  (.6f+.9f*outer)*fminf(1.f,w.beam));
+    const float air=rand01(seed);
+    const float y=air<(jet?.50f:.16f)?-.18f*rand01(seed):0.f;
+    const float vy=y<0.f?.10f+.24f*rand01(seed):air>.93f?speed*(.4f+rand01(seed)):0.f;
+    const float strength=w.foam*speed*speed*(jet?1.f:.36f)*(.5f+rand01(seed));
+    const float forward=-a+dt*(.5f-rand01(seed))*w.speed;
+    const float spread=w.beam*q*(jet?1.f:.48f+1.1f*rand01(seed));
+    const float lifetime=jet?5.f+5.5f*rand01(seed):(2.f+5.9f*rand01(seed))*fminf(1.f,w.beam);
+    return {w.x+w.fx*forward+w.fz*spread,w.z+w.fz*forward-w.fx*spread,
+        y,lifetime,w.fx*vx+w.fz*vz,w.fz*vx-w.fx*vz,vy,strength};
+}
+
+}
+#include "WaterWetFoam.cuh"
+namespace zeno::water::flow {
+
+// Fixed slots cap both storage and work. Splats use integer sums, so the
+// result does not depend on the order in which warps reach a crowded cell.
+static __global__ void advect(Particle* particles,const float4* field,const float2* wave,
+                              const int4* moments,uint2* bins,
+                              Forces f,unsigned first,unsigned births,unsigned sequence,bool draw) {
+    const unsigned id=blockIdx.x*blockDim.x+threadIdx.x;
+    const unsigned slot=(id-first)&(capacity-1);
+    auto p=particles[id];
+    if(slot<births)p=emit(f.hulls[slot%f.count],sequence+slot,f.dt);
+    if(p.life<=0.f) {if(slot<births)particles[id]={};return;}
+    const float u=(p.x-f.x)/f.cell,v=(p.z-f.z)/f.cell;
+    if(!(u>=1.f && u<N-2 && v>=1.f && v<N-2)) {particles[id]={};return;}
+    const int i=int(u),j=int(v),index=j*N+i;
+    const float a=u-i,b=v-j;
+    const float4 l=field[index],r=field[index+1],s=field[index+N],t=field[index+N+1];
+    const float dx=(1-b)*((1-a)*l.y+a*r.y)+b*((1-a)*s.y+a*t.y);
+    const float dz=(1-b)*((1-a)*l.z+a*r.z)+b*((1-a)*s.z+a*t.z);
+    const auto* w=wave+index;
+    const float sx=((1-b)*(r.x-l.x+w[1].x-w[0].x)+b*(t.x-s.x+w[N+1].x-w[N].x))/f.cell;
+    const float sz=((1-a)*(s.x-l.x+w[N].x-w[0].x)+a*(t.x-r.x+w[N+1].x-w[1].x))/f.cell;
+    guideParcel(p,id,dx,dz,sx,sz,moments+index,a,b,f);
+    particles[id]=p;
+    if(!draw || p.y>.035f)return;
+    const float du=(p.x-f.x)/f.cell,dv=(p.z-f.z)/f.cell;
+    if(!(du>=0 && dv>=0 && du<N-1 && dv<N-1))return;
+    const float mass=4096.f*p.weight*__saturatef(p.life)*__saturatef(1.f-p.y*28.f);
+    const int base=int(dv)*N+int(du);
+    const float h=du-int(du),vfrac=dv-int(dv);
+    auto deposit=[&](int idx,float w) {
+        atomicAdd(p.y<0.f?&bins[idx].y:&bins[idx].x,unsigned(mass*w+.5f));
+    };
+    deposit(base,(1-h)*(1-vfrac));deposit(base+1,h*(1-vfrac));
+    deposit(base+N,(1-h)*vfrac);deposit(base+N+1,h*vfrac);
+}
+
+
+static __global__ void publish(const float4* state,const float2* gravity,const uint2* bins,float4* cells,float cell) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x,j=blockIdx.y*blockDim.y+threadIdx.y;
+    const int id=j*N+i;
+    const int edge=min(min(i,N-1-i),min(j,N-1-j));
+    if(edge<1){cells[id]={};return;}
+    const float fade=__saturatef((edge-2)/32.f);
+    const auto* p=state+id;
+    const auto m=*p;
+    const float scale=.5f*fade/cell;
+    const auto* w=gravity+id;
+    const float height=fade*(m.x+w->x);
+    const float dx=scale*((p[1].x-p[-1].x)+(w[1].x-w[-1].x));
+    const float dz=scale*((p[N].x-p[-N].x)+(w[N].x-w[-N].x));
+    if(!bins) {
+        // QueryWaterSurface and FloatOnWater sample liquid velocity instead
+        // of particle coverage. Reuse the non-current time slice as output.
+        const float rate=-.32f*scale*(p[1].y-p[-1].y+p[N].z-p[-N].z)-.55f*m.x*fade;
+        cells[id]=make_float4(height,dx,dz,rate+w->y*fade);
+        return;
+    }
+    float mass=0.f,air=0.f;
+    #pragma unroll
+    for(int k=-1;k<=1;++k) {
+        #pragma unroll
+        for(int l=-1;l<=1;++l) {
+            const auto d=bins[id+k*N+l];
+            const int weight=(k?1:2)*(l?1:2);
+            mass+=weight*d.x;air+=weight*d.y;
+        }
+    }
+    const float gain=.00034f/(65536.f*cell*cell);
+    // Short-lived whitecap on the rising side of a sharp radiated
+    // crest. Use the deposited air as the seed, leaving the foam-free
+    // case and the nonbreaking flanks purely specular.
+    const float curve=(4.f*w->x-w[1].x-w[-1].x-w[N].x-w[-N].x)/(cell*cell);
+    const float steep=__saturatef(9.f*(w->x*curve-.016f));
+    const float breaking=.074f*steep*__saturatef(w->x*15.f)*__saturatef(.56f+w->y)*__saturatef(m.w*235.f);
+    const float foam=fade*breaking+fade*.40f*(1.f-__expf(-gain*mass-.12f*m.w));
+    const float bubbles=fade*.29f*(1.f-__expf(-1.9f*gain*air-.85f*m.w));
+    const unsigned packed=unsigned(foam*65535.f+.5f)|(unsigned(bubbles*65535.f+.5f)<<16);
+    cells[id]=make_float4(height,dx,dz,__uint_as_float(packed));
+}
+
+inline void checked(cudaError_t err) {
+    if(err!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(err));
+}
+
+class Solver {
+    Frame last{};
+    unsigned current=0,sequence=0;
+    float remainder=0.f,age=0.f;
+    bool initialized3D=false;
+public:
+    unsigned phase() const {return current;}
+    const Frame& frame() const {return last;}
+    // A zero-speed emitter is a ripple unless it is a previously moving
+    // hull braking in the current shot. Never replay an unbounded time gap.
+    Frame plan(const Settings& s) const {return planAfter(s,last);}
+    static Frame planAfter(const Settings& s,const Frame& last) {
+        Frame a{};
+        a.count=unsigned(s.wakes.size());a.cell=spacing(s);a.time=s.time;
+        a.flipEnabled=s.localFlip;a.depth=s.depth;
+        float longest=0.f;
+        for(unsigned i=0;i<a.count;++i) {
+            a.shape[i]=s.waterlines[i];
+            const auto& w=a.wakes[i]=s.wakes[i];
+            const bool stopped=a.count==last.count && (last.mask&(1u<<i)) &&
+                a.time>=last.time && a.time-last.time<=.25f &&
+                last.wakes[i].propeller==w.propeller && last.wakes[i].width==w.width;
+            if(w.amplitude<=0.f || (w.speed<=0.f && !stopped))continue;
+            a.mask|=1u<<i;
+            if(w.length>longest) {
+                a.anchor=i;longest=w.length;
+                const float snap=8.f*a.cell;
+                a.x=std::floor(w.x/snap)*snap-.5f*N*a.cell;
+                a.z=std::floor(w.z/snap)*snap-.5f*N*a.cell;
+            }
+        }
+        return a;
+    }
+
+    FlowField update(const Frame& a,Waves* pool,float4* cells,cudaStream_t stream,Airy& airy,Whitewater* white=nullptr,
+                     flip::History* local=nullptr,flip::Scratch* scratch=nullptr) {
+        float delta=a.time-last.time;
+        bool reset=!last.mask || a.count!=last.count || a.cell!=last.cell || delta<0.f || delta>.25f;
+        for(unsigned i=0;!reset && i<a.count;++i) {
+            const auto& w=a.wakes[i];const auto& v=last.wakes[i];
+            const float maxStep=delta*(1.f+2.f*std::max(w.speed,v.speed))+2.f*a.cell;
+            reset=w.propeller!=v.propeller || w.width!=v.width || w.hullLength!=v.hullLength ||
+                  std::abs(w.x-v.x)>maxStep || std::abs(w.z-v.z)>maxStep ||
+                  (delta==0.f && (w.x!=v.x || w.z!=v.z || w.fx!=v.fx || w.fz!=v.fz ||
+                                  w.speed!=v.speed || w.foam!=v.foam || w.amplitude!=v.amplitude));
+        }
+        if(reset) {
+            checked(cudaMemsetAsync(pool,0,sizeof(Waves),stream));
+            if(white)checked(cudaMemsetAsync(white,0,sizeof(Whitewater),stream));
+            if(local)checked(cudaMemsetAsync(local,0,sizeof(flip::History),stream));
+            initialized3D=false;
+            current=sequence=0;age=remainder=0.f;last=a;delta=0.f;
+        }
+        if(a.anchor!=last.anchor || !local)initialized3D=false;
+        age+=delta;
+        FlowField out{};
+        out.x=a.x;out.z=a.z;out.scale=1.f/a.cell;out.cells=cells;out.hulls=a.mask;
+        for(unsigned i=0;i<a.count;++i)if(a.mask&(1u<<i)) {
+            const auto& w=a.wakes[i];
+            const float d=std::max(std::abs(w.x-a.x-.5f*N*a.cell),std::abs(w.z-a.z-.5f*N*a.cell));
+            out.blend[i]=std::min(1.f,age*2.f)*std::clamp((.46f*N-d/a.cell)/64.f,0.f,1.f);
+        }
+        const dim3 block(32,8),grid(N/32,N/8);
+        // Fixed upper bound for the Courant number even at the finest spacing.
+        const int steps=delta>0.f?std::max(1,int(std::ceil(delta*std::max(72.f,5.f/a.cell)-.0001f))):0;
+        for(int k=0;k<steps;++k) {
+            const float t=(k+.5f)/steps;
+            Forces f{};f.depth=a.depth;
+            f.cell=a.cell;f.dt=delta/steps;f.time=last.time+delta*t;f.x=a.x;f.z=a.z;
+            for(unsigned i=0;i<a.count;++i)if(a.mask&(1u<<i)) {
+                const auto& w=a.wakes[i];const auto& v=last.wakes[i];
+                auto mix=[&](float x,float y){return x+(y-x)*t;};
+                f.breakerGain=std::max(f.breakerGain,w.foam*out.blend[i]);
+                const float speed=mix(v.speed,w.speed);
+                if(speed<=.001f || out.blend[i]<=0.f)continue;
+                const float x=mix(v.x,w.x),z=mix(v.z,w.z);
+                const float fx=mix(v.fx,w.fx),fz=mix(v.fz,w.fz);
+                const float norm=std::max(.001f,std::sqrt(fx*fx+fz*fz));
+                const float turn=std::clamp((v.fz*w.fx-v.fx*w.fz)/delta*.62f,-1.f,1.f);
+                const float length=w.hullLength>0.f?w.hullLength:2.7f*w.width;
+                const float draft=std::min(w.amplitude,.25f*w.width);
+                f.hulls[f.count++]={x,z,fx/norm,fz/norm,std::min(speed,22.f),turn,w.width,length,
+                    draft*out.blend[i],w.foam*out.blend[i],float(w.propeller!=0),i,w.wavelength,a.shape[i]};
+            }
+            const int sx=k?0:int(std::round((a.x-last.x)/a.cell));
+            const int sz=k?0:int(std::round((a.z-last.z)/a.cell));
+            integrate<<<grid,block,0,stream>>>(pool->state[current],pool->state[1-current],sx,sz,f);
+            airy.advance(pool,current,sx,sz,f,stream);
+            current=1-current;
+            if(local) {
+                auto w=a.wakes[a.anchor];
+                const auto& v=last.wakes[a.anchor];
+                auto mix=[&](float x,float y){return x+(y-x)*t;};
+                w.x=mix(v.x,w.x);w.z=mix(v.z,w.z);w.speed=mix(v.speed,w.speed);
+                const float dx=mix(v.fx,w.fx),dz=mix(v.fz,w.fz);
+                const float norm=std::max(.001f,std::sqrt(dx*dx+dz*dz));
+                w.fx=dx/norm;w.fz=dz/norm;
+                flip::step(local,scratch,f,pool->state[current],w,!initialized3D,stream);
+                initialized3D=true;
+            }
+            if(!white)continue;
+            const bool draw=k==steps-1;
+            if(draw)checked(cudaMemsetAsync(white->density,0,sizeof(white->density),stream));
+            // Keep at least 10.5 seconds of history even with all eight
+            // sources active. Split one bounded emission rate across them.
+            const float emission=f.count?12288.f:0.f;
+            // The shared slot budget changes the number, not the amount, of
+            // droplets per hull. Increase each particle's weight accordingly.
+            if(f.count)for(int i=0;i<f.count;++i)f.hulls[i].foam*=10240.f*f.count/emission;
+            const float count=remainder+emission*f.dt;
+            const unsigned births=unsigned(count);remainder=count-births;
+            auto* moments=reinterpret_cast<int4*>(pool->state[1-current]);
+            checked(cudaMemsetAsync(moments,0,outputBytes,stream));
+            collectAir<<<capacity/256,256,0,stream>>>(white->drops,moments,f);
+            advect<<<capacity/256,256,0,stream>>>(white->drops,pool->state[current],pool->gravity[current],
+                moments,white->density,f,
+                sequence&(capacity-1),births,sequence,draw);
+            sequence+=births;
+        }
+        if(!white)out.cells=cells=pool->state[1-current];
+        publish<<<grid,block,0,stream>>>(pool->state[current],pool->gravity[current],white?white->density:nullptr,cells,a.cell);
+        checked(cudaGetLastError());
+        last=a;
+        return out;
+    }
+};
+}

@@ -64,6 +64,7 @@ __device__ __forceinline__ Sample sampleGrid(const float4* field,unsigned resolu
 // Geometry and foam still use the full displacement and compression fields.
 struct SlopeFilter {
     float pixelVariance,dx,dz,variance;
+    float2 foamSlope; // Shading only. Never perturb the liquid interface used for ray origins.
     Horizontal horizontal;
     __device__ __forceinline__ void add(Sample a,float2 moments,Horizontal* d,float gain) {
         const float w=rsqrtf(1.f+pixelVariance*moments.y);
@@ -175,7 +176,9 @@ __device__ __forceinline__ float breaking(float compression,float threshold) {
 }
 __device__ __forceinline__ float foamMask(const Surface& s,const Horizontal& d,float2 phase,float shore) {
     const float J=(1.f+d.xx)*(1.f+d.zz)-d.xz*d.zx;
-    const float crest=breaking(1.f-J,s.foamThreshold);
+    // Keep the threshold fixed. A slower shoulder avoids a solid white
+    // plateau through the compressed interior of a crest.
+    const float crest=breaking(.80f*(1.f-J-s.foamThreshold),0.f);
     if(s.foamLifetime<=0.f || crest>=1.f)return shore*crest;
     // Sample in rest space so foam follows the same displaced water as the
     // material UVs. Exponentially fading weights leave the current crest sharp.
@@ -186,6 +189,11 @@ __device__ __forceinline__ float foamMask(const Surface& s,const Horizontal& d,f
                      +.08f*breaking(s.choppiness*h.w,s.foamThreshold);
     return shore*(crest+(1.f-crest)*trail);
 }
+__device__ __forceinline__ unsigned foamHash(unsigned i,unsigned j) {
+    unsigned h=i*0x7feb352du+j*0x846ca68bu;
+    h^=h>>16;h*=0x9e3779b1u;
+    return h^(h>>16);
+}
 // Value noise with optional analytic derivatives for propeller turbulence.
 __device__ __forceinline__ float foamNoise(float x,float z,float2* gradient=nullptr) {
     const int i=int(floorf(x)),j=int(floorf(z));
@@ -194,8 +202,7 @@ __device__ __forceinline__ float foamNoise(float x,float z,float2* gradient=null
     float sum=0.f,dx=0.f,dz=0.f;
     #pragma unroll
     for(int k=0;k<4;++k) {
-        unsigned h=(unsigned(i)+(k&1))*0x7feb352du+(unsigned(j)+(k>>1))*0x846ca68bu;
-        h^=h>>16;h*=0x9e3779b1u;h^=h>>16;
+        const unsigned h=foamHash(unsigned(i)+(k&1),unsigned(j)+(k>>1));
         const float n=float(h>>8)*(1.f/16777216.f),wx=(k&1)?u:1.f-u,wz=(k&2)?v:1.f-v;
         sum+=n*wx*wz;
         if(gradient) {
@@ -206,6 +213,93 @@ __device__ __forceinline__ float foamNoise(float x,float z,float2* gradient=null
     if(gradient)*gradient=make_float2(dx*6.f*a*(1.f-a),dz*6.f*b*(1.f-b));
     return sum;
 }
+
+// A loose packing of round air pockets with a film around each rim.
+// Centres are offset at most .29 of a cell, range at most .70. Only
+// the four corners can contribute, including across a cell boundary.
+__device__ __forceinline__ float airPockets(float x,float z,float2* rim=nullptr) {
+    const float x0=floorf(x),z0=floorf(z);
+    const float u=x-x0,v=z-z0;
+    float d=1.f;
+    float2 slope{};
+    #pragma unroll
+    for(int j=0;j<2;++j)for(int i=0;i<2;++i) {
+        const unsigned h=foamHash(unsigned(int(x0))+i,unsigned(int(z0))+j);
+        const float dx=u-i-.58f*(float(h&1023u)*(1.f/1024.f)-.5f);
+        const float dz=v-j-.58f*(float((h>>10)&1023u)*(1.f/1024.f)-.5f);
+        const float r=float(h>>20)*(1.f/4096.f);
+        const float dist=(dx*dx+dz*dz)/(0.03f+.46f*r*r);
+        if(rim && dist<d)slope=make_float2(dx,dz);
+        d=fminf(d,dist);
+    }
+    // Radial derivative of a smooth depression inside the film.
+    if(rim)*rim=make_float2(slope.x*(1.f-d),slope.y*(1.f-d));
+    // Negative in a transparent pocket, positive in the surrounding wall.
+    return (1.f-d)*(3.5f*d-1.f);
+}
+// Evaluate the slope of a film at the same centres as its coverage.
+// Keep this finer relief out of the liquid geometry and filter moving
+// bubbles just like the holes they surround.
+__device__ __forceinline__ float2 filmSlope(float2 g,float2 rim,float variance,bool transported) {
+    const float a=.024f/(1.f+variance*6200.f);
+    const float c=.125f/(1.f+variance*20000.f);
+    if(transported)
+        return make_float2(a*(14.f*g.x-5.f*g.y)+c*(21.f*rim.x-8.f*rim.y),
+                           a*(14.f*g.y+5.f*g.x)+c*(21.f*rim.y+8.f*rim.x));
+    return make_float2(a*(13.f*g.x-7.f*g.y)+c*(19.f*rim.x+11.f*rim.y),
+                       a*(13.f*g.y+7.f*g.x)+c*(19.f*rim.y-11.f*rim.x));
+}
+// Warp in advected rest coordinates before evaluating the two pore sizes.
+// The variance attenuates detail below the pixel or temporal footprint.
+__device__ __forceinline__ float foamDetail(float amount,float x,float z,float variance,bool ocean,float2* slope=nullptr) {
+    if(!(amount>0.f))return 0.f;
+    const float u=4.4f*x-1.9f*z,v=4.4f*z+1.9f*x;
+    const float swirl=foamNoise(u,v)-.5f;
+    const float shear=foamNoise(.85f*v-.78f*u,.85f*u+.78f*v)-.5f;
+    const float a=x+.063f*swirl+.041f*shear;
+    const float b=z+.031f*swirl-.056f*shear;
+    float2 g,rim;
+    const float vein=foamNoise(14.f*a+5.f*b,14.f*b-5.f*a,slope?&g:nullptr)-.5f;
+    const float fleck=foamNoise(49.f*a-24.f*b,49.f*b+24.f*a)-.5f;
+    const float macroPores=airPockets(21.f*a+8.f*b+.52f*vein,21.f*b-8.f*a+.36f*fleck,slope?&rim:nullptr);
+    if(slope)*slope=filmSlope(g,rim,variance,true);
+    const float microPores=airPockets(77.f*a-51.f*b+fleck,77.f*b+51.f*a-vein);
+    // The larger holes persist as the smaller ones become subpixel.
+    const float detail=(.51f*swirl+.30f*shear)*rsqrtf(1.f+variance*370.f)
+                     +.80f*vein*rsqrtf(1.f+variance*6200.f)
+                     +.62f*fleck*rsqrtf(1.f+variance*64000.f);
+    const float cells=macroPores/(1.f+variance*20000.f)+.74f*microPores/(1.f+variance*240000.f);
+    const float contrast=detail*rsqrtf(.051f+1.2f*detail*detail);
+    const float wall=amount+amount*(1.f-amount)*contrast;
+    // Keep thin gaps visible even where a crest reaches full coverage.
+    const float weight=ocean ? .85f : .32f/(1.f+variance*24000.f);
+    const float veil=wall+weight*wall*((1.f-wall)*contrast-.21f*wall*fmaxf(-contrast,0.f));
+    const float value=veil+.87f*veil*(1.f-.62f*veil)*cells;
+    return fminf(1.f,fmaxf(0.f,value));
+}
+
+// A breaking front crosses a patch of water much faster than the small
+// bubbles it deposits. Restore the missing structure at that slower speed
+// and hand it back to the transported film as the surge passes.
+__device__ __forceinline__ float breakingFilm(float film,float u,float v,float x0,float z0,float area,float travel2,float2* slope=nullptr) {
+    constexpr float drift=.15f;
+    const float x=x0+drift*(u-x0),z=z0+drift*(v-z0);
+    const float variance=area+drift*drift*travel2;
+    float2 g,rim;
+    const float large=foamNoise(13.f*x+7.f*z,13.f*z-7.f*x,slope?&g:nullptr)-.5f;
+    const float fine=foamNoise(27.f*x-29.f*z,27.f*z+29.f*x)-.5f;
+    const float pore=airPockets(19.f*x-11.f*z+.83f*large,19.f*z+11.f*x+.59f*fine,slope?&rim:nullptr);
+    const float clumps=.86f*large*rsqrtf(1.f+4300.f*variance)+.76f*fine*rsqrtf(1.f+35000.f*variance);
+    const float detail=clumps*rsqrtf(.055f+1.1f*clumps*clumps)+.82f*pore/(1.f+18000.f*variance);
+    const float weight=.76f*travel2/(travel2+.00045f);
+    if(slope) {
+        const float2 incoming=filmSlope(g,rim,variance,false);
+        slope->x+=weight*(incoming.x-slope->x);
+        slope->y+=weight*(incoming.y-slope->y);
+    }
+    return fminf(1.f,fmaxf(0.f,film+weight*film*(1.f-film)*detail));
+}
+
 // Catmull-Rom value, first and second derivatives in grid coordinates.
 // Differentiate the same polynomial used for displacement and buoyancy.
 __device__ __forceinline__ float3 wakeCubic(float p,float q,float r,float s,float t) {
@@ -264,7 +358,7 @@ __device__ __forceinline__ void propeller(const Wake& w,float a,float b,float4& 
 // Air entrained below the surface scatters light after the bright surface
 // froth has dispersed. Keep both masks independent for material graphs.
 __device__ __forceinline__ float2 shipFoam(const WakeGrid& grid,const Wake& w,float a,float b,
-                                            float4 wave,const Horizontal* d) {
+                                            float4 wave,const Horizontal* d,float area) {
     if(!grid.whitewater)return {};
     const float inv=1.f/w.width;
     const float hull=w.hullLength>0.f?w.hullLength:2.7f*w.width;
@@ -298,17 +392,19 @@ __device__ __forceinline__ float2 shipFoam(const WakeGrid& grid,const Wake& w,fl
         const float patch=foamNoise(15.f*x-7.f*y,13.f*y+9.f*x);
         const float pores=foamNoise(88.f*x+34.f*y,97.f*y-47.f*x);
         film+=.17f*breaking*wakeRamp(3.4f*patch-1.5f)*wakeRamp((w.length-a)*inv);
-        film*=.29f+1.24f*wakeRamp(1.8f*pores+.8f*patch-.78f);
+        const float voids=airPockets(18.f*x-7.f*y+patch,26.f*y+9.f*x);
+        film*=.29f+1.24f*wakeRamp(1.8f*pores+.8f*patch-.78f+.54f*voids/(1.f+area*inv*inv*23000.f));
     }
     const float strength=wakeRamp(w.speed*rsqrtf(9.81f*w.width)*2.f)*wakeRamp(25.f*w.amplitude*inv);
     return make_float2(strength*fminf(1.f,film),strength*air);
 }
 
 
-// A stationary source emits circular ripples. Both wave models support
-// random access and reverse playback.
+// Standalone stationary sources emit circular ripples. The analytical
+// solution also covers a cold seek or a hull outside the interaction grid.
 __device__ __forceinline__ void addWake(const Surface& s,const WakeSource& source,float x,float z,
-                    Sample& wave,const Horizontal* d,float* foam,SlopeFilter* guide,float3* velocity,float* bubbles) {
+                    Sample& wave,const Horizontal* d,float* foam,SlopeFilter* guide,float3* velocity,float* bubbles,
+                    float blend) {
     const auto& w=source.wake;
     const auto& grid=source.grid;
     const float restX=x,restZ=z;
@@ -325,11 +421,27 @@ __device__ __forceinline__ void addWake(const Surface& s,const WakeSource& sourc
                     +2.f/grid.acrossScale)return;
         auto h=shipWave(grid,a,b);
         rate=w.speed*h.y;
-        if(w.propeller)propeller(w,a,b,h,rate);
+        if(w.propeller && blend<1.f) {
+            auto jet=h;
+            float dr=rate;
+            propeller(w,a,b,jet,dr);
+            h.x+=(1.f-blend)*(jet.x-h.x);h.y+=(1.f-blend)*(jet.y-h.y);
+            h.z+=(1.f-blend)*(jet.z-h.z);rate+=(1.f-blend)*(dr-rate);
+        }
+        // Keep the dispersive near field. The moving solver owns the far
+        // disturbance, so turning cannot sweep the entire fan sideways.
+        const float aft=.5f*(w.hullLength>0.f?w.hullLength:2.7f*w.width);
+        const float span=w.propeller?5.f*w.width:w.length;
+        const float q=fminf(1.f,fmaxf(0.f,(a-aft)/span));
+        const float fade=1.f-blend*q*q*(3.f-2.f*q);
+        const float df=-6.f*blend*q*(1.f-q)/span;
+        rate=rate*fade+w.speed*h.x*df;
+        h.y=fade*h.y+h.x*df;
+        h.x*=fade;h.z*=fade;
         height=h.x;
         gx=-w.fx*h.y+w.fz*h.z;gz=-w.fz*h.y-w.fx*h.z;
-        const auto white=foam && w.foam>0.f?shipFoam(grid,w,a,b,h,d):float2{};
-        froth=white.x;air=white.y;
+        const auto white=foam && w.foam>0.f?shipFoam(grid,w,a,b,h,d,guide?guide->pixelVariance:0.f):float2{};
+        froth=(1.f-blend)*white.x;air=(1.f-blend)*white.y;
     } else {
         const float radius=sqrtf(X*X+Z*Z+.01f*w.width*w.width);
         if(radius>=w.length)return;
@@ -377,8 +489,29 @@ __device__ __forceinline__ void addWake(const Surface& s,const WakeSource& sourc
     if(foam)*foam+=(1.f-*foam)*w.foam*froth;
     if(bubbles)*bubbles+=(1.f-*bubbles)*w.foam*air;
 }
+// The liquid solver is unchanged. Lift the top of the aerated layer
+// using the same coverage and rest coordinates for tessellation, motion
+// and shading. Neither the contact texture nor camera LOD enters height.
+__device__ __forceinline__ void foamCap(Sample& wave,SlopeFilter* guide,float x,float z,
+                                        float lift,float wash,float du,float dv) {
+    const float volume=wash*wash*(3.f-2.f*wash);
+    const float derivative=6.f*wash*(1.f-wash);
+    float2 g,h;
+    const float a=foamNoise(fmaf(3.7f,x,2.1f*z),fmaf(3.7f,z,-2.1f*x),&g);
+    const float b=foamNoise(fmaf(7.8f,x,-4.6f*z),fmaf(7.8f,z,4.6f*x),&h);
+    const float thick=lift*(.22f+.88f*a+.56f*b);
+    wave.height+=volume*thick;
+    const float dx=derivative*du*thick+lift*volume*(.88f*(3.7f*g.x-2.1f*g.y)+.56f*(7.8f*h.x+4.6f*h.y));
+    const float dz=derivative*dv*thick+lift*volume*(.88f*(3.7f*g.y+2.1f*g.x)+.56f*(7.8f*h.y-4.6f*h.x));
+    wave.dx+=dx;wave.dz+=dz;
+    if(guide) {
+        const float w=rsqrtf(1.f+guide->pixelVariance*1200.f);
+        guide->dx+=w*dx;guide->dz+=w*dz;
+        guide->variance+=(1.f-w*w)*(dx*dx+dz*dz);
+    }
+}
 __device__ __forceinline__ void addShore(const ShoreField& grid,float x,float z,Sample& wave,
-                                         float* foam,SlopeFilter* guide,float3* velocity,Horizontal* lateral=nullptr) {
+                                         float* foam,SlopeFilter* guide,float3* velocity,Horizontal* lateral=nullptr,float* air=nullptr) {
     const float u=(x-grid.x)*grid.scale,v=(z-grid.z)*grid.scale;
     if(!(u>=0.f && v>=0.f && u<grid.size-1 && v<grid.size-1))return;
     const unsigned i=unsigned(u),j=unsigned(v);
@@ -421,12 +554,38 @@ __device__ __forceinline__ void addShore(const ShoreField& grid,float x,float z,
         guide->dz=gain*guide->dz+dz;
         guide->variance*=gain*gain;
     }
-    if(foam) {
+    const float aux=(1-b)*((1-a)*l.w+a*r.w)+b*((1-a)*s.w+a*t.w);
+    if(foam || grid.foamLift>0.f) {
+        // Bound coverage to the four supporting cells so a dry edge
+        // cannot grow a halo. Derivatives are dead in position-only calls.
         float wash=(1-b)*((1-a)*l.z+a*r.z)+b*((1-a)*s.z+a*t.z);
+        if(wash>0.f) {
+            float du=(1-b)*(r.z-l.z)+b*(t.z-s.z),dv=(1-a)*(s.z-l.z)+a*(t.z-r.z);
+            if(i && j && i+2<grid.size && j+2<grid.size) {
+                const int row=int(grid.size);
+                const auto along=[&](int k) {
+                    return wakeCubic(p[k-1].z,p[k].z,p[k+1].z,p[k+2].z,a);
+                };
+                const auto m=along(-row),n=along(0),o=along(row),q=along(2*row);
+                const auto field=wakeCubic(m.x,n.x,o.x,q.x,b);
+                du=wakeCubic(m.y,n.y,o.y,q.y,b).x;
+                dv=field.y;
+                const float lo=fminf(fminf(l.z,r.z),fminf(s.z,t.z));
+                const float hi=fmaxf(fmaxf(l.z,r.z),fmaxf(s.z,t.z));
+                wash=fminf(hi,fmaxf(lo,field.x));
+            }
+            // Only floating foam has depth. A thin film on exposed sand
+            // has coverage but no suspended air to support a raised layer.
+            if(grid.foamLift>0.f && aux>0.f) {
+                const float t=fminf(1.f,6.f*aux);
+                const float lift=grid.foamLift*t*t*(3.f-2.f*t);
+                foamCap(wave,guide,x-grid.x,z-grid.z,lift,wash,du*grid.scale,dv*grid.scale);
+            }
+        }
         // Band-limit each octave by its spatial footprint and by how far
         // the pattern travels between samples. Leave the simulated foam
         // envelope intact, including when a wave deposits foam on sand.
-        if(wash>0.f) {
+        if(foam && wash>0.f) {
             float X=x-grid.x,Z=z-grid.z,speed=0.f;
             if(grid.contact) {
                 const auto* q=grid.contact+j*grid.size+i;
@@ -441,36 +600,113 @@ __device__ __forceinline__ void addShore(const ShoreField& grid,float x,float z,
             // A fixed reference interval keeps seeks, stills and playback
             // identical even when the renderer skips timeline frames.
             const float travel=speed*(1.f/24.f);
-            const float variance=(guide?guide->pixelVariance:0.f)+travel*travel;
-            const float curl=foamNoise(4.5f*X-1.7f*Z,4.5f*Z+1.7f*X)-.5f;
-            const float filaments=foamNoise(14.f*X+4.f*Z+1.05f*curl,14.f*Z-4.f*X-1.57f*curl)-.5f;
-            const float pores=foamNoise(49.f*X-24.f*Z,49.f*Z+24.f*X)-.5f;
-            const float detail=.66f*curl*rsqrtf(1.f+variance*278.f)
-                              +.81f*filaments*rsqrtf(1.f+variance*3200.f)
-                              +.67f*pores*rsqrtf(1.f+variance*35000.f);
-            // Break up only the exposed fraction of each patch. Hard clipping
-            // additive noise to zero used to punch clear-water holes straight
-            // through fading foam. Bound the modulation below one and let the
-            // simulated concentration determine when the last bubbles vanish.
-            const float contrast=detail*rsqrtf(.0625f+1.25f*detail*detail);
-            wash+=wash*(1.f-wash)*contrast;
+            const float area=guide?guide->pixelVariance:0.f;
+            float2 relief{};
+            wash=foamDetail(wash,X,Z,area+travel*travel,false,guide?&relief:nullptr);
+            if(travel>0.f)
+                wash=breakingFilm(wash,X,Z,x-grid.x,z-grid.z,area,travel*travel,guide?&relief:nullptr);
+            if(guide) {
+                guide->foamSlope.x=wash*relief.x+(1.f-wash)*gain*guide->foamSlope.x;
+                guide->foamSlope.y=wash*relief.y+(1.f-wash)*gain*guide->foamSlope.y;
+            }
         }
-        *foam=wash+(1.f-wash)*gain*(*foam);
+        if(foam)*foam=wash+(1.f-wash)*gain*(*foam);
     }
-    if(velocity)velocity->y=velocity->y*gain+(1-b)*((1-a)*l.w+a*r.w)+b*((1-a)*s.w+a*t.w);
+    // Queries publish the vertical rate. Render banks reuse that channel
+    // for entrained air and mask it once after combining the surface foam.
+    if(grid.contact) {
+        if(air)*air=aux;
+    } else if(velocity)velocity->y=velocity->y*gain+aux;
 }
+#ifndef ZENO_WATER_NO_WAKE
+__device__ __forceinline__ void addFlow(const Surface& s,float x,float z,Sample& wave,const Horizontal* d,
+                                        float* foam,SlopeFilter* guide,float* air,float3* velocity) {
+    const auto& grid=s.flow;
+    const float X=x+(d?d->x:0.f),Z=z+(d?d->z:0.f);
+    const float u=(X-grid.x)*grid.scale,v=(Z-grid.z)*grid.scale;
+    if(!(u>=0.f && v>=0.f && u<FlowSize-1 && v<FlowSize-1))return;
+    const int i=int(u),j=int(v);
+    const float a=u-i,b=v-j;
+    const auto* p=grid.cells+j*FlowSize+i;
+    const auto l=p[0],r=p[1],m=p[FlowSize],n=p[FlowSize+1];
+    auto bilerp=[&](float A,float B,float C,float D){return (1-b)*((1-a)*A+a*B)+b*((1-a)*C+a*D);};
+    float gain=1.f;
+    if(!s.ocean.width && s.boundaryWidth>0.f) {
+        const float px=2.f*(X-s.center[0])/s.size[0],pz=2.f*(Z-s.center[2])/s.size[1];
+        const float dist=s.ellipse?(1.f-sqrtf(px*px+pz*pz))*fminf(s.size[0],s.size[1]):
+                          fminf((1.f-fabsf(px))*s.size[0],(1.f-fabsf(pz))*s.size[1]);
+        gain=wakeRamp(.5f*dist/s.boundaryWidth);
+    }
+    wave.height+=gain*bilerp(l.x,r.x,m.x,n.x);
+    const float gx=gain*bilerp(l.y,r.y,m.y,n.y),gz=gain*bilerp(l.z,r.z,m.z,n.z);
+    wave.dx+=d?gx*(1.f+d->xx)+gz*d->zx:gx;
+    wave.dz+=d?gz*(1.f+d->zz)+gx*d->xz:gz;
+    const float area=guide?guide->pixelVariance:0.f;
+    if(guide) {
+        const auto& h=guide->horizontal;
+        const float w=rsqrtf(1.f+area*grid.scale*grid.scale*1.5f);
+        guide->dx+=w*(gx*(1.f+h.xx)+gz*h.zx);
+        guide->dz+=w*(gz*(1.f+h.zz)+gx*h.xz);
+        guide->variance+=(1.f-w*w)*(gx*gx+gz*gz);
+    }
+    if(velocity) {
+        velocity->y+=gain*bilerp(l.w,r.w,m.w,n.w)+gx*velocity->x+gz*velocity->z;
+        return;
+    }
+    const unsigned c0=__float_as_uint(l.w),c1=__float_as_uint(r.w),c2=__float_as_uint(m.w),c3=__float_as_uint(n.w);
+    float film=gain*bilerp(c0&65535,c1&65535,c2&65535,c3&65535)/65535.f;
+    // Raise only the dense, freshly churned part of a wake. All three
+    // callers (geometry, shading and motion) see exactly the same height.
+    if(film>.012f) {
+        constexpr float ramp=3.5f;
+        const float cap=fminf(1.f,(film-.012f)*ramp);
+        const float slope=gain*grid.scale*ramp/65535.f;
+        const float d0=float(c0&65535),d1=float(c1&65535),d2=float(c2&65535),d3=float(c3&65535);
+        const float du=slope*((1-b)*(d1-d0)+b*(d3-d2));
+        const float dv=slope*((1-a)*(d2-d0)+a*(d3-d1));
+        foamCap(wave,guide,x,z,.014f,cap,du,dv);
+    }
+    if(!foam)return;
+    if(air)*air+=(1.f-*air)*gain*bilerp(c0>>16,c1>>16,c2>>16,c3>>16)/65535.f;
+    if(film>.001f && area<.012f) {
+        float2 slope{};
+        const float weight=fminf(1.f,1.5f-125.f*area);
+        film+=weight*(foamDetail(film,x,z,area,true,guide?&slope:nullptr)-film);
+        if(guide) {
+            guide->foamSlope.x+=weight*film*slope.x;
+            guide->foamSlope.y+=weight*film*slope.y;
+        }
+    }
+    *foam+=(1.f-*foam)*film;
+}
+#endif
 __device__ __forceinline__ void addInteraction(const Surface& s,float x,float z,Sample& wave,
                     Horizontal* d,float* foam=nullptr,SlopeFilter* guide=nullptr,float3* velocity=nullptr,
                     float* bubbles=nullptr) {
-    if(s.shore.cells)addShore(s.shore,x,z,wave,foam,guide,velocity,d);
+    if(foam && *foam>0.f) {
+        // At the horizon the spacing between representable positions
+        // can exceed a foam patch even for rays with no pixel footprint.
+        const float spacing=fmaxf(fabsf(x),fabsf(z))*1.192092896e-7f;
+        const float area=fmaxf(guide?guide->pixelVariance:0.f,spacing*spacing);
+        if(area<.012f) {
+            const float fade=fminf(1.f,1.5f-125.f*area);
+            float2 relief{};
+            *foam+=fade*(foamDetail(*foam,x,z,area,true,guide?&relief:nullptr)-*foam);
+            if(guide)guide->foamSlope=make_float2(fade*(*foam)*relief.x,fade*(*foam)*relief.y);
+        }
+    }
+    float air=0.f;
+    if(s.shore.cells)addShore(s.shore,x,z,wave,foam,guide,velocity,d,bubbles?&air:nullptr);
 #ifndef ZENO_WATER_NO_WAKE
     // Combine coverage before masking submerged bubbles with all surface foam.
-    float air=0.f;
     #pragma unroll 1
-    for(unsigned i=0;i<s.wakeCount;++i)
-        addWake(s,s.wakes[i],x,z,wave,d,foam,guide,velocity,bubbles?&air:nullptr);
-    if(bubbles)*bubbles=(foam?1.f-*foam:1.f)*air;
+    for(unsigned i=0;i<s.wakeCount;++i) {
+        if((s.flow.hulls&(1u<<i)) && s.wakes[i].wake.speed==0.f)continue;
+        addWake(s,s.wakes[i],x,z,wave,d,foam,guide,velocity,bubbles?&air:nullptr,s.flow.blend[i]);
+    }
+    if(s.flow.cells)addFlow(s,x,z,wave,d,foam,guide,bubbles?&air:nullptr,velocity);
 #endif
+    if(bubbles)*bubbles=(foam?1.f-*foam:1.f)*air;
 }
 __device__ __forceinline__ float3 displaced(const Surface& s,float x,float z) {
     float fade=1.f;
