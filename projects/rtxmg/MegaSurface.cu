@@ -1762,6 +1762,16 @@ void SurfaceRuntime::prepare(OptixDeviceContext context, unsigned maxSbt,
   const bool advancing = p.selection.bank >= 0 &&
       p.banks[p.selection.bank].poseGeneration != p.banks[p.active].poseGeneration;
   p.finishSelection(context, advancing);
+#ifdef _WIN32
+  // On WDDM a small back-bank build can otherwise stay batched until
+  // the next frame, even while the GPU is idle. Nudge submission once.
+  // The bank's done event still controls publication in update().
+  if (p.pending >= 0) {
+    const auto status = cudaStreamQuery(p.stream);
+    if (status != cudaErrorNotReady)
+      check(status);
+  }
+#endif
 }
 void SurfaceRuntime::rendered(cudaStream_t stream, bool auxiliary) {
   auto &p = *impl;

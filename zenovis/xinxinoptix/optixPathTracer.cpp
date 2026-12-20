@@ -2928,7 +2928,9 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     }
     state.params.needAOV = enable_output_aov;
     const auto& runtimeOptions=zeno::getSession().userData();
-    const unsigned int debugView=(defaultScene.clusterAsset || !defaultScene.waterSettings.empty() || !defaultScene.megaSurfaceSettings.empty())?
+    const bool hasMegaGeometry=defaultScene.clusterAsset || !defaultScene.waterSettings.empty() ||
+                               !defaultScene.megaSurfaceSettings.empty();
+    const unsigned int debugView=hasMegaGeometry?
         std::clamp(runtimeOptions.get2<int>("optix-clas-debug-view",0),0,7):0;
     // Denoising mixes cluster IDs, coverage and signed normal colors.
     if(debugView)denoise=false;
@@ -3428,7 +3430,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         }
         queuedViewportPick=true;
     }
-    if(interactive && defaultScene.clusterAsset && !denoise)
+    if(interactive && hasMegaGeometry && !denoise)
         queuedViewportReadback=output_buffer_o->enqueueHostReadback();
     if(renderStream) {
         // endPass reduces/readbacks the feedback on stream 0. It must not
@@ -3544,7 +3546,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
             // Native RR writes this buffer on stream 0 after the ray fence.
             // Queue its pinned copy before the next pose's CLAS/GAS work.
             // finishHostReadback still waits for the complete display image.
-            if(useDlss && interactive && defaultScene.clusterAsset)
+            if(useDlss && interactive && hasMegaGeometry)
                 queuedViewportReadback=output_buffer_o->enqueueHostReadback();
         }
     }
@@ -3556,7 +3558,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     if(profile)outputUnmapMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-unmapStart).count();
     double viewportReadbackMs=0;
     sutil::CUDAOutputBuffer<uchar4>::ReadbackWaitStats readbackStats{};
-    if(interactive && defaultScene.clusterAsset) {
+    if(queuedViewportReadback || (interactive && defaultScene.clusterAsset)) {
         zeno::cluster::TimelineRange readback("OptiX: display readback");
         const double readbackCpuStart=recordCamera?zeno::framecapture::threadMs():0.;
         const auto start=std::chrono::steady_clock::now();
