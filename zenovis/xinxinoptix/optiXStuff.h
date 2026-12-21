@@ -100,6 +100,7 @@ enum ShaderCompileFeature : unsigned int {
     ShaderFeatureWaterCaustics = 128u,
     ShaderFeatureSunReceiver = 256u,
     ShaderFeatureOpenOcean = 512u,
+    ShaderFeatureWaterReflection = 1024u,
     ShaderFeaturesAll = ShaderFeatureSharc | ShaderFeatureCaustics | ShaderFeatureLocalLights | ShaderFeatureHorizontalWater | ShaderFeatureWaterWake
 };
 ////these are all material independent stuffs;
@@ -758,6 +759,11 @@ inline bool createModule(
         compilerOptions.push_back(option);
         flat_macros += std::string(option) + "\n";
     }
+    if (features & ShaderFeatureWaterReflection) {
+        const char* option = "--define-macro=ZENO_WATER_REFLECTION=1";
+        compilerOptions.push_back(option);
+        flat_macros += std::string(option) + "\n";
+    }
     if (features & ShaderFeatureSunReceiver) {
         const char* option = "--define-macro=ZENO_SURFACE_SUN=1";
         compilerOptions.push_back(option);
@@ -1019,6 +1025,7 @@ struct cuTexture{
     uint32_t width, height;
     float average = 0.0f;
     float skySunRadius = 0.f;
+    float3 skyIrradiance{};
     float4 skyHighlight{}; // Texture-space direction and contrast of the dominant sky highlight.
 
     std::vector<float> cdf;
@@ -1478,6 +1485,7 @@ inline void calc_sky_cdf_map(cuTexture* tex, int nx, int ny, int nc, std::functi
     sky_avg = total_illum / ((float)nx * (float)ny) ;
     tex->skyHighlight = {};
     tex->skySunRadius = 0.f;
+    tex->skyIrradiance = {};
     if (sky_avg > 0.f && peak > 0.f) {
         // Same lat-long convention as ImportanceSampleEnv. Uniform or
         // overcast skies should not give water a preferred sun direction.
@@ -1500,7 +1508,13 @@ inline void calc_sky_cdf_map(cuTexture* tex, int nx, int ny, int nc, std::functi
                 for(int i=-span;i<=std::min(span,nx-1-span);++i) {
                     const auto offset=(size_t(y)*nx+(peakX+i+nx)%nx)*nc;
                     const auto lum=.2722287f*look(offset)+.6740818f*look(offset+1)+.0536895f*look(offset+2);
-                    if(lum>=.5f*peak)omega+=dx*dy*c;
+                    if(lum>=.5f*peak) {
+                        const double solidAngle=dx*dy*c;
+                        omega+=solidAngle;
+                        tex->skyIrradiance.x+=float(solidAngle*look(offset));
+                        tex->skyIrradiance.y+=float(solidAngle*look(offset+1));
+                        tex->skyIrradiance.z+=float(solidAngle*look(offset+2));
+                    }
                 }
             }
             tex->skySunRadius=float(std::sqrt(omega/pi));

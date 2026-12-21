@@ -24,6 +24,9 @@
 #ifdef ZENO_WATER_CAUSTICS
 #include "WaterCaustics.h"
 #endif
+#ifdef ZENO_WATER_REFLECTION
+#include "WaterReflection.h"
+#endif
 #include "MegaSurfaceGeometry.h"
 #include "ShadingNormal.h"
 
@@ -1644,6 +1647,36 @@ extern "C" __global__ void __closesthit__radiance()
             DirectLighting<true, evaluateFirst>(shadowPRD, shadingP, directRayDir, evalBxDF, &taskAux, oppositeOrigin);
         }
 
+#if defined(ZENO_WATER_REFLECTION) && _P_TYPE_ != 2
+        if(params.water.reflectionMask && prd->depth==0 && !mats.shadowReceiver && !mats.isHair &&
+           !mats.emissionOnly && !coming_out_from_sss && mats.specTrans<1.f) {
+            // The bounce is independent of direct sun visibility. In
+            // particular, a wall facing away from the sun can still receive it.
+            const float3 direct=shadowPRD.radiance;
+            float3 focused=make_float3(0.f);
+            auto remaining=params.water.reflectionMask;
+            while(remaining) {
+                const unsigned slot=__ffsll(remaining)-1;
+                remaining&=remaining-1;
+                waterReflection::Beam beam;
+                if(!waterReflection::sample(slot,frontPos,prd->geometryNormal,shadowPRD,beam))continue;
+                float pdf=0.f,reverse=0.f;
+                vec3 diffuse{},specular{},transmission{};
+                const auto bsdf=DisneyBSDF::EvaluateDisney3(vec3(1.f),mats,beam.wi,-ray_dir,T,B,N,
+                    prd->geometryNormal,mats.thin,false,pdf,reverse,dot(N,beam.wi),diffuse,specular,transmission);
+                focused+=beam.energy*bsdf;
+            }
+            shadowPRD.radiance=direct+focused;
+            // The caustic moves independently of the receiver's motion guide.
+            // Keep a small fraction in RR for edge stability. Preserve the full
+            // radiance above for path accumulation, captures and RR fallback.
+            if(params.water.reflectionLayer && !going_in_to_sss && prd->volume_depth==0 &&
+               prd->samplerPixel<params.width*params.height &&
+               params.sharc.pass!=static_cast<unsigned>(SharcPass::Update) && lengthSquared(focused)>0.f)
+                params.water.reflectionLayer[prd->samplerPixel]=
+                    zeno_water_device::packReflection(.86f*focused*CUR_TOTAL_TRANS);
+        }
+#endif
         if(mats.shadowReceiver && 0==prd->depth)
         {
             prd->origin = ray_orig;

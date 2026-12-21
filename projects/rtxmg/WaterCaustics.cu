@@ -3,6 +3,7 @@
 #include "WaterSampling.h"
 #include "../../zenovis/xinxinoptix/WaterCaustics.h"
 #include <stdexcept>
+#include <cuda_fp16.h>
 
 namespace zeno::water {
 namespace {
@@ -50,7 +51,8 @@ __device__ __forceinline__ void emit(const CausticMap& map,float2 uv,float4 wave
 
 // The forward pass amortizes a cubic query over all layers. Keep its
 // derivatives continuous through FFT texel boundaries before refraction.
-__device__ __forceinline__ float4 opticalWave(const Surface& s,float2 q,float variance) {
+template<bool Reflect=false>
+__device__ __forceinline__ float4 opticalWave(const Surface& s,float2 q,float variance,float* clear=nullptr) {
     Sample wave{};
     Horizontal d{};
     const unsigned count=s.resolution*s.resolution;
@@ -68,8 +70,39 @@ __device__ __forceinline__ float4 opticalWave(const Surface& s,float2 q,float va
         }
         u*=CascadeRatio;v*=CascadeRatio;
     }
-    applyBoundary(s,q.x,q.y,wave,chop?&d:nullptr);
-    if(s.shore.cells || s.wakeCount || s.flow.cells)addInteraction(s,q.x,q.y,wave,&d);
+    float rim=1.f;
+    applyBoundary(s,q.x,q.y,wave,chop?&d:nullptr,Reflect?&rim:nullptr);
+    if constexpr(Reflect) {
+        // Use the same rest coordinates, combined foam coverage and moving
+        // shoreline as the visible water. Only clear liquid focuses the light.
+        const float2 phase=make_float2(q.x-s.center[0],q.y-s.center[2])/s.period;
+        SlopeFilter guide{};
+        guide.pixelVariance=variance;
+        float foam=chop?foamMask(s,d,phase,rim,wave,&guide):0.f;
+        float air=0.f;
+        if(foam>0.f || s.shore.cells || s.wakeCount || s.flow.cells)
+            addInteraction(s,q.x,q.y,wave,&d,&foam,&guide,nullptr,&air);
+        *clear=__saturatef(1.f-foam-.5f*air);
+        const auto& shore=s.shore;
+        if(shore.contact) {
+            const float x=(q.x-shore.x)*shore.scale,z=(q.y-shore.z)*shore.scale;
+            if(x>=0.f && z>=0.f && x<shore.size-1 && z<shore.size-1) {
+                const unsigned i=unsigned(x),j=unsigned(z);
+                const auto* c=shore.contact+j*shore.size+i;
+                const auto* w=shore.cells+j*shore.size+i;
+                // WaterShore's incident gain bottoms out at 1 - .78 on
+                // exposed terrain. Fade the last part of the breaker band
+                // and exclude the solver's thin swash film, even on wet sand.
+                auto support=[&](unsigned k) {
+                    const float film=float((c[k].x>>16)&255u)*(1.f/255.f);
+                    return (1.f-film)*waterCaustics::ramp((w[k].y-.22f)/.08f);
+                };
+                const float a=x-i,b=z-j;
+                *clear*=(1.f-b)*((1.f-a)*support(0)+a*support(1))+
+                         b*((1.f-a)*support(shore.size)+a*support(shore.size+1));
+            }
+        }
+    } else if(s.shore.cells || s.wakeCount || s.flow.cells)addInteraction(s,q.x,q.y,wave,&d);
     if(chop)d.slopes(wave.dx,wave.dz);
     return make_float4(-wave.dx,1.f,-wave.dz,wave.height);
 }
@@ -133,6 +166,157 @@ __global__ void reduceCells(const uint2* src,uint2* dst,unsigned size) {
     using waterCaustics::unpack;
     dst[y*size+x]=pack((unpack(src[0])+unpack(src[1])+unpack(src[stride])+unpack(src[stride+1]))*.25f);
 }
+
+// Sample the same displaced optical surface used for refraction. Store the
+// reflected direction as horizontal displacement per unit vertical travel.
+__global__ void reflectedRays(const Surface* surface,ReflectionField f,ushort4* out) {
+    const unsigned x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=f.width || y>=f.height)return;
+    const auto& s=*surface;
+    const float2 p=f.origin+make_float2(float(x),float(y))*f.pitch;
+    const float radius=f.pitch;
+    const waterCaustics::WaveField field{s,radius*radius*.5f};
+    const float2 q=p+make_float2(s.center[0],s.center[2]);
+    float3 d=make_float3(0.f),n;
+    if(s.choppiness>0.f)field(q,d,n);
+    float clear=1.f;
+    const float4 a=opticalWave<true>(s,q-make_float2(d.x,d.z),field.variance,&clear);
+    n=normalize(make_float3(a.x,a.y,a.z));
+    const float ci=fminf(1.f,fmaxf(0.f,dot(f.light,n)));
+    const float3 r=2.f*ci*n-f.light;
+    const float inv=1.f/fmaxf(.10f,r.y);
+    const float b=1.f-ci;
+    const float fresnel=f.f0+(1.f-f.f0)*b*b*b*b*b;
+    const float weight=clear*field.coverage(q,radius)*ci*fresnel*waterCaustics::ramp((r.y-.04f)*8.f);
+    out[y*f.width+x]=make_ushort4(__half_as_ushort(__float2half(r.x*inv)),
+        __half_as_ushort(__float2half(r.z*inv)),__half_as_ushort(__float2half(a.w)),
+        __half_as_ushort(__float2half(weight)));
+}
+
+// A caustic is a many-to-one map. March through horizontal planes in
+// coordinates moving with the reflected ray of a level patch. This removes
+// most of the parallax between layers, even at low light elevations.
+// Deposit flux and its first moments. Two crossing beams add their energies
+// while their weighted direction supplies one visibility test per receiver.
+__device__ __forceinline__ void deposit(float4* dst,float4 moment,float w) {
+    atomicAdd(&dst->x,w*moment.x);
+    atomicAdd(&dst->y,w*moment.y);
+    atomicAdd(&dst->z,w*moment.z);
+    atomicAdd(&dst->w,w*moment.w);
+}
+
+// Keep the optical grid at full resolution. A flux pixel integrates four
+// source cells. Bilinear deposits conserve flux through pixel edges, while
+// the finer surface remains available for the receiver's differential solve.
+__global__ void accumulateReflections(ReflectionField f,float baseHeight,float4* plane) {
+    const unsigned x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=f.width || y>=f.height)return;
+    const ushort4 r=f.rays[y*f.width+x];
+    const float weight=.25f*__half2float(__ushort_as_half(r.w));
+    if(!(weight>0.f))return;
+    const float2 slope=make_float2(__half2float(__ushort_as_half(r.x)),__half2float(__ushort_as_half(r.y)));
+    const float elevation=__half2float(__ushort_as_half(r.z));
+    const float h=baseHeight+blockIdx.z*f.layerStep;
+    const float2 shear=make_float2(f.light.x,f.light.z)*(h/f.light.y);
+    const float2 p=(make_float2(x-.5f,y-.5f)+(slope*(h-elevation)+shear)/f.pitch)*.5f;
+    const unsigned width=f.width/2,height=f.height/2;
+    if(!(p.x>=0.f && p.y>=0.f && p.x<width-1 && p.y<height-1))return;
+    const unsigned i=unsigned(p.x),j=unsigned(p.y);
+    const float dx=p.x-i,dy=p.y-j;
+    float4* cell=plane+(blockIdx.z*height+j)*width+i;
+    const float4 flux=make_float4(slope.x,slope.y,elevation,1.f)*weight;
+    deposit(cell,flux,(1.f-dx)*(1.f-dy));
+    deposit(cell+1,flux,dx*(1.f-dy));
+    deposit(cell+width,flux,(1.f-dx)*dy);
+    deposit(cell+width+1,flux,dx*dy);
+}
+
+__global__ void storeReflections(ReflectionField f,float h,const float4* plane,ushort4* layer) {
+    const unsigned x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    const unsigned width=f.width/2,height=f.height/2;
+    if(x>=width || y>=height)return;
+    h+=blockIdx.z*f.layerStep;
+    const unsigned index=(blockIdx.z*height+y)*width+x;
+    const float4* cell=plane+index;
+    float4 value=*cell;
+    // Project the finite disk and the roughness lobe into this plane.
+    // The width along the projected light expands faster at grazing angles.
+    const float alpha=f.roughness*f.roughness;
+    const float var=.25f*f.angularRadius*f.angularRadius+2.f*alpha*alpha;
+    const float s=h/(2.f*f.pitch*f.light.y);
+    const float sigma2=var*s*s;
+    const float2 slope=make_float2(f.light.x,f.light.z)/f.light.y;
+    const float major=sigma2*(1.f+dot(slope,slope));
+    if(x && x+1<width && y && y+1<height) {
+        const int row=int(width);
+        // A normalized compact kernel preserves constant fields. Once a
+        // lobe is much broader than the grid, leave it to ordinary lighting.
+        const float wx=fminf(.32f,.055f+.45f*sigma2*(1.f+slope.x*slope.x));
+        const float wy=fminf(.32f,.055f+.45f*sigma2*(1.f+slope.y*slope.y));
+        const auto horizontal=[&](int i) {
+            return (1.f-2.f*wx)*cell[i]+wx*(cell[i-1]+cell[i+1]);
+        };
+        value=(1.f-2.f*wy)*horizontal(0)+wy*(horizontal(-row)+horizontal(row));
+    }
+    value*=1.f/(1.f+.13f*major);
+    layer[index]=make_ushort4(__half_as_ushort(__float2half(value.x)),
+        __half_as_ushort(__float2half(value.y)),__half_as_ushort(__float2half(value.z)),
+        __half_as_ushort(__float2half(value.w)));
+}
+}
+
+// The frame buffer and displayed linear result are bottom-up. RR depth is
+// top-down. Reconstruct at unjittered pixel centers on the same depth sheet.
+static __global__ void resolveReflections(const uchar4* layer,const float* depth,float3* output,
+                                          unsigned width,unsigned height,float2 jitter) {
+    const unsigned x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=width || y>=height)return;
+    const int i=int(y*width+x);
+    const int sx=jitter.x>0.f?-1:1,sy=jitter.y>0.f?-1:1;
+    const int dx=x+sx<width?sx:0;
+    const int dy=y+sy<height?sy*int(width):0;
+    const uchar4 a=layer[i],b=layer[i+dx],c=layer[i+dy],d=layer[i+dx+dy];
+    if(!(a.w|b.w|c.w|d.w))return;
+    const int j=int((height-1-y)*width+x);
+    const float z=depth[j];
+    const float limit=fmaxf(.0001f,.005f*z);
+    const auto tap=[&](int k){return fabsf(depth[k]-z)<limit?1.f:0.f;};
+    const float u=fabsf(jitter.x),v=fabsf(jitter.y);
+    const float wa=(1.f-u)*(1.f-v),wb=u*(1.f-v)*tap(j+dx);
+    const float wc=(1.f-u)*v*tap(j-dy),wd=u*v*tap(j+dx-dy);
+    const float3 light=unpackReflection(a)*wa+unpackReflection(b)*wb+
+                       unpackReflection(c)*wc+unpackReflection(d)*wd;
+    output[i]+=light/(wa+wb+wc+wd);
+}
+void compositeReflections(const uchar4* layer,const float* depth,float3* output,
+                          unsigned width,unsigned height,float2 jitter) {
+    const dim3 grid((width+31)/32,(height+7)/8);
+    resolveReflections<<<grid,dim3(32,8)>>>(layer,depth,output,width,height,jitter);
+    const auto error=cudaGetLastError();
+    if(error!=cudaSuccess)throw std::runtime_error(std::string("Water reconstruction: ")+cudaGetErrorString(error));
+}
+
+void buildReflectionField(const zeno_water_device::Surface* surface,zeno_water_device::ReflectionField field,ushort4* out,float* scratch) {
+    const dim3 grid((field.width+15)/16,(field.height+15)/16);
+    const dim3 block(16,16);
+    const unsigned cells=field.width*field.height;
+    auto plane=reinterpret_cast<float4*>(scratch);
+    auto check=[](cudaError_t error) {
+        if(error!=cudaSuccess)throw std::runtime_error(std::string("Water reflection: ")+cudaGetErrorString(error));
+    };
+    reflectedRays<<<grid,block>>>(surface,field,out);
+    check(cudaGetLastError());
+    // Four quarter-sized planes fit in the existing refraction scratch.
+    const unsigned pixels=cells/4;
+    for(unsigned layer=0;layer<field.layers;layer+=4) {
+        const unsigned count=std::min(4u,field.layers-layer);
+        const float height=layer*field.layerStep;
+        check(cudaMemsetAsync(plane,0,count*pixels*sizeof(float4),0));
+        const dim3 source(grid.x,grid.y,count),target((grid.x+1)/2,(grid.y+1)/2,count);
+        accumulateReflections<<<source,block>>>(field,height,plane);
+        storeReflections<<<target,block>>>(field,height,plane,out+cells+layer*pixels);
+        check(cudaGetLastError());
+    }
 }
 
 void projectCaustics(const zeno_water_device::Surface* surface,zeno_water_device::CausticMap map,

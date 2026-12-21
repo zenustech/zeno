@@ -105,17 +105,55 @@ struct SunInterface {
     float cosAngle, eta, maxDepth;
     unsigned ellipse;
 };
+// Slice zero holds the optical surface. The remaining planes accumulate
+// reflected flux and its first moments along the flat-water ray direction.
+constexpr unsigned ReflectionResolution = 448;
+constexpr unsigned ReflectionLayers = 20;
+struct ReflectionField {
+    const ushort4* rays;
+    unsigned width, height, layers;
+    float2 origin; // first cell center, relative to the surface center
+    float pitch, layerStep, flatFlux;
+    float3 light;
+    float f0, roughness;
+    float4 x, y, z; // world to pool, relative to the rest-plane center
+    float3 irradiance;
+    float range, scale, angularRadius;
+    unsigned movingWindow;
+    unsigned texels() const { return width*height+(width*height/4)*layers; }
+};
 struct Launch {
     const Surface* surfaces;
     const Patch* patches;
     unsigned int surfaceCount, patchCount;
     CausticMap caustics;
     SunInterface interfaceSun;
+    ReflectionField reflection;
 };
 struct SceneLaunch {
     const Launch* objects;
     unsigned int objectCount;
     HitMask* hits;
-    unsigned long long sunMask;
+    unsigned long long sunMask, reflectionMask;
+    // Native single-sample RR can reuse the display target until conversion.
+    uchar4* reflectionLayer;
 };
+#if defined(__CUDACC__)
+// RGBE keeps the analytic lighting in scene-linear units, before exposure.
+// Reserve zero for misses. One pixel fits the existing display scratch slot.
+__device__ __forceinline__ uchar4 packReflection(float3 rgb) {
+    const float peak=fmaxf(rgb.x,fmaxf(rgb.y,rgb.z));
+    if(!(peak>1.e-8f && peak<1.e30f))return {};
+    const unsigned exponent=__float_as_uint(peak)>>23;
+    const float scale=127.f*__uint_as_float((254u-exponent)<<23);
+    return {static_cast<unsigned char>(fmaxf(0.f,rgb.x)*scale+.5f),
+            static_cast<unsigned char>(fmaxf(0.f,rgb.y)*scale+.5f),
+            static_cast<unsigned char>(fmaxf(0.f,rgb.z)*scale+.5f),
+            static_cast<unsigned char>(exponent)};
+}
+__device__ __forceinline__ float3 unpackReflection(uchar4 p) {
+    const float scale=__uint_as_float(unsigned(p.w)<<23)*(1.f/127.f);
+    return {p.x*scale,p.y*scale,p.z*scale};
+}
+#endif
 }

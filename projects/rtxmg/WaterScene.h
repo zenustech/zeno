@@ -7,6 +7,9 @@ namespace zeno::water {
 struct CausticSource {
     float3 sun{};
     float ior=0,spacing=0,focusDepth=0,cosAngle=1,fadeDepth=0;
+    float reflectStrength=0,reflectDistance=0,reflectSpacing=0,roughness=0;
+    float3 irradiance{};
+    float angularRadius=0;
 };
 struct SceneSurface {
     std::string key;
@@ -14,6 +17,9 @@ struct SceneSurface {
     bool visible=true;
     CausticSource caustics{};
 };
+// Resolve the current frame's reflected illumination after native RR.
+void compositeReflections(const uchar4* layer,const float* depth,float3* output,
+                          unsigned width,unsigned height,float2 jitter);
 struct PublishedSurface {
     std::string key;
     OptixTraversableHandle handle=0;

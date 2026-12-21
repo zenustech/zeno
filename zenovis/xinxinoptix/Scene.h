@@ -294,16 +294,22 @@ public:
             if(found!=waterProjections.end() && placements.size()==1) {
                 auto& optics=input.caustics;
                 optics=found->second;
-                if(optics.sun.x==0.f && optics.sun.y==0.f && optics.sun.z==0.f) {
-                    const auto& keyLight=params.waveLight;
-                    if(keyLight.w<=0.f) { optics={}; continue; }
-                    optics.sun=make_float3(keyLight.x,keyLight.y,keyLight.z);
-                    if(params.lightSelection.pmf(LightSelection::Group::Distant)==0.f) {
-                        auto rotate=[&](const float4& r){return r.x*keyLight.x+r.y*keyLight.y+r.z*keyLight.z;};
-                        const auto& r=params.sky_onitator;
-                        optics.sun=make_float3(rotate(r[0]),rotate(r[1]),rotate(r[2]));
-                    }
+                const auto& key=params.waveLight;
+                float3 light=make_float3(key.x,key.y,key.z);
+                if(params.lightSelection.pmf(LightSelection::Group::Distant)==0.f) {
+                    auto rotate=[&](const float4& r){return r.x*key.x+r.y*key.y+r.z*key.z;};
+                    const auto& r=params.sky_onitator;
+                    light=make_float3(rotate(r[0]),rotate(r[1]),rotate(r[2]));
                 }
+                if(optics.sun.x==0.f && optics.sun.y==0.f && optics.sun.z==0.f) {
+                    if(key.w<=0.f) { optics={}; continue; }
+                    optics.sun=light;
+                }
+                // A direction override selects the light. It cannot light a dark scene.
+                if(key.w>0.f && dot(optics.sun,light)>=optics.cosAngle) {
+                    optics.irradiance=params.waveIrradiance*key.w;
+                    optics.angularRadius=params.waveRadius;
+                } else optics.reflectStrength=0.f;
             }
         }
         if(!water)water=std::make_unique<zeno::water::SceneRuntime>();

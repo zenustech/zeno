@@ -394,6 +394,8 @@ static void finalizeLightSelectionWeights(PathTracerState& state)
     // The path tracer still samples and shadows all lights normally.
     state.params.waveLight = {};
     state.params.skySunRadius = 0.f;
+    state.params.waveIrradiance = {};
+    state.params.waveRadius = 0.f;
     if (distant) {
         float best = 0.f;
         for (const auto& light : dlights.list) {
@@ -404,6 +406,9 @@ static void finalizeLightSelectionWeights(PathTracerState& state)
             if (power > best && length2 > 0.f) {
                 const float inv = 1.f / std::sqrt(length2);
                 state.params.waveLight = make_float4(d[0]*inv, d[1]*inv, d[2]*inv, 1.f);
+                state.params.waveIrradiance = make_float3(c[0],c[1],c[2])*light.intensity;
+                const float extent=light.angle/180.f;
+                state.params.waveRadius=1.41421356f*extent*extent;
                 best = power;
             }
         }
@@ -412,6 +417,8 @@ static void finalizeLightSelectionWeights(PathTracerState& state)
                state.params.sky_texture == OptixUtil::sky_tex_ptr->texture) {
         state.params.waveLight = OptixUtil::sky_tex_ptr->skyHighlight;
         state.params.skySunRadius = OptixUtil::sky_tex_ptr->skySunRadius;
+        state.params.waveRadius = state.params.skySunRadius;
+        state.params.waveIrradiance = OptixUtil::sky_tex_ptr->skyIrradiance * state.params.sky_strength;
     }
     state.lightSelectionDirty = false;
 
@@ -906,9 +913,16 @@ static void createSBT( PathTracerState& state, bool raygen=false)
                         config.at("spacing").get<float>(), config.at("focusDepth").get<float>(),
                         config.at("fadeDepth").get<float>()
                     };
-                    if (rec.data.waterOptics.strength>0.f) {
+                    const float reflection=config.value("reflectionStrength",0.f);
+                    if (rec.data.waterOptics.strength>0.f || reflection>0.f) {
                         const auto& w=rec.data.waterOptics;
-                        defaultScene.waterProjections[j]={w.sun,config.value("ior",1.333f),w.spacing,w.focusDepth,w.cosAngle,w.fadeDepth};
+                        auto& projection=defaultScene.waterProjections[j];
+                        projection={w.sun,config.value("ior",1.333f),w.spacing,w.focusDepth,w.cosAngle,
+                                    w.strength>0.f?w.fadeDepth:0.f};
+                        projection.reflectStrength=reflection;
+                        projection.reflectDistance=config.value("reflectionDistance",3.2f);
+                        projection.reflectSpacing=config.value("reflectionSpacing",.025f);
+                        projection.roughness=config.value("reflectionRoughness",.02f);
                     }
                 } else {
                     rec.data.waterOptics = {};
@@ -1964,7 +1978,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             return shader && shader->filename == "Light.cu";
         });
     selectedShaderFeatures.clear();
-    bool waterSun=false;
+    bool waterSun=false, waterReflection=false;
     for (const auto& shader : shaders) {
         if (!shader) continue;
         auto& features = selectedShaderFeatures[ShaderCoreBaseKey{shader->filename, shader->mark, shader->megaGeometry}];
@@ -1980,6 +1994,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             if (shader->megaGeometry == MegaGeometryKind::Water && parameters.contains("waterCaustics")) {
                 features |= OptixUtil::ShaderFeatureWaterCaustics;
                 waterSun=true;
+                waterReflection|=parameters.at("waterCaustics").value("reflectionStrength",0.f)>0.f;
             }
         }
     }
@@ -1987,7 +2002,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     // visibility path. Keep its macro in the shader key for material swaps.
     if(waterSun)for(auto& [key,features]:selectedShaderFeatures)
         if(std::get<0>(key)=="DeflMatShader.cu" && std::get<2>(key)!=MegaGeometryKind::Water)
-            features|=OptixUtil::ShaderFeatureSunReceiver;
+            features|=OptixUtil::ShaderFeatureSunReceiver |
+                      (waterReflection ? OptixUtil::ShaderFeatureWaterReflection : 0u);
 
     timer.tick();
     OptixUtil::resetPipelineProgramGroupsDirty(refresh);
@@ -3412,6 +3428,11 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     // keep bounded history while the demand loader processes requests.
     const bool textureProbe=materials&&!interactive&&!materials->settled();
     const int passSamples=textureProbe?1:samples;
+    // The display target is unused until RR completes. Keep multiframe
+    // accumulation, upscaling and debug paths on the regular reconstruction.
+    state.params.water.reflectionLayer=useDlss && !upscaleDlss && !debugView && !textureProbe &&
+        passSamples==1 && state.params.water.reflectionMask
+        ? result_buffer_data : nullptr;
     const auto submitStart=std::chrono::steady_clock::now();
     if(materials) {
         if(!interactive)materials->wait();
@@ -3560,6 +3581,9 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
                 defaultScene.water->stabilizeOcean(rr.surfaceHits,rr.motion,rr.color,
                     reinterpret_cast<float3*>(state.denoised_buffer.handle),w,h,rr.frameIndex,oceanImage);
             }
+            if (state.params.water.reflectionLayer)
+                zeno::water::compositeReflections(state.params.water.reflectionLayer,rr.depth,
+                    reinterpret_cast<float3*>(state.denoised_buffer.handle),w,h,rr.jitter);
             defaultScene.dlssMotion.commit();
             if(defaultScene.megaSurfaces)defaultScene.megaSurfaces->commitMotion();
             if(defaultScene.water)defaultScene.water->commitMotion();

@@ -261,6 +261,8 @@ struct Params
 
     SharcLaunchParameters sharc;
     float skySunRadius;
+    float3 waveIrradiance;
+    float waveRadius;
     float4 waveLight; // Distant light in world space or sky highlight before HDR rotation.
 };
 

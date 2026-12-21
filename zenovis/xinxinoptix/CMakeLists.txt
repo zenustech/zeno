@@ -363,6 +363,7 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@StructuredTriangle.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@WaterGeometry.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@WaterCaustics.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@WaterReflection.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@MegaSurfaceGeometry.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@SurfaceMotion.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@ClusterDevice.h

@@ -200,6 +200,10 @@ protected:
                 {"cosAngle", std::cos(parameter("causticLightAngle", 2.f, .05f, 30.f) * .01745329252f)},
                 {"strength", parameter("causticStrength", 1.f, 0.f, 4.f)},
                 {"spacing", parameter("causticSpacing", .1f, .005f, 5.f)},
+                {"reflectionStrength", parameter("reflectionCausticStrength", 0.f, 0.f, 8.f)},
+                {"reflectionDistance", parameter("reflectionCausticDistance", 3.2f, 0.f, 100.f)},
+                {"reflectionSpacing", parameter("reflectionCausticSpacing", .025f, .005f, 1.f)},
+                {"reflectionRoughness", has_input<ShaderObject>("roughness") ? .02f : parameter("roughness", .02f, 0.f, 1.f)},
                 {"focusDepth", parameter("focusDepth", 4.f, .05f, 100.f)},
                 {"fadeDepth", parameter("fadeDepth", 22.f, .1f, 1000.f)}
             };
@@ -256,6 +260,9 @@ ZENDEFNODE(ShaderWater, {
         {"float", "causticLightAngle", "2", "Half-angle in degrees for matching light samples to the caustic light direction. Does not change light size."},
         {"float", "causticStrength", "1", "Set to zero to disable underwater focusing."},
         {"float", "causticSpacing", "0.1", "Minimum optical filter radius in water units."},
+        {"float", "reflectionCausticStrength", "0", "Strength of focused light reflected onto nearby surfaces above water. Zero disables reflected caustics."},
+        {"float", "reflectionCausticDistance", "3.2", "Maximum reflected light travel in water units."},
+        {"float", "reflectionCausticSpacing", "0.025", "Target spacing of reflected light samples in water units. Large surfaces use a bounded region around the camera."},
         {"float", "focusDepth", "4", "Maximum depth for focusing in water units."},
         {"float", "fadeDepth", "22", "Depth where caustics fully fade out."},
     },

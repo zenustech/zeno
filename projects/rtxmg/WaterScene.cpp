@@ -10,9 +10,81 @@
 
 namespace zeno::water {
 void projectCaustics(const zeno_water_device::Surface*,zeno_water_device::CausticMap,float,float*,uint2*);
+void buildReflectionField(const zeno_water_device::Surface*,zeno_water_device::ReflectionField,ushort4*,float*);
 namespace {
 void check(cudaError_t error){if(error)throw std::runtime_error(std::string("Water scene CUDA: ")+cudaGetErrorString(error));}
 using zeno_water_device::CausticMap;
+using zeno_water_device::ReflectionField;
+ReflectionField reflectionField(const SceneSurface& input,const View& view) {
+    const auto& s=input.settings;
+    const auto& o=input.caustics;
+    if(!input.visible || !s.instanceTransforms.empty() || o.reflectStrength<=0.f ||
+       o.reflectDistance<=0.f || o.reflectSpacing<=0.f || o.ior<=1.f || o.roughness>=.5f ||
+       (s.amplitude==0.f && s.shore.file.empty() && s.wakes.empty()))return {};
+    const auto inv=mega::inverse(mega::compose(s.poolToWorld,s.objectToGeometry));
+    ReflectionField f{};
+    auto row=[&](int i){return float4{inv[4*i],inv[4*i+1],inv[4*i+2],inv[4*i+3]-s.center[i]};};
+    f.x=row(0);f.y=row(1);f.z=row(2);
+    auto inner=[](float4 a,float4 b){return a.x*b.x+a.y*b.y+a.z*b.z;};
+    // The inverse solve assumes a common unit of length on all axes.
+    const float l2=inner(f.y,f.y),tol=l2*.0001f;
+    if(!(l2>0.f) || std::abs(inner(f.x,f.x)-l2)>tol || std::abs(inner(f.z,f.z)-l2)>tol ||
+       std::abs(inner(f.x,f.y))>tol || std::abs(inner(f.x,f.z))>tol || std::abs(inner(f.y,f.z))>tol)return {};
+    f.scale=std::sqrt(l2);
+    auto axis=[&](float4 r){return (r.x*o.sun.x+r.y*o.sun.y+r.z*o.sun.z)/f.scale;};
+    f.light={axis(f.x),axis(f.y),axis(f.z)};
+    if(!(f.light.y>.02f))return {};
+    // Use a world-locked grid. Small pools keep a fixed footprint. Large
+    // bodies follow the camera in whole blocks so motion cannot slide the FFT.
+    constexpr unsigned limit=zeno_water_device::ReflectionResolution;
+    const auto eye=mega::point(inv,view.eye);
+    const float distance=std::max(0.f,std::abs(eye[1]-s.center[1])-o.reflectDistance);
+    const float pixel=distance/std::max(view.projection,1.f);
+    const float pitch=std::max(o.reflectSpacing,2.f*pixel);
+    const float footprint=std::max(s.size[0],s.size[1]);
+    f.movingWindow=s.infinite || footprint>1.5f*limit*o.reflectSpacing;
+    // Quantize distant resolution in powers of two and stop at the optical
+    // support of this reflection. Never allocate a horizon-sized light field.
+    if(pitch>=.45f)return {};
+    f.pitch=o.reflectSpacing*std::exp2(std::floor(std::log2(pitch/o.reflectSpacing)));
+    if(!f.movingWindow)f.pitch=std::max(f.pitch,footprint/limit);
+    auto dim=[&](float width) {
+        if(f.movingWindow)return limit;
+        return 2u*unsigned(std::clamp(std::ceil(.5f*width/f.pitch),8.f,.5f*limit));
+    };
+    f.width=dim(s.size[0]);f.height=dim(s.size[1]);
+    auto first=[&](unsigned axis,unsigned count) {
+        float center=0.f;
+        if(f.movingWindow) {
+            const auto& v=view.front;
+            const auto row=axis*4;
+            const float dir=(inv[row]*v[0]+inv[row+1]*v[1]+inv[row+2]*v[2])/f.scale;
+            const float stride=8.f*f.pitch;
+            const float ahead=.21f*count*f.pitch*dir;
+            center=stride*std::round((eye[axis]-s.center[axis]+ahead)/stride);
+        }
+        return center-.5f*(count-1)*f.pitch;
+    };
+    f.origin={first(0,f.width),first(2,f.height)};
+    // In sheared coordinates only the slope residual moves with height.
+    const float top=o.reflectDistance*std::min(1.f,f.light.y+.28f);
+    f.layers=unsigned(std::clamp(std::ceil(top/(5.f*f.pitch))+1.f,5.f,
+                                 float(zeno_water_device::ReflectionLayers)));
+    f.layerStep=top/(f.layers-1);
+    const float fresnel=(o.ior-1.f)/(o.ior+1.f);
+    f.f0=fresnel*fresnel;f.roughness=o.roughness;
+    const float b=1.f-std::min(f.light.y,1.f);
+    f.flatFlux=f.light.y*(f.f0+(1.f-f.f0)*b*b*b*b*b);
+    f.range=o.reflectDistance;f.angularRadius=o.angularRadius;
+    f.irradiance={o.irradiance.x*o.reflectStrength,o.irradiance.y*o.reflectStrength,o.irradiance.z*o.reflectStrength};
+    return f;
+}
+bool sameField(const ReflectionField& a,const ReflectionField& b) {
+    return a.width==b.width && a.height==b.height && a.layers==b.layers && a.pitch==b.pitch &&
+           a.origin.x==b.origin.x && a.origin.y==b.origin.y && a.layerStep==b.layerStep &&
+           a.angularRadius==b.angularRadius && a.roughness==b.roughness &&
+           a.light.x==b.light.x && a.light.y==b.light.y && a.light.z==b.light.z && a.f0==b.f0;
+}
 using zeno_water_device::CausticSize;
 constexpr size_t ScratchBytes=sizeof(float4)*CausticSize*CausticSize;
 constexpr size_t mapBytes() {
@@ -31,13 +103,14 @@ bool sameMap(const CausticMap& a,const CausticMap& b) {
 bool equal(const zeno_water_device::Launch& a,const zeno_water_device::Launch& b) {
     return a.surfaces==b.surfaces && a.patches==b.patches && a.surfaceCount==b.surfaceCount &&
            a.patchCount==b.patchCount && sameMap(a.caustics,b.caustics) &&
+           std::memcmp(&a.reflection,&b.reflection,sizeof(a.reflection))==0 &&
            std::memcmp(&a.interfaceSun,&b.interfaceSun,sizeof(a.interfaceSun))==0;
 }
 
 zeno_water_device::SunInterface sunInterface(const SceneSurface& input) {
     const auto& s=input.settings;
     const auto& o=input.caustics;
-    if(!input.visible || o.ior<=1.f || !s.instanceTransforms.empty())return {};
+    if(!input.visible || o.fadeDepth<=0.f || o.ior<=1.f || !s.instanceTransforms.empty())return {};
     const auto inv=mega::inverse(mega::compose(s.poolToWorld,s.objectToGeometry));
     const float len=std::hypot(inv[4],inv[5],inv[6]);
     if(!(len>0.f) || !(inv[4]*o.sun.x+inv[5]*o.sun.y+inv[6]*o.sun.z>.02f*len))return {};
@@ -54,7 +127,7 @@ zeno_water_device::SunInterface sunInterface(const SceneSurface& input) {
 CausticMap projection(const SceneSurface& input,const View& view) {
     const auto& optics=input.caustics;
     const auto& s=input.settings;
-    if(!input.visible || optics.ior<=1.f || !s.instanceTransforms.empty() ||
+    if(!input.visible || optics.fadeDepth<=0.f || optics.ior<=1.f || !s.instanceTransforms.empty() ||
        (s.amplitude==0.f && s.shore.file.empty() && s.wakes.empty()))return {};
     const auto inv=mega::inverse(mega::compose(s.poolToWorld,s.objectToGeometry));
     auto rotate=[&](int i){return inv[i]*optics.sun.x+inv[i+1]*optics.sun.y+inv[i+2]*optics.sun.z;};
@@ -86,10 +159,12 @@ struct SceneRuntime::Impl {
         bool visible=false;
         uint64_t nativeVersion=0,version=0,nativeContentVersion=0,contentVersion=0;
         CausticMap map{};
+        ReflectionField reflection{};
+        ushort4* rays=nullptr;
         zeno_water_device::SunInterface interfaceSun{};
         uint2* texels=nullptr;
         float spacing=0;
-        ~Source(){if(texels)cudaFreeAsync(texels,0);}
+        ~Source(){if(rays)cudaFreeAsync(rays,0);if(texels)cudaFreeAsync(texels,0);}
     };
     float* scratch=nullptr;
     std::map<std::string,Source> sources;
@@ -111,7 +186,7 @@ struct SceneRuntime::Impl {
     HitMask *deviceHits=nullptr,*hostHits=nullptr;
     cudaEvent_t hitsReady{};
     bool collecting=false,reading=false;
-    uint64_t slots=0,nextVersion=0,nextContentVersion=0,sunMask=0;
+    uint64_t slots=0,nextVersion=0,nextContentVersion=0,sunMask=0,reflectionMask=0;
     Statistics stats;
     uint64_t stabilizedOceans=0,choppyOceans=0;
     WaterReconstruction reconstruction;
@@ -190,7 +265,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
     p.stabilizedOceans=0;
     p.choppyOceans=0;
     Statistics total{};total.minDepth=~0u;total.reusedTopology=true;
-    unsigned maps=0;
+    unsigned maps=0,fields=0;
     for(const auto& input:surfaces) {
         auto inserted=p.sources.try_emplace(input.key);auto& source=inserted.first->second;
         if(inserted.second){source.slot=p.allocateSlot();source.version=++p.nextVersion;changed=true;}
@@ -244,13 +319,39 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
             if(source.texels){check(cudaFreeAsync(source.texels,0));source.texels=nullptr;}
         }
         source.map=map;
+        auto field=reflectionField(input,view);
+        if(field.width && source.runtime->handle() && fields<MapLimit) {
+            ++fields;
+            // Reflection and refraction enqueue sequentially on the same
+            // stream. One floating point plane is shared by every surface.
+            static_assert(zeno_water_device::ReflectionResolution<=CausticSize);
+            if(!p.scratch)check(cudaMallocAsync(reinterpret_cast<void**>(&p.scratch),ScratchBytes,0));
+            const auto count=field.texels();
+            const auto bytes=sizeof(ushort4)*count;
+            if(source.rays && count!=source.reflection.texels()) {
+                check(cudaFreeAsync(source.rays,0));source.rays=nullptr;
+            }
+            if(!source.rays)check(cudaMallocAsync(reinterpret_cast<void**>(&source.rays),bytes,0));
+            field.rays=source.rays;
+            // Radiometry and receiver distance are uniforms. Only changes to
+            // the wave field, grid or local light direction require a new pass.
+            if(contentChanged || !sameField(field,source.reflection)) {
+                buildReflectionField(source.runtime->launch().surfaces,field,source.rays,p.scratch);
+                source.runtime->rendered(0,true);
+            }
+            total.bytes+=bytes;
+        } else {
+            field={};
+            if(source.rays){check(cudaFreeAsync(source.rays,0));source.rays=nullptr;}
+        }
+        source.reflection=field;
     }
-    if(!maps && p.scratch){check(cudaFreeAsync(p.scratch,0));p.scratch=nullptr;}
+    if(!maps && !fields && p.scratch){check(cudaFreeAsync(p.scratch,0));p.scratch=nullptr;}
     if(p.scratch)total.bytes+=ScratchBytes;
     if(!p.stabilizedOceans)p.reconstruction.clearGrid();
     if(!p.choppyOceans)p.reconstruction.clearHistory();
     std::vector<zeno_water_device::Launch> directory;
-    p.sunMask=0;
+    p.sunMask=p.reflectionMask=0;
     p.published.clear();p.published.reserve(p.sources.size());
     for(const auto& [key,source]:p.sources) {
         if(directory.size()<=source.slot)directory.resize(source.slot+1);
@@ -259,6 +360,8 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
             directory[source.slot]=source.runtime->launch();
             directory[source.slot].caustics=source.map;
             directory[source.slot].interfaceSun=source.interfaceSun;
+            directory[source.slot].reflection=source.reflection;
+            if(source.reflection.rays)p.reflectionMask|=1ull<<source.slot;
             if(source.interfaceSun.eta>0.f)p.sunMask|=1ull<<source.slot;
         }
         p.published.push_back({key,handle,source.version,source.contentVersion});
@@ -287,7 +390,7 @@ void SceneRuntime::rendered(cudaStream_t stream,bool auxiliary) {
     for(auto& [_,source]:impl->sources)if(source.visible && source.runtime)source.runtime->rendered(stream,auxiliary);
 }
 zeno_water_device::SceneLaunch SceneRuntime::launch() const {
-    return {impl->deviceDirectory,unsigned(impl->directory.size()),impl->collecting?impl->deviceHits:nullptr,impl->sunMask};
+    return {impl->deviceDirectory,unsigned(impl->directory.size()),impl->collecting?impl->deviceHits:nullptr,impl->sunMask,impl->reflectionMask,nullptr};
 }
 void SceneRuntime::resolveMotion(const SurfaceMotionInput& input) {
     std::array<Runtime*, zeno_water_device::MaxSceneSurfaces> sources;

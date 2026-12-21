@@ -487,6 +487,7 @@ extern "C" __global__ void __raygen__rg()
 #if DENOISE
         if constexpr (useDlss) {
             rrBeginPrimary(image_index, dlss_index);
+            if(params.water.reflectionLayer)params.water.reflectionLayer[image_index]={};
         }
 #endif
         // Primary Ray
@@ -584,6 +585,10 @@ extern "C" __global__ void __raygen__rg()
                 homoVolumeLight(prd, prd._tmax_, ray_origin, ray_direction, vol_lighting, vol_attenuation);
                 result += vol_lighting * _attenuation;
 
+#if DLSS_RAYGEN && !SHARC_UPDATE_PASS
+                // With intervening media keep the fully attenuated ray in RR.
+                if(params.water.reflectionLayer && prd.depth<=1)params.water.reflectionLayer[image_index]={};
+#endif
                 _attenuation *= vol_attenuation;
                 prd.attenuation *= vol_attenuation;
             }
@@ -707,7 +712,11 @@ extern "C" __global__ void __raygen__rg()
         // this frame's spp, never the progressive image from earlier frames.
         const float4 prev = params.dlss.sampleIndex ? params.dlss.color[dlss_index] : make_float4(0.f);
         const float a=1.f/float(params.dlss.sampleIndex+1);
-        params.dlss.color[dlss_index] = make_float4(lerp(make_float3(prev),accum_color,a),1.f);
+        float3 input=accum_color;
+        if(params.water.reflectionLayer)
+            input=fmaxf(input-zeno_water_device::unpackReflection(params.water.reflectionLayer[image_index]),
+                        make_float3(0.f));
+        params.dlss.color[dlss_index] = make_float4(lerp(make_float3(prev),input,a),1.f);
     }
 #endif
     if (need_manual_exposure) {
