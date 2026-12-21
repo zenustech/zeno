@@ -92,7 +92,7 @@ struct MeshGPU {
   Buffer frames, faces, minimumRates, patches, nodes, indices, materials;
   StencilGPU quadrangulation, refinement;
   DeferredStencils deferred;
-  bool linear = false, haveMaterials = false;
+  bool linear = false, haveMaterials = false, opaqueShadows = false;
   std::vector<Material> materialSource;
   MeshGPU(std::shared_ptr<const MeshSource> source, bool subd,
           cudaStream_t stream)
@@ -1422,7 +1422,8 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
                          ptr<unsigned>(m.rates.p),
                          ptr<Material>(mesh.materials.p), count,
                          unsigned(mesh.mesh->materialTable.size()),
-                         unsigned(settings.sourceMaterials)});
+                         unsigned(settings.sourceMaterials),
+                         unsigned(settings.sourceMaterials && mesh.opaqueShadows)});
   }
   b.tessellateEnd.record(p.stream);
   if (gridTotals.clusters) {
@@ -1689,6 +1690,8 @@ bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
       continue;
     if (settings.sourceMaterials && !mesh.haveMaterials) {
       mesh.materialSource = p.textures.load(mesh.mesh->materialTable);
+      mesh.opaqueShadows = !mesh.materialSource.empty() &&
+          std::all_of(mesh.materialSource.begin(), mesh.materialSource.end(), castsOpaqueShadow);
       mesh.materials.upload(mesh.materialSource, p.stream);
       mesh.haveMaterials = true;
     }

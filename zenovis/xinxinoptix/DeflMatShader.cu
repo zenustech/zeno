@@ -182,6 +182,13 @@ __forceinline__ __device__ void evaluateShadowCutout()
 
     auto prd = getPRD<ShadowPRD>();
     prd->radiance = make_float3(0,0,0);
+#if defined(ZENO_MEGA_SURFACE_ONLY)
+    if (params.megaSurfaces.opaqueShadows) {
+        prd->attanuation = {};
+        stopShadowIntersection<ClosestHit>(prd);
+        return;
+    }
+#endif
     if (indexedClusterHit()) {
         if(params.cluster_materials.materials) {
             const float footprint=prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread;

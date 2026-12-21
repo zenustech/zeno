@@ -68,10 +68,10 @@ struct Object {
   const Face *faces;
   const unsigned *rates;
   const Material *materials;
-  unsigned clusterCount, materialCount, sourceMaterials;
+  unsigned clusterCount, materialCount, sourceMaterials, opaqueShadows;
 };
 struct Launch {
   const Object *objects;
-  unsigned count;
+  unsigned count, opaqueShadows;
 };
 } // namespace zeno_mega_surface

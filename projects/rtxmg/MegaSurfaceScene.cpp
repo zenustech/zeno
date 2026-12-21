@@ -22,6 +22,7 @@ struct SurfaceScene::Impl {
   std::array<bool, zeno_mega_surface::MaxObjects> used{};
   std::vector<SurfacePublication> publications;
   std::vector<zeno_mega_surface::Object> directory;
+  bool opaqueShadows = false;
   Buffer device;
   Pinned<zeno_mega_surface::Object> upload;
   Event copied, read, auxiliary;
@@ -197,7 +198,7 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
            a.faces == b.faces && a.rates == b.rates && a.materials == b.materials &&
            a.clusterCount == b.clusterCount &&
            a.materialCount == b.materialCount &&
-           a.sourceMaterials == b.sourceMaterials;
+           a.sourceMaterials == b.sourceMaterials && a.opaqueShadows == b.opaqueShadows;
   };
   if (directory.size() != p.directory.size() ||
       !std::equal(directory.begin(), directory.end(), p.directory.begin(),
@@ -217,6 +218,10 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
                             cudaMemcpyHostToDevice, 0));
     p.copied.record(0);
     p.copyPending = true;
+    // Use the published bank, not the next frame being prepared. Empty
+    // slots in the directory have no instances in the active IAS.
+    p.opaqueShadows = !directory.empty() && std::all_of(directory.begin(), directory.end(),
+        [](const auto &object) { return !object.clusters || object.opaqueShadows; });
     p.directory = std::move(directory);
   }
   stats.version = p.version;
@@ -284,7 +289,7 @@ void SurfaceScene::clearMotion() {
 }
 zeno_mega_surface::Launch SurfaceScene::launch() const {
   return {ptr<zeno_mega_surface::Object>(impl->device.p),
-          unsigned(impl->directory.size())};
+          unsigned(impl->directory.size()), unsigned(impl->opaqueShadows)};
 }
 const std::vector<SurfacePublication> &SurfaceScene::publications() const {
   return impl->publications;

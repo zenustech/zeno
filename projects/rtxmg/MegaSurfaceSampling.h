@@ -59,8 +59,14 @@ __host__ __device__ inline float2 vertexUV(const Object &object,const Cluster &c
   if(!cluster.segments)return object.faces[cluster.face+vertex/3].uv[vertex%3];
   return authoredUV(object.faces[cluster.face],vertexDomain(object,cluster,vertex));
 }
-__device__ inline bool hasTexture(const Texture &texture) {
+__host__ __device__ inline bool hasTexture(const Texture &texture) {
   return texture.tile.texture || texture.tile.demandId >= 0 || texture.udim;
+}
+// Match megaSurfaceGeometry::evaluate. MTL diffuse alpha blends color over
+// Kd. Other formats can use the sampled alpha for coverage, including UDIMs.
+inline bool castsOpaqueShadow(const Material &material) {
+  return material.opacity == 1.f && material.transmission == 0.f &&
+         ((material.flags & WavefrontMaps) || !hasTexture(material.colorMap));
 }
 __device__ inline TextureTile textureTile(const Texture &texture, float2 &uv,
                                           bool flipV) {

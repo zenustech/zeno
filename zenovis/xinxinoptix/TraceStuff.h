@@ -361,7 +361,8 @@ static __forceinline__ __device__ void traceOcclusion(
         optixInvoke(u0,u1);return;
     }
 
-    if(params.megaSurfaces.count) {
+    // An opaque character can terminate in any-hit without a preliminary traversal.
+    if(params.megaSurfaces.count && !params.megaSurfaces.opaqueShadows) {
         auto* shadow=static_cast<ShadowPRD*>(prd);
         while(tmin<tmax) {
             optixTraverse(handle,ray_origin,ray_direction,tmin,tmax,0.f,mask,
