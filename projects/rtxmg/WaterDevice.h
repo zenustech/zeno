@@ -85,14 +85,37 @@ struct Surface {
     unsigned long long bubbleTexture;
     float bubblePhase;
 };
+// Maps are in the water's rest plane. Each texel stores four depths at
+// the same flat-interface entry point, so oblique rays interpolate in phase.
+constexpr unsigned CausticSize=512;
+constexpr unsigned CausticLevels=5;
+struct CausticMap {
+    const uint2* texels;
+    float2 origin;
+    float pitch;
+    float3 sun;
+    float ior;
+    float4 depths;
+};
+// World-space rest plane for the water leg of direct sunlight. X/Z rows
+// map a world point into the finite footprint, normalized to [-1,1].
+struct SunInterface {
+    float4 plane, x, z;
+    float3 sun;
+    float cosAngle, eta, maxDepth;
+    unsigned ellipse;
+};
 struct Launch {
     const Surface* surfaces;
     const Patch* patches;
     unsigned int surfaceCount, patchCount;
+    CausticMap caustics;
+    SunInterface interfaceSun;
 };
 struct SceneLaunch {
     const Launch* objects;
     unsigned int objectCount;
     HitMask* hits;
+    unsigned long long sunMask;
 };
 }

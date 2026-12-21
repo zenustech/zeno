@@ -390,9 +390,10 @@ static void finalizeLightSelectionWeights(PathTracerState& state)
         plights.cdf.size() == plights.list.size() && LightSelection::positiveFinite(plights.cdf.back());
 
     state.params.lightSelection = LightSelection::fromScene(state.params, distant, portal);
-    // Only the orientation of the scattering approximation uses a dominant
-    // light. The path tracer still samples and shadows all lights normally.
+    // Crest scattering and automatic caustics use a dominant direction.
+    // The path tracer still samples and shadows all lights normally.
     state.params.waveLight = {};
+    state.params.skySunRadius = 0.f;
     if (distant) {
         float best = 0.f;
         for (const auto& light : dlights.list) {
@@ -410,6 +411,7 @@ static void finalizeLightSelectionWeights(PathTracerState& state)
                state.params.skynx && state.params.skyny && OptixUtil::sky_tex_ptr &&
                state.params.sky_texture == OptixUtil::sky_tex_ptr->texture) {
         state.params.waveLight = OptixUtil::sky_tex_ptr->skyHighlight;
+        state.params.skySunRadius = OptixUtil::sky_tex_ptr->skySunRadius;
     }
     state.lightSelectionDirty = false;
 
@@ -853,6 +855,7 @@ static void createSBT( PathTracerState& state, bool raygen=false)
     d_hitgroup_records.resize(hitgroup_record_size * hitgroup_record_count);
 
     std::vector<HitGroupRecord> hitgroup_records(hitgroup_record_count);
+    defaultScene.waterProjections.clear();
     std::vector<CallablesRecord> callable_records(shader_count);
 
     // Store a single contiguous parameter block after the callable records.
@@ -893,7 +896,25 @@ static void createSBT( PathTracerState& state, bool raygen=false)
                 }
                 rec.data.causticReceiver = json.value("causticReceiver", false);
                 rec.data.causticCaster = json.value("causticCaster", false);
+                if (json.contains("waterCaustics")) {
+                    const auto& config = json.at("waterCaustics");
+                    // Previously generated frame caches use the old field name.
+                    const auto& direction = config.at(config.contains("lightDirection") ? "lightDirection" : "sun");
+                    rec.data.waterOptics = {
+                        make_float3(direction.at(0).get<float>(), direction.at(1).get<float>(), direction.at(2).get<float>()),
+                        config.at("cosAngle").get<float>(), config.at("strength").get<float>(),
+                        config.at("spacing").get<float>(), config.at("focusDepth").get<float>(),
+                        config.at("fadeDepth").get<float>()
+                    };
+                    if (rec.data.waterOptics.strength>0.f) {
+                        const auto& w=rec.data.waterOptics;
+                        defaultScene.waterProjections[j]={w.sun,config.value("ior",1.333f),w.spacing,w.focusDepth,w.cosAngle,w.fadeDepth};
+                    }
+                } else {
+                    rec.data.waterOptics = {};
+                }
                 rec.data.shadowClosestHit = json.value("shadowClosestHit",false);
+                rec.data.sunInterface = shader_ref.core->materialOcclusionClosestHit && !rec.data.shadowClosestHit && json.contains("waterCaustics");
                 rec.data.shadowTransparency = json.value("shadowTransparency",-1.f);
 
                 auto hasomm = json.contains("omm");
@@ -1813,8 +1834,11 @@ inline std::optional<unsigned> compiledWaterFeatures;
 
 static unsigned waterFeatures()
 {
-    unsigned features = 0;
+    // One water hit program is shared by the scene. Only remove edges and
+    // shoreline simulation if every surface can use the open-ocean path.
+    unsigned features = defaultScene.waterSettings.empty() ? 0u : OptixUtil::ShaderFeatureOpenOcean;
     for (const auto& [key, water] : defaultScene.waterSettings) {
+        if (!water.infinite || !water.shore.file.empty()) features &= ~OptixUtil::ShaderFeatureOpenOcean;
         if (water.choppiness > 0.f) features |= OptixUtil::ShaderFeatureHorizontalWater;
         if (!water.wakes.empty()) features |= OptixUtil::ShaderFeatureWaterWake;
     }
@@ -1940,6 +1964,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             return shader && shader->filename == "Light.cu";
         });
     selectedShaderFeatures.clear();
+    bool waterSun=false;
     for (const auto& shader : shaders) {
         if (!shader) continue;
         auto& features = selectedShaderFeatures[ShaderCoreBaseKey{shader->filename, shader->mark, shader->megaGeometry}];
@@ -1952,8 +1977,17 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             const auto parameters = nlohmann::json::parse(shader->parameters);
             if (parameters.is_object() && parameters.value("causticReceiver", false))
                 features |= OptixUtil::ShaderFeatureCaustics;
+            if (shader->megaGeometry == MegaGeometryKind::Water && parameters.contains("waterCaustics")) {
+                features |= OptixUtil::ShaderFeatureWaterCaustics;
+                waterSun=true;
+            }
         }
     }
+    // Only receivers in scenes containing ShaderWater need the two-segment
+    // visibility path. Keep its macro in the shader key for material swaps.
+    if(waterSun)for(auto& [key,features]:selectedShaderFeatures)
+        if(std::get<0>(key)=="DeflMatShader.cu" && std::get<2>(key)!=MegaGeometryKind::Water)
+            features|=OptixUtil::ShaderFeatureSunReceiver;
 
     timer.tick();
     OptixUtil::resetPipelineProgramGroupsDirty(refresh);
@@ -2073,7 +2107,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
                 if (std::get<1>(variant.first) == ShaderMark::Sphere)
                     core->moduleIS = &OptixUtil::sphere_ism;
                 core->opaqueOcclusionClosestHit = kind == MegaGeometryKind::Indexed && opaqueShadowProgram;
-                core->materialOcclusionClosestHit = kind == MegaGeometryKind::Surface;
+                core->materialOcclusionClosestHit = kind == MegaGeometryKind::Surface ||
+                    (kind == MegaGeometryKind::Water && (variant.second & OptixUtil::ShaderFeatureWaterCaustics));
                 core->materialLayout = layout;
                 if (!core->loadProgram(index, macros, nullptr, variant.second, background)) {
                     if (layout.empty()) throw std::runtime_error("Surface hit program failed to compile");
@@ -2162,10 +2197,14 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         if (!selectedShaderFeatures.count(key.first)) continue;
         std::vector<std::string> macros{"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=0"};
         if (variant.define) macros.emplace_back(variant.define);
+        if (variant.kind == MegaGeometryKind::Water && (key.second & OptixUtil::ShaderFeatureOpenOcean))
+            macros.emplace_back("--define-macro=ZENO_WATER_OPEN_OCEAN=1");
         if (variant.kind == MegaGeometryKind::Water && !(key.second & OptixUtil::ShaderFeatureHorizontalWater))
             macros.emplace_back("--define-macro=ZENO_WATER_HEIGHT_ONLY=1");
         if (variant.kind == MegaGeometryKind::Water && !(key.second & OptixUtil::ShaderFeatureWaterWake))
             macros.emplace_back("--define-macro=ZENO_WATER_NO_WAKE=1");
+        if (variant.kind == MegaGeometryKind::Water && (key.second & OptixUtil::ShaderFeatureWaterCaustics))
+            macros.emplace_back("--define-macro=ZENO_WATER_CAUSTICS=1");
         queueSurface(key, variant.moduleIndex, std::move(macros));
     }
     if (requireTriangLight && (refresh || !findShaderCore(shaderCoreKey("Light.cu", ShaderMark::Mesh)))) {
@@ -3063,6 +3102,8 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     const bool clusterChanged=defaultScene.updateClusters(state.params,interactive,
         {runtimeOptions.get2<bool>("optix-clas-adaptive-lod",true),runtimeOptions.get2<float>("optix-clas-pixel-error",0.f),
          interactive ? zeno::gpu_memory::rendererMemoryPressure.load(std::memory_order_relaxed) : 0.f, logClasUpdates});
+    // The projection and the ray shader must see the same current sun.
+    if(!defaultScene.waterProjections.empty())finalizeLightSelectionWeights(state);
     const bool waterChanged=defaultScene.updateWater(state.params,interactive);
     // Queue selection before rays, then finish the disjoint back bank after
     // submission. Only the next pre-render update may publish that bank.

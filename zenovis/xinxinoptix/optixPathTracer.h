@@ -260,6 +260,7 @@ struct Params
     float physical_camera_pupillary_distance;
 
     SharcLaunchParameters sharc;
+    float skySunRadius;
     float4 waveLight; // Distant light in world space or sky highlight before HDR rotation.
 };
 
@@ -279,6 +280,11 @@ enum class TransmittanceMethod : uint8_t
     RatioTracking, DeltaTracking
 };
 
+struct WaterOptics {
+    float3 sun;
+    float cosAngle, strength, spacing, focusDepth, fadeDepth;
+};
+
 struct HitGroupData
 {
     uint16_t dc_index;
@@ -293,9 +299,14 @@ struct HitGroupData
     bool causticCaster = false;
     
     cudaTextureObject_t textures[32];
-    unsigned long long vdb_grids[8];
+    // Water and volume programs never share a hit record.
+    union {
+        unsigned long long vdb_grids[8];
+        WaterOptics waterOptics;
+    };
     float vdb_max_v[8];
     bool shadowClosestHit=false;
+    bool sunInterface=false;
     uchar3 maskRGB{};
     float shadowTransparency = -1.f;
     const unsigned* materialValues = nullptr;

@@ -21,6 +21,9 @@
 #include "SharcDevice.h"
 #include "ClusterMaterialShader.h"
 #include "WaterGeometry.h"
+#ifdef ZENO_WATER_CAUSTICS
+#include "WaterCaustics.h"
+#endif
 #include "MegaSurfaceGeometry.h"
 #include "ShadingNormal.h"
 
@@ -303,7 +306,8 @@ __forceinline__ __device__ void evaluateShadowCutout()
     if(structuredHit && transmission>0.f) {
         const float ior=fmaxf(mats.ior,1.e-4f);
         const float directionNormal=dot(normalize(ray_dir),attrs.wldNorm);
-        const float cosine=fminf(1.f,fabsf(dot(normalize(ray_dir),static_cast<float3>(mats.nrm))));
+        const auto incident=prd->waterLeg && structuredGeometry::water?prd->airDirection:normalize(ray_dir);
+        const float cosine=fminf(1.f,fabsf(dot(incident,static_cast<float3>(mats.nrm))));
         // Sky visibility uses the external light direction, even when traced
         // from the seafloor. Treating it as an internal ray falsely applies
         // total internal reflection to sunlight on the front of each breaker.
@@ -311,8 +315,18 @@ __forceinline__ __device__ void evaluateShadowCutout()
         const float eta=directionNormal>0.f && !skyThroughWater?ior:1.f/ior;
         const float f0=pbrt::Sqr((ior-1.f)/(ior+1.f));
         const float fresnel=f0+(1.f-f0)*powf(1.f-cosine,5.f);
-        const float interfaceTransmission=eta*eta*(1.f-cosine*cosine)>1.f?0.f:transmission*(1.f-fresnel);
+        float interfaceTransmission=eta*eta*(1.f-cosine*cosine)>1.f?0.f:transmission*(1.f-fresnel);
         const float alpha=fminf(fmaxf(mats.opacity,0.f),1.f);
+#ifdef ZENO_WATER_CAUSTICS
+        // Only the transmitted part of the sun sample can be focused.
+        // Preserve true blockers, alpha holes and the existing Fresnel term.
+        if (prd->sunCandidate && rt_data->waterOptics.strength>0.f &&
+            directionNormal>0.f && !mats.thin && interfaceTransmission>0.f && alpha<1.f) {
+            const float c=waterCaustics::sunlight(rt_data->waterOptics,attrs,*prd,ior,mats.roughness);
+            interfaceTransmission*=c;
+            if(c!=1.f || prd->waterLeg)prd->sunCandidate=false;
+        }
+#endif
         const vec3 through=vec3(alpha)+(1.f-alpha)*interfaceTransmission*clamp(mats.transColor,vec3(0.f),vec3(1.f));
         prd->attanuation*=through;
         if(fmaxf(through.x,fmaxf(through.y,through.z))<=0.f)stopShadowIntersection<ClosestHit>(prd);
@@ -383,7 +397,7 @@ extern "C" __global__ void __anyhit__sphere_alpha()
     optixTerminateRay();
 }
 #endif
-#if defined(ZENO_MEGA_SURFACE_ONLY)
+#if defined(ZENO_MEGA_SURFACE_ONLY) || defined(ZENO_WATER_CAUSTICS)
 extern "C" __global__ void __closesthit__shadow_material(){evaluateShadowCutout<true>();}
 #endif
 
@@ -1658,21 +1672,25 @@ extern "C" __global__ void __closesthit__radiance()
     }
 
     prd->radiance += CUR_TOTAL_TRANS  * mats.emission;
-    prd->radianceCache.positionWorld = wldPos + params.cam.eye;
-    prd->radianceCache.geometryNormalWorld = attrs.wldNorm;
-    prd->radianceCache.throughput = reflectance;
-    prd->radianceCache.materialDemodulation = sharcMaterialDemodulation;
-    prd->radianceCache.radianceDirectionWorld = -normalize(ray_dir);
-    prd->radianceCache.pathRoughness += isDiff ? 1.0f : mats.roughness;
     prd->textureConeWidth+=optixGetRayTmax()*prd->textureConeSpread;
     prd->textureConeSpread=fminf(prd->textureConeSpread+(isDiff?1.f:.5f*mats.roughness*mats.roughness),1.f);
-    prd->radianceCache.segmentLength = cacheSegmentLength;
-    prd->radianceCache.radianceDirectionWeight = (params.sharc.shEncoding != 0u && !isDiff)
-            ? 1.0f - fminf(fmaxf(mats.roughness, 0.0f), 1.0f) : 0.0f;
-    prd->radianceCache.event = static_cast<uint8_t>(RadianceCacheEvent::Surface);
-    prd->radianceCache.queryEligible =
-        cacheIncomingVacuum && !mats.emissionOnly &&
-        !mats.flatness && !mats.isHair && mats.subsurface <= 0.0f;
+    // The disabled pass is an OptiX bound value. Avoid carrying cache-only
+    // inputs across the shadow trace when no radiance cache consumes them.
+    if (params.sharc.pass != static_cast<uint32_t>(SharcPass::Disabled)) {
+        prd->radianceCache.positionWorld = wldPos + params.cam.eye;
+        prd->radianceCache.geometryNormalWorld = attrs.wldNorm;
+        prd->radianceCache.throughput = reflectance;
+        prd->radianceCache.materialDemodulation = sharcMaterialDemodulation;
+        prd->radianceCache.radianceDirectionWorld = -normalize(ray_dir);
+        prd->radianceCache.pathRoughness += isDiff ? 1.0f : mats.roughness;
+        prd->radianceCache.segmentLength = cacheSegmentLength;
+        prd->radianceCache.radianceDirectionWeight = (params.sharc.shEncoding != 0u && !isDiff)
+                ? 1.0f - fminf(fmaxf(mats.roughness, 0.0f), 1.0f) : 0.0f;
+        prd->radianceCache.event = static_cast<uint8_t>(RadianceCacheEvent::Surface);
+        prd->radianceCache.queryEligible =
+            cacheIncomingVacuum && !mats.emissionOnly &&
+            !mats.flatness && !mats.isHair && mats.subsurface <= 0.0f;
+    }
     prd->depth++;
 
     prd->volume_depth = 0;

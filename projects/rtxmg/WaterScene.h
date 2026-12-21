@@ -4,10 +4,15 @@
 struct SurfaceMotionHit;
 
 namespace zeno::water {
+struct CausticSource {
+    float3 sun{};
+    float ior=0,spacing=0,focusDepth=0,cosAngle=1,fadeDepth=0;
+};
 struct SceneSurface {
     std::string key;
     Settings settings;
     bool visible=true;
+    CausticSource caustics{};
 };
 struct PublishedSurface {
     std::string key;

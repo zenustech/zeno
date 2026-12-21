@@ -10,11 +10,16 @@
 #include <zeno/types/UserData.h>
 
 #include <tinygltf/json.hpp>
+#include <algorithm>
+#include <cmath>
 
 namespace zeno {
 
 struct ShaderFinalize : INode {
-    virtual void apply() override {
+    void apply() override { emitSurface(false); }
+
+protected:
+    void emitSurface(bool water) {
         EmissionPass em;
 
         if (has_input("commonCode"))
@@ -122,14 +127,14 @@ struct ShaderFinalize : INode {
             get_input<IObject>("clearcoatRoughness", std::make_shared<NumericObject>(float(0.0f))),
             get_input<IObject>("clearcoatIOR", std::make_shared<NumericObject>(float(1.5f))),
 
-            get_input<IObject>("specTrans", std::make_shared<NumericObject>(float(0.0f))),
-            get_input<IObject>("specF0", std::make_shared<NumericObject>(float(0.04f))),
+            get_input<IObject>("specTrans", std::make_shared<NumericObject>(water ? 1.f : 0.f)),
+            get_input<IObject>("specF0", std::make_shared<NumericObject>(water ? .02037318f : .04f)),
             get_input<IObject>("transColor", std::make_shared<NumericObject>(vec3f(1.0f))),
             get_input<IObject>("transTint", std::make_shared<NumericObject>(vec3f(1.0f))),
             get_input<IObject>("transTintDepth", std::make_shared<NumericObject>(float(10000.0f))),
             get_input<IObject>("transDistance", std::make_shared<NumericObject>(float(1.0f))),
             get_input<IObject>("transScatterColor", std::make_shared<NumericObject>(vec3f(1.0f))),
-            get_input<IObject>("ior", std::make_shared<NumericObject>(float(1.5f))),
+            get_input<IObject>("ior", std::make_shared<NumericObject>(water ? 1.333f : 1.5f)),
 
             get_input<IObject>("diffraction", std::make_shared<NumericObject>(float(0.0f))),
             get_input<IObject>("diffractColor", std::make_shared<NumericObject>(vec3f(0.0f))),
@@ -149,7 +154,7 @@ struct ShaderFinalize : INode {
         code += switches;
         auto commonCode = em.getCommonCode();
 
-        auto sssRadiusMethod = get_input2<std::string>("sssType");
+        auto sssRadiusMethod = get_input2<std::string>("sssType", "Fixed");
         if (sssRadiusMethod == "Fixed") {
             code += "bool sssFxiedRadius = true;\n";
         } else {
@@ -174,9 +179,31 @@ struct ShaderFinalize : INode {
         }
         if (mayReceiveShadow)
             j["opacity"] = 2.0f;
-        const auto caustic = get_input2<std::string>("caustic:");
+        const auto caustic = get_input2<std::string>("caustic:", "none");
         j["causticReceiver"] = caustic == "receiver";
         j["causticCaster"] = caustic == "caster";
+        if (water) {
+            // Numeric inputs may be driven by the scene graph. These controls
+            // are uniform for a body of water and never enter its callable.
+            auto direction = get_input2<vec3f>("causticLightDirection", vec3f(0.f));
+            const float len = std::hypot(direction[0], direction[1], direction[2]);
+            if (!std::isfinite(len)) throw zeno::Exception("Invalid ShaderWater light direction");
+            direction = len > 1.e-6f ? direction / len : vec3f(0.f);
+            auto parameter = [&](const char* name, float fallback, float lo, float hi) {
+                const float x = get_input2<float>(name, fallback);
+                if (!std::isfinite(x)) throw zeno::Exception(std::string("Invalid ShaderWater ") + name);
+                return std::clamp(x, lo, hi);
+            };
+            j["waterCaustics"] = {
+                {"ior", has_input<ShaderObject>("ior") ? 0.f : parameter("ior", 1.333f, 1.f, 5.f)},
+                {"lightDirection", {direction[0], direction[1], direction[2]}},
+                {"cosAngle", std::cos(parameter("causticLightAngle", 2.f, .05f, 30.f) * .01745329252f)},
+                {"strength", parameter("causticStrength", 1.f, 0.f, 4.f)},
+                {"spacing", parameter("causticSpacing", .1f, .005f, 5.f)},
+                {"focusDepth", parameter("focusDepth", 4.f, .05f, 100.f)},
+                {"fadeDepth", parameter("fadeDepth", 22.f, .1f, 1000.f)}
+            };
+        }
         mtl->parameters = j.dump();
 
         if (has_input("extensionsCode"))
@@ -205,6 +232,39 @@ struct ShaderFinalize : INode {
         set_output("mtl", std::move(mtl));
     }
 };
+
+// Share the Disney material generator, including linked shader expressions,
+// compact callables and parameter-only RunMaterial edits.
+struct ShaderWater : ShaderFinalize {
+    void apply() override { emitSurface(true); }
+};
+
+ZENDEFNODE(ShaderWater, {
+    {
+        {"string", "mtlid", "Water"},
+        {"float", "roughness", "0.02"},
+        {"float", "ior", "1.333"},
+        {"float", "specular", "0.5"},
+        {"float", "specF0", "0.02037318"},
+        {"float", "specTrans", "1"},
+        {"colorvec3f", "basecolor", "1,1,1"},
+        {"colorvec3f", "transColor", "1,1,1"},
+        {"colorvec3f", "transTint", "0.68,0.91,0.96"},
+        {"float", "transTintDepth", "1"},
+        {"vec3f", "normal", "0,0,1"},
+        {"vec3f", "causticLightDirection", "0,0,0", "World direction toward the light. Zero follows the dominant distant light or HDR highlight."},
+        {"float", "causticLightAngle", "2", "Half-angle in degrees for matching light samples to the caustic light direction. Does not change light size."},
+        {"float", "causticStrength", "1", "Set to zero to disable underwater focusing."},
+        {"float", "causticSpacing", "0.1", "Minimum optical filter radius in water units."},
+        {"float", "focusDepth", "4", "Maximum depth for focusing in water units."},
+        {"float", "fadeDepth", "22", "Depth where caustics fully fade out."},
+    },
+    {
+        {"MaterialObject", "mtl"},
+    },
+    {},
+    {"shader"},
+});
 
 ZENDEFNODE(ShaderFinalize, {
     {

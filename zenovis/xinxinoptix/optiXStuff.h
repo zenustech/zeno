@@ -97,6 +97,9 @@ enum ShaderCompileFeature : unsigned int {
     ShaderFeatureMaterialChannels = 16u,
     ShaderFeatureReducedBsdf = 32u,
     ShaderFeatureWaterWake = 64u,
+    ShaderFeatureWaterCaustics = 128u,
+    ShaderFeatureSunReceiver = 256u,
+    ShaderFeatureOpenOcean = 512u,
     ShaderFeaturesAll = ShaderFeatureSharc | ShaderFeatureCaustics | ShaderFeatureLocalLights | ShaderFeatureHorizontalWater | ShaderFeatureWaterWake
 };
 ////these are all material independent stuffs;
@@ -755,6 +758,11 @@ inline bool createModule(
         compilerOptions.push_back(option);
         flat_macros += std::string(option) + "\n";
     }
+    if (features & ShaderFeatureSunReceiver) {
+        const char* option = "--define-macro=ZENO_SURFACE_SUN=1";
+        compilerOptions.push_back(option);
+        flat_macros += std::string(option) + "\n";
+    }
     if (!(features & ShaderFeatureLocalLights)) {
         const char* option = "--define-macro=ZENO_NO_LOCAL_LIGHTS=1";
         compilerOptions.push_back(option);
@@ -1010,6 +1018,7 @@ struct cuTexture{
     uint8_t channel;
     uint32_t width, height;
     float average = 0.0f;
+    float skySunRadius = 0.f;
     float4 skyHighlight{}; // Texture-space direction and contrast of the dominant sky highlight.
 
     std::vector<float> cdf;
@@ -1446,8 +1455,8 @@ inline void calc_sky_cdf_map(cuTexture* tex, int nx, int ny, int nc, std::functi
     sky_cdf.assign(nx*ny, 0);
     sky_pdf.resize(nx*ny);
     sky_pdf.assign(nx*ny, 0);
-    sky_start.resize(nx*ny);
-    sky_start.assign(nx*ny, 0);
+    const int bins = LightSelection::environmentBins(nx*ny);
+    sky_start.assign(sky_cdf.size() + (bins ? bins + 1 : 0), 0);
 
     for(int jj=0; jj<ny;jj++)
     {
@@ -1468,6 +1477,7 @@ inline void calc_sky_cdf_map(cuTexture* tex, int nx, int ny, int nc, std::functi
     float total_illum = sky_cdf[sky_cdf.size()-1];
     sky_avg = total_illum / ((float)nx * (float)ny) ;
     tex->skyHighlight = {};
+    tex->skySunRadius = 0.f;
     if (sky_avg > 0.f && peak > 0.f) {
         // Same lat-long convention as ImportanceSampleEnv. Uniform or
         // overcast skies should not give water a preferred sun direction.
@@ -1476,6 +1486,25 @@ inline void calc_sky_cdf_map(cuTexture* tex, int nx, int ny, int nc, std::functi
         const float contrast = peak * (4.f * 3.14159265f) / sky_avg;
         const float w = fmaxf(0.f, fminf(1.f,(contrast - 6.f) / 24.f));
         tex->skyHighlight = make_float4(cosf(el)*cosf(az), sinf(el), cosf(el)*sinf(az), w);
+        // Equivalent angular radius of the half-maximum core of the HDR sun.
+        // Integrate solid angle with longitude wrapping, including polar rows.
+        if (w>0.f) {
+            constexpr double pi=3.141592653589793;
+            const double dy=pi/ny,dx=2.*pi/nx;
+            const int radius=int(std::ceil(.10/dy));
+            double omega=0.;
+            for(int y=std::max(0,peakY-radius);y<=std::min(ny-1,peakY+radius);++y) {
+                const double c=std::sin((y+.5)*dy);
+                const double r=(std::cos(.10)-std::sin(el)*(-std::cos((y+.5)*dy)))/(c*std::cos(el));
+                const int span=int(std::acos(std::clamp(r,-1.,1.))/dx);
+                for(int i=-span;i<=std::min(span,nx-1-span);++i) {
+                    const auto offset=(size_t(y)*nx+(peakX+i+nx)%nx)*nc;
+                    const auto lum=.2722287f*look(offset)+.6740818f*look(offset+1)+.0536895f*look(offset+2);
+                    if(lum>=.5f*peak)omega+=dx*dy*c;
+                }
+            }
+            tex->skySunRadius=float(std::sqrt(omega/pi));
+        }
     }
     for(int ii=0;ii<sky_cdf.size();ii++)
     {
@@ -1493,6 +1522,7 @@ inline void calc_sky_cdf_map(cuTexture* tex, int nx, int ny, int nc, std::functi
             }
         }
     }
+    LightSelection::buildEnvironmentIndex(sky_cdf.data(), sky_start.data(), nx*ny);
 }
 
 static std::string calculateMD5(const std::vector<char>& input) {

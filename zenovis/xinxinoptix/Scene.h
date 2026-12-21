@@ -183,6 +183,7 @@ public:
     std::vector<m3r4c> clusterPlacements;
     std::map<std::string,zeno::water::Settings> waterSettings;
     std::map<std::string,std::string> waterMaterialNames;
+    std::map<unsigned,zeno::water::CausticSource> waterProjections;
     std::map<std::string,std::string> waterObjectNames;
     std::map<std::string,std::vector<m3r4c>> waterPlacements;
     zeno::mega::PlacementInvalidation placementsDirty;
@@ -288,6 +289,22 @@ public:
             s.poolToWorld=placements.empty()?IdentityMatrix:placements.front();
             if(placements.size()>1)s.instanceTransforms=placements;
             settings.push_back({waterObjectNames.at(key),std::move(s),!placements.empty()});
+            auto& input=settings.back();
+            const auto found=waterProjections.find(input.settings.sbt);
+            if(found!=waterProjections.end() && placements.size()==1) {
+                auto& optics=input.caustics;
+                optics=found->second;
+                if(optics.sun.x==0.f && optics.sun.y==0.f && optics.sun.z==0.f) {
+                    const auto& keyLight=params.waveLight;
+                    if(keyLight.w<=0.f) { optics={}; continue; }
+                    optics.sun=make_float3(keyLight.x,keyLight.y,keyLight.z);
+                    if(params.lightSelection.pmf(LightSelection::Group::Distant)==0.f) {
+                        auto rotate=[&](const float4& r){return r.x*keyLight.x+r.y*keyLight.y+r.z*keyLight.z;};
+                        const auto& r=params.sky_onitator;
+                        optics.sun=make_float3(rotate(r[0]),rotate(r[1]),rotate(r[2]));
+                    }
+                }
+            }
         }
         if(!water)water=std::make_unique<zeno::water::SceneRuntime>();
         const float projection=params.physical_camera_panorama_camera?float(params.height)/3.14159265358979323846f:

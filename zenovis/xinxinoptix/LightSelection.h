@@ -23,6 +23,48 @@ LIGHT_SELECTION_HD inline float unitSample(float u)
     return (u <= 0.0f) ? 0.0f : (u < 1.0f ? u : 0.9999999403953552f);
 }
 
+// The HDR sampler looks for the last value strictly below p, then uses
+// the texel remap to handle runs of zero power. Store bounds for equal
+// probability intervals after that remap. The extra storage is at most
+// 1 MiB plus one int, independent of the HDR texture resolution.
+LIGHT_SELECTION_HD inline int environmentBins(int count)
+{
+    return count >= (1 << 20) ? (1 << 18) : count >= (1 << 14) ? (1 << 12) : 0;
+}
+
+#ifndef __CUDACC_RTC__
+inline void buildEnvironmentIndex(const float* cdf, int* remap, int count)
+{
+    const int bins = environmentBins(count);
+    if (!bins) return;
+    int pos = 0;
+    for (int i = 0; i <= bins; ++i) {
+        const float p = float(i) / bins;
+        while (pos < count - 2 && cdf[pos + 1] < p) ++pos;
+        remap[count + i] = pos;
+    }
+}
+#endif
+
+LIGHT_SELECTION_HD inline int environmentTexel(const float* cdf, const int* remap, int count, float p)
+{
+    int start = 0, end = count - 1;
+    const int bins = environmentBins(count);
+    if (bins) {
+        const int k = int(unitSample(p) * bins);
+        start = remap[count + k];
+        end = remap[count + k + 1] + 1;
+    }
+    // The original strict comparison matters at a CDF boundary. Narrow
+    // the search without interpolating or quantizing the random sample.
+    while (start < end - 1) {
+        const int mid = start + (end - start) / 2;
+        if (cdf[mid] < p) start = mid;
+        else end = mid;
+    }
+    return remap[start];
+}
+
 struct Sample {
     Group group = Group::None;
     float pmf = 0.0f;

@@ -2,6 +2,23 @@
 #include "WaterDevice.h"
 
 namespace zeno_water_device {
+// Geometry generation and mixed scenes use the actual surface descriptor.
+// Only the hit program for a scene of open oceans gets the constant answers.
+__device__ __forceinline__ bool isOcean(const Surface& s) {
+#ifdef ZENO_WATER_OPEN_OCEAN
+    return true;
+#else
+    return s.ocean.width>0.f;
+#endif
+}
+__device__ __forceinline__ bool hasShore(const Surface& s) {
+#ifdef ZENO_WATER_OPEN_OCEAN
+    return false;
+#else
+    return s.shore.cells!=nullptr;
+#endif
+}
+
 __device__ __forceinline__ float3 transformPoint(const float* m,float3 p) {
     return make_float3(m[0]*p.x+m[1]*p.y+m[2]*p.z+m[3],m[4]*p.x+m[5]*p.y+m[6]*p.z+m[7],m[8]*p.x+m[9]*p.y+m[10]*p.z+m[11]);
 }
@@ -89,7 +106,7 @@ template<bool PositionOnly=false>
 __device__ __forceinline__ Sample sampleWaves(const Surface& s,float u,float v,SlopeFilter* guide=nullptr,
                                                 Horizontal* lateral=nullptr) {
     if(!s.field || s.amplitude==0.f)return {0,0,0};
-    if(s.ocean.width>0.f || s.cascades>1){u-=floorf(u);v-=floorf(v);}
+    if(isOcean(s) || s.cascades>1){u-=floorf(u);v-=floorf(v);}
     const unsigned count=s.resolution*s.resolution;
     // Keep the decision outside the cubic tap loop. In particular the
     // original height-only path has no horizontal field reads or branches.
@@ -128,10 +145,9 @@ __device__ __forceinline__ float wavePhase(float origin,float direction,float t,
     const float wrapped=__fmaf_rn(-rintf(travel*inv),period,travel);
     return (offset+(wrapped+residual))*inv;
 }
-template<bool PositionOnly=false>
-__device__ __forceinline__ Sample sample(const Surface& s,float x,float z,Horizontal* lateral=nullptr,float* shore=nullptr) {
-    Sample out=sampleWaves<PositionOnly>(s,(x-s.center[0])/s.period,(z-s.center[2])/s.period,nullptr,lateral);
-    if(s.ocean.width==0.f && (s.boundaryWidth>0.f || lateral)) {
+__device__ __forceinline__ void applyBoundary(const Surface& s,float x,float z,Sample& out,
+                                               Horizontal* lateral,float* shore=nullptr) {
+    if(!isOcean(s) && (s.boundaryWidth>0.f || lateral)) {
         const float px=(x-s.center[0])/(s.size[0]*.5f),pz=(z-s.center[2])/(s.size[1]*.5f);
         float distance,dx=0,dz=0;
         if(s.ellipse) {
@@ -161,6 +177,11 @@ __device__ __forceinline__ Sample sample(const Surface& s,float x,float z,Horizo
             d.x*=f;d.z*=f;
         }
     }
+}
+template<bool PositionOnly=false>
+__device__ __forceinline__ Sample sample(const Surface& s,float x,float z,Horizontal* lateral=nullptr,float* shore=nullptr) {
+    Sample out=sampleWaves<PositionOnly>(s,(x-s.center[0])/s.period,(z-s.center[2])/s.period,nullptr,lateral);
+    applyBoundary(s,x,z,out,lateral,shore);
     return out;
 }
 // The four trail ages share one bilinear lookup per cascade. Add bands
@@ -201,7 +222,7 @@ __device__ __forceinline__ float foamMask(const Surface& s,const Horizontal& d,f
                                           const Sample& wave,SlopeFilter* guide=nullptr) {
     if(s.foamThreshold>=1.f)return 0.f;
     const float compression=1.f-((1.f+d.xx)*(1.f+d.zz)-d.xz*d.zx);
-    const bool ocean=s.ocean.width>0.f;
+    const bool ocean=isOcean(s);
     const float t=s.foamThreshold;
     const float4 history=s.foamLifetime>0.f?foamHistory(s,phase):float4{};
     const float recent=s.choppiness*history.x;
@@ -496,7 +517,7 @@ __device__ __forceinline__ void addWake(const Surface& s,const WakeSource& sourc
         rate=gain*sn*w.phaseRate;
         froth=t*t*falloff*fmaxf(0.f,cs);
     }
-    if(!s.ocean.width && s.boundaryWidth>0.f) {
+    if(!isOcean(s) && s.boundaryWidth>0.f) {
         const float px=(x-s.center[0])/(.5f*s.size[0]),pz=(z-s.center[2])/(.5f*s.size[1]);
         const float radius=sqrtf(px*px+pz*pz),scale=.5f*fminf(s.size[0],s.size[1]);
         const float ax=(1.f-fabsf(px))*.5f*s.size[0],az=(1.f-fabsf(pz))*.5f*s.size[1];
@@ -683,7 +704,7 @@ __device__ __forceinline__ void addFlow(const Surface& s,float x,float z,Sample&
     const auto l=p[0],r=p[1],m=p[FlowSize],n=p[FlowSize+1];
     auto bilerp=[&](float A,float B,float C,float D){return (1-b)*((1-a)*A+a*B)+b*((1-a)*C+a*D);};
     float gain=1.f;
-    if(!s.ocean.width && s.boundaryWidth>0.f) {
+    if(!isOcean(s) && s.boundaryWidth>0.f) {
         const float px=2.f*(X-s.center[0])/s.size[0],pz=2.f*(Z-s.center[2])/s.size[1];
         const float dist=s.ellipse?(1.f-sqrtf(px*px+pz*pz))*fminf(s.size[0],s.size[1]):
                           fminf((1.f-fabsf(px))*s.size[0],(1.f-fabsf(pz))*s.size[1]);
@@ -745,12 +766,12 @@ __device__ __forceinline__ void addInteraction(const Surface& s,float x,float z,
             const float fade=fminf(1.f,1.5f-125.f*area);
             float2 relief{};
             const float fresh=guide?guide->crest:*foam;
-            *foam=foamDetail(s,*foam,x,z,area,fresh,guide?&relief:nullptr,s.ocean.width>0.f?d:nullptr);
+            *foam=foamDetail(s,*foam,x,z,area,fresh,guide?&relief:nullptr,isOcean(s)?d:nullptr);
             if(guide)guide->foamSlope=make_float2(fade*(*foam)*relief.x,fade*(*foam)*relief.y);
         }
     }
     float air=0.f;
-    if(s.shore.cells)addShore(s.shore,x,z,wave,foam,guide,velocity,d,bubbles?&air:nullptr,&s);
+    if(hasShore(s))addShore(s.shore,x,z,wave,foam,guide,velocity,d,bubbles?&air:nullptr,&s);
 #ifndef ZENO_WATER_NO_WAKE
     // Combine coverage before masking submerged bubbles with all surface foam.
     #pragma unroll 1
@@ -764,7 +785,7 @@ __device__ __forceinline__ void addInteraction(const Surface& s,float x,float z,
 }
 __device__ __forceinline__ float3 displaced(const Surface& s,float x,float z) {
     float fade=1.f;
-    if(s.ocean.width>0.f) {
+    if(isOcean(s)) {
         // Both sides of a stitched edge use the same rest coordinates.
         const float distance=fmaxf(fabsf(x-s.ocean.x),fabsf(z-s.ocean.z));
         if(distance>=s.ocean.fadeEnd)return make_float3(x,s.center[1],z);
@@ -791,9 +812,9 @@ __device__ __forceinline__ float2 domain(const Patch& p,unsigned int i,unsigned 
 }
 __device__ __forceinline__ float2 restPosition(const Surface& s,const Patch& p,unsigned int i,unsigned int j) {
     if(s.flipWinding){const auto swap=i;i=j;j=swap;}
-    const auto uv=domain(p,i,j,s.ocean.width>0.f);
+    const auto uv=domain(p,i,j,isOcean(s));
     float x,z;
-    if(s.ocean.width>0.f) {
+    if(isOcean(s)) {
         x=s.ocean.x+uv.x*s.ocean.width;z=s.ocean.z+uv.y*s.ocean.width;
     } else {
         x=2.f*uv.x-1.f;z=1.f-2.f*uv.y;

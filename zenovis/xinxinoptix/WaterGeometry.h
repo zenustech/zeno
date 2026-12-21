@@ -72,7 +72,7 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
                                                             float2 offset,zeno_water_device::Horizontal* d,
                                                             zeno_water_device::SlopeFilter* guide=nullptr,
                                                             float* foam=nullptr,float* bubbles=nullptr) {
-    if(!worldToObject || !s.ocean.width) {
+    if(!worldToObject || !isOcean(s)) {
         const auto local=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,position):position;
         const float x=local.x+offset.x,z=local.z+offset.y;
         float shore=1.f;
@@ -100,7 +100,7 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
         zeno_water_device::wavePhase(origin.z,dir.z,t,s.center[2],s.period)+offset.y/s.period);
     auto wave=zeno_water_device::sampleWaves(s,phase.x,phase.y,guide,d);
     if(foam && d)*foam=zeno_water_device::foamMask(s,*d,phase,1.f,wave,guide);
-    if(s.wakeCount || s.shore.cells || (foam && *foam>0.f))
+    if(s.wakeCount || hasShore(s) || (foam && *foam>0.f))
         zeno_water_device::addInteraction(s,fmaf(dir.x,t,origin.x)+offset.x,fmaf(dir.z,t,origin.z)+offset.y,wave,d,foam,guide,nullptr,bubbles);
     return wave;
 }
@@ -126,7 +126,7 @@ __forceinline__ __device__ float3 normal(float3 position,const float4* worldToOb
 __forceinline__ __device__ float backlight(const zeno_water_device::Surface& s,
     const MatInput& attrs,const zeno_water_device::Sample& wave,const zeno_water_device::Horizontal& d) {
     const auto key=params.waveLight;
-    if(key.w<=0.f || s.ocean.width==0.f || s.amplitude<=0.f || wave.height<=0.f)return 0.f;
+    if(key.w<=0.f || !isOcean(s) || s.amplitude<=0.f || wave.height<=0.f)return 0.f;
     float3 light=make_float3(key.x,key.y,key.z);
     if(params.lightSelection.pmf(LightSelection::Group::Distant)==0.f) {
         const auto& rot=params.sky_onitator;
@@ -150,7 +150,7 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float3
     const auto* s=surface();
     // U follows +X and V follows +Z on the undisplaced surface.
     zeno_water_device::SlopeFilter filtered{};
-    if(variance && s && s->ocean.width>0.f && footprint>0.f)
+    if(variance && s && isOcean(*s) && footprint>0.f)
         filtered.pixelVariance=footprint*footprint/12.f;
     zeno_water_device::Horizontal d{};
     float2 rest[3];
