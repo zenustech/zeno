@@ -194,15 +194,23 @@ protected:
                 if (!std::isfinite(x)) throw zeno::Exception(std::string("Invalid ShaderWater ") + name);
                 return std::clamp(x, lo, hi);
             };
+            // Refraction uses a minimum filter radius. Reflection uses the
+            // pitch of its beam grid. Keep the two scales independent internally.
+            const auto quality = get_input2<std::string>("causticQuality", "Medium");
+            struct Sampling { float radius, pitch; };
+            const Sampling samples = quality == "Low"   ? Sampling{.16f, .04f} :
+                                     quality == "High"  ? Sampling{.05f, .022f} :
+                                     quality == "Ultra" ? Sampling{.03125f, .015625f} :
+                                                          Sampling{.09f, .025f};
             j["waterCaustics"] = {
                 {"ior", has_input<ShaderObject>("ior") ? 0.f : parameter("ior", 1.333f, 1.f, 5.f)},
                 {"lightDirection", {direction[0], direction[1], direction[2]}},
                 {"cosAngle", std::cos(parameter("causticLightAngle", 2.f, .05f, 30.f) * .01745329252f)},
                 {"strength", parameter("causticStrength", 1.f, 0.f, 4.f)},
-                {"spacing", parameter("causticSpacing", .1f, .005f, 5.f)},
+                {"spacing", samples.radius},
                 {"reflectionStrength", parameter("reflectionCausticStrength", 0.f, 0.f, 8.f)},
                 {"reflectionDistance", parameter("reflectionCausticDistance", 3.2f, 0.f, 100.f)},
-                {"reflectionSpacing", parameter("reflectionCausticSpacing", .025f, .005f, 1.f)},
+                {"reflectionSpacing", samples.pitch},
                 {"reflectionRoughness", has_input<ShaderObject>("roughness") ? .02f : parameter("roughness", .02f, 0.f, 1.f)},
                 {"focusDepth", parameter("focusDepth", 4.f, .05f, 100.f)},
                 {"fadeDepth", parameter("fadeDepth", 22.f, .1f, 1000.f)}
@@ -245,6 +253,7 @@ struct ShaderWater : ShaderFinalize {
 
 ZENDEFNODE(ShaderWater, {
     {
+        {"group-line", "Surface"},
         {"string", "mtlid", "Water"},
         {"float", "roughness", "0.02"},
         {"float", "ior", "1.333"},
@@ -256,15 +265,19 @@ ZENDEFNODE(ShaderWater, {
         {"colorvec3f", "transTint", "0.68,0.91,0.96"},
         {"float", "transTintDepth", "1"},
         {"vec3f", "normal", "0,0,1"},
-        {"vec3f", "causticLightDirection", "0,0,0", "World direction toward the light. Zero follows the dominant distant light or HDR highlight."},
-        {"float", "causticLightAngle", "2", "Half-angle in degrees for matching light samples to the caustic light direction. Does not change light size."},
+        {"group-line", "Caustics (zero direction is Auto)"},
+        {"vec3f", "causticLightDirection", "0,0,0", "World direction toward the light. Auto uses the strongest distant light or the HDR sky highlight."},
+        {"float", "causticLightAngle", "2", "Half-angle in degrees for matching the light direction. The light itself sets its apparent size."},
+        {"enum Low Medium High Ultra", "causticQuality", "Medium", "Controls underwater detail and reflected light sampling. Finer settings can narrow coverage on large surfaces."},
+
+        {"group-line", "Refraction"},
         {"float", "causticStrength", "1", "Set to zero to disable underwater focusing."},
-        {"float", "causticSpacing", "0.1", "Minimum optical filter radius in water units."},
-        {"float", "reflectionCausticStrength", "0", "Strength of focused light reflected onto nearby surfaces above water. Zero disables reflected caustics."},
-        {"float", "reflectionCausticDistance", "3.2", "Maximum reflected light travel in water units."},
-        {"float", "reflectionCausticSpacing", "0.025", "Target spacing of reflected light samples in water units. Large surfaces use a bounded region around the camera."},
         {"float", "focusDepth", "4", "Maximum depth for focusing in water units."},
         {"float", "fadeDepth", "22", "Depth where caustics fully fade out."},
+
+        {"group-line", "Reflection"},
+        {"float", "reflectionCausticStrength", "0", "Strength of focused light above water. Set to zero to disable reflected caustics."},
+        {"float", "reflectionCausticDistance", "3.2", "Maximum reflected light travel in water units."},
     },
     {
         {"MaterialObject", "mtl"},

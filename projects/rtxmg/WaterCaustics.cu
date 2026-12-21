@@ -107,24 +107,48 @@ __device__ __forceinline__ float4 opticalWave(const Surface& s,float2 q,float va
     return make_float4(-wave.dx,1.f,-wave.dz,wave.height);
 }
 
+// One sample per global corner, including the one-cell filter and the
+// adjacent quad. Neighboring 13 x 13 tiles otherwise repeat their halos.
+constexpr unsigned WaveSide=CausticSize+3;
+
+template<bool Reflect>
+__device__ __forceinline__ float4 opticalSample(const Surface& s,float2 q,float variance) {
+    float3 d=make_float3(0.f),n;
+    if(s.choppiness>0.f)waterCaustics::WaveField{s,variance}(q,d,n);
+    float clear=1.f;
+    float4 a=opticalWave<Reflect>(s,q-make_float2(d.x,d.z),variance,&clear);
+    // Unnormalized normals always have unit Y. Keep optical coverage here.
+    a.y=clear;
+    return a;
+}
+
+__global__ void opticalGrid(const Surface* surface,CausticMap map,float spacing,float4* samples) {
+    const unsigned x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=WaveSide || y>=WaveSide)return;
+    const float2 q=map.origin+make_float2(float(x)-1.f,float(y)-1.f)*map.pitch;
+    samples[y*WaveSide+x]=opticalSample<true>(*surface,q,spacing*spacing*.125f);
+}
+
 // Share wave queries among neighboring cells. Filtering the normal before
 // refraction suppresses striping at FFT texel boundaries that cannot be
 // removed by filtering the final illumination alone.
 constexpr unsigned Tile=16;
 constexpr unsigned Interior=Tile-3;
-__global__ void projectCells(const Surface* surface,CausticMap map,float spacing,float* energy) {
+template<bool Cached>
+__global__ void projectCells(const Surface* surface,CausticMap map,float spacing,float* energy,const float4* samples) {
     const int i=threadIdx.x,j=threadIdx.y;
     const int x=int(blockIdx.x*Interior)+i-1,y=int(blockIdx.y*Interior)+j-1;
     const float2 uv=make_float2(float(x),float(y));
     const float2 q=map.origin+uv*map.pitch;
-    const waterCaustics::WaveField field{*surface,spacing*spacing*.125f};
-    float3 d,n;
+    __shared__ float4 rows[Tile][Tile],cols[Tile][Tile];
     // Emit at equal areas in displaced space. Moving vertices horizontally
     // on flat water must not focus the light.
-    if(surface->choppiness>0.f)field(q,d,n);
-    else d=make_float3(0.f);
-    __shared__ float4 rows[Tile][Tile],cols[Tile][Tile];
-    rows[j][i]=opticalWave(*surface,q-make_float2(d.x,d.z),field.variance);
+    if constexpr(Cached) {
+        const auto ix=min(unsigned(x+1),WaveSide-1),iy=min(unsigned(y+1),WaveSide-1);
+        float4 a=samples[iy*WaveSide+ix];
+        a.y=1.f;
+        rows[j][i]=a;
+    } else rows[j][i]=opticalSample<false>(*surface,q,spacing*spacing*.125f);
     __syncthreads();
     if(i>0 && i<Tile-1)
         cols[j][i]=.5f*rows[j][i]+.25f*(rows[j][i-1]+rows[j][i+1]);
@@ -169,7 +193,9 @@ __global__ void reduceCells(const uint2* src,uint2* dst,unsigned size) {
 
 // Sample the same displaced optical surface used for refraction. Store the
 // reflected direction as horizontal displacement per unit vertical travel.
-__global__ void reflectedRays(const Surface* surface,ReflectionField f,ushort4* out) {
+template<bool Cached>
+__global__ void reflectedRays(const Surface* surface,ReflectionField f,ushort4* out,
+                              const float4* samples,float2 origin,float pitch) {
     const unsigned x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=f.width || y>=f.height)return;
     const auto& s=*surface;
@@ -177,11 +203,20 @@ __global__ void reflectedRays(const Surface* surface,ReflectionField f,ushort4* 
     const float radius=f.pitch;
     const waterCaustics::WaveField field{s,radius*radius*.5f};
     const float2 q=p+make_float2(s.center[0],s.center[2]);
-    float3 d=make_float3(0.f),n;
-    if(s.choppiness>0.f)field(q,d,n);
-    float clear=1.f;
-    const float4 a=opticalWave<true>(s,q-make_float2(d.x,d.z),field.variance,&clear);
-    n=normalize(make_float3(a.x,a.y,a.z));
+    float4 a;
+    if constexpr(Cached) {
+        // Check the exact world positions too. Large coordinates or a
+        // transformed pool can move sample centers off the shared lattice.
+        const float2 uv=(q-origin)/pitch;
+        const float2 id=make_float2(rintf(uv.x),rintf(uv.y));
+        const float2 point=origin+id*pitch;
+        if(id.x>=-1.f && id.y>=-1.f && id.x<=CausticSize+1 && id.y<=CausticSize+1 &&
+           point.x==q.x && point.y==q.y) {
+            a=samples[unsigned(id.y+1.f)*WaveSide+unsigned(id.x+1.f)];
+        } else a=opticalSample<true>(s,q,field.variance);
+    } else a=opticalSample<true>(s,q,field.variance);
+    const float clear=a.y;
+    const float3 n=normalize(make_float3(a.x,1.f,a.z));
     const float ci=fminf(1.f,fmaxf(0.f,dot(f.light,n)));
     const float3 r=2.f*ci*n-f.light;
     const float inv=1.f/fmaxf(.10f,r.y);
@@ -208,7 +243,13 @@ __device__ __forceinline__ void deposit(float4* dst,float4 moment,float w) {
 // Keep the optical grid at full resolution. A flux pixel integrates four
 // source cells. Bilinear deposits conserve flux through pixel edges, while
 // the finer surface remains available for the receiver's differential solve.
-__global__ void accumulateReflections(ReflectionField f,float baseHeight,float4* plane) {
+constexpr unsigned reflectionBlock=16;
+constexpr unsigned reflectionHalo=10;
+constexpr unsigned tileSide=reflectionBlock/2+2*reflectionHalo;
+constexpr unsigned tileCells=tileSide*tileSide;
+
+__device__ __forceinline__ void projectReflection(ReflectionField f,float baseHeight,float4* plane,
+                                                   float* tile,unsigned left,unsigned top) {
     const unsigned x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=f.width || y>=f.height)return;
     const ushort4 r=f.rays[y*f.width+x];
@@ -223,12 +264,52 @@ __global__ void accumulateReflections(ReflectionField f,float baseHeight,float4*
     if(!(p.x>=0.f && p.y>=0.f && p.x<width-1 && p.y<height-1))return;
     const unsigned i=unsigned(p.x),j=unsigned(p.y);
     const float dx=p.x-i,dy=p.y-j;
-    float4* cell=plane+(blockIdx.z*height+j)*width+i;
+    // Unsigned differences also reject hits to the left or above the tile.
+    // Keep a footprint together, including both taps along each dimension.
     const float4 flux=make_float4(slope.x,slope.y,elevation,1.f)*weight;
-    deposit(cell,flux,(1.f-dx)*(1.f-dy));
-    deposit(cell+1,flux,dx*(1.f-dy));
-    deposit(cell+width,flux,(1.f-dx)*dy);
-    deposit(cell+width+1,flux,dx*dy);
+    const auto splat=[&](unsigned stride,auto add) {
+        add(0,(1.f-dx)*(1.f-dy));
+        add(1,dx*(1.f-dy));
+        add(stride,(1.f-dx)*dy);
+        add(stride+1,dx*dy);
+    };
+    if(i-left<tileSide-1 && j-top<tileSide-1) {
+        // Separate channels keep adjacent deposits on different shared banks.
+        float* cell=tile+(j-top)*tileSide+(i-left);
+        splat(tileSide,[&](unsigned offset,float w) {
+            atomicAdd(cell+offset,flux.x*w);
+            atomicAdd(cell+offset+tileCells,flux.y*w);
+            atomicAdd(cell+offset+2*tileCells,flux.z*w);
+            atomicAdd(cell+offset+3*tileCells,flux.w*w);
+        });
+    } else {
+        float4* cell=plane+(blockIdx.z*height+j)*width+i;
+        splat(width,[&](unsigned offset,float w){deposit(cell+offset,flux,w);});
+    }
+}
+
+// Most rays stay near their source in the sheared grid. Reduce their
+// moments locally before merging overlapping tiles. Steep rays bypass
+// the tile entirely, so the halo size only affects performance.
+__global__ void accumulateReflections(ReflectionField f,float baseHeight,float4* plane) {
+    constexpr unsigned threads=reflectionBlock*reflectionBlock;
+    __shared__ float tile[4*tileCells];
+    const unsigned tid=threadIdx.y*reflectionBlock+threadIdx.x;
+    const unsigned left=blockIdx.x*(reflectionBlock/2)-reflectionHalo;
+    const unsigned top=blockIdx.y*(reflectionBlock/2)-reflectionHalo;
+    for(unsigned i=tid;i<4*tileCells;i+=threads)tile[i]=0.f;
+    __syncthreads();
+    projectReflection(f,baseHeight,plane,tile,left,top);
+    __syncthreads();
+    for(unsigned i=tid;i<tileCells;i+=threads) {
+        const float w=tile[i+3*tileCells];
+        if(w>0.f) {
+            const float4 flux=make_float4(tile[i],tile[i+tileCells],tile[i+2*tileCells],w);
+            // Only valid, in-bounds footprints can contribute positive flux.
+            const unsigned x=left+i%tileSide,y=top+i/tileSide;
+            deposit(plane+(blockIdx.z*(f.height/2)+y)*(f.width/2)+x,flux,1.f);
+        }
+    }
 }
 
 __global__ void storeReflections(ReflectionField f,float h,const float4* plane,ushort4* layer) {
@@ -296,15 +377,18 @@ void compositeReflections(const uchar4* layer,const float* depth,float3* output,
     if(error!=cudaSuccess)throw std::runtime_error(std::string("Water reconstruction: ")+cudaGetErrorString(error));
 }
 
-void buildReflectionField(const zeno_water_device::Surface* surface,zeno_water_device::ReflectionField field,ushort4* out,float* scratch) {
-    const dim3 grid((field.width+15)/16,(field.height+15)/16);
-    const dim3 block(16,16);
+static void buildReflectionField(const Surface* surface,ReflectionField field,ushort4* out,float* scratch,
+                                 const float4* samples,CausticMap map) {
+    constexpr unsigned side=reflectionBlock;
+    const dim3 grid((field.width+side-1)/side,(field.height+side-1)/side);
+    const dim3 block(side,side);
     const unsigned cells=field.width*field.height;
     auto plane=reinterpret_cast<float4*>(scratch);
     auto check=[](cudaError_t error) {
         if(error!=cudaSuccess)throw std::runtime_error(std::string("Water reflection: ")+cudaGetErrorString(error));
     };
-    reflectedRays<<<grid,block>>>(surface,field,out);
+    if(samples)reflectedRays<true><<<grid,block>>>(surface,field,out,samples,map.origin,map.pitch);
+    else reflectedRays<false><<<grid,block>>>(surface,field,out,nullptr,{},0.f);
     check(cudaGetLastError());
     // Four quarter-sized planes fit in the existing refraction scratch.
     const unsigned pixels=cells/4;
@@ -319,8 +403,8 @@ void buildReflectionField(const zeno_water_device::Surface* surface,zeno_water_d
     }
 }
 
-void projectCaustics(const zeno_water_device::Surface* surface,zeno_water_device::CausticMap map,
-                     float spacing,float* scratch,uint2* texels) {
+static void projectCaustics(const Surface* surface,CausticMap map,float spacing,float* scratch,
+                            uint2* texels,const float4* samples) {
     using namespace zeno_water_device;
     constexpr unsigned n=CausticSize;
     constexpr dim3 block(16,16);
@@ -331,7 +415,8 @@ void projectCaustics(const zeno_water_device::Surface* surface,zeno_water_device
     };
     check(cudaMemsetAsync(scratch,0,n*n*sizeof(float4),0));
     constexpr unsigned count=(n+Interior-1)/Interior;
-    projectCells<<<dim3(count,count),block>>>(surface,map,spacing,scratch);
+    if(samples)projectCells<true><<<dim3(count,count),block>>>(surface,map,spacing,scratch,samples);
+    else projectCells<false><<<dim3(count,count),block>>>(surface,map,spacing,scratch,nullptr);
     check(cudaGetLastError());
     filterCells<<<grid,block>>>(scratch,texels);
     check(cudaGetLastError());
@@ -342,5 +427,25 @@ void projectCaustics(const zeno_water_device::Surface* surface,zeno_water_device
         check(cudaGetLastError());
         texels=next;
     }
+}
+
+void projectWaterLight(const Surface* surface,CausticMap map,float spacing,uint2* texels,
+                       ReflectionField field,ushort4* rays,float* scratch,bool wavesOnly) {
+    const unsigned cells=field.width*field.height;
+    float4* samples=nullptr;
+    // Variances must agree: spacing^2/8 for refraction, pitch^2/2 for reflection.
+    // An even width and height keep the float4 work area naturally aligned.
+    if(wavesOnly && texels && rays && field.pitch==map.pitch && spacing==2.f*map.pitch &&
+       (field.texels()-cells)*sizeof(ushort4)>=WaveSide*WaveSide*sizeof(float4)) {
+        // The reflection layers start after the ray slice. They are not
+        // written until both consumers have finished on the same stream.
+        samples=reinterpret_cast<float4*>(rays+cells);
+        constexpr unsigned extent=(WaveSide+15)/16;
+        opticalGrid<<<dim3(extent,extent),dim3(16,16)>>>(surface,map,spacing,samples);
+        const auto error=cudaGetLastError();
+        if(error!=cudaSuccess)throw std::runtime_error(std::string("Water optical grid: ")+cudaGetErrorString(error));
+    }
+    if(texels)projectCaustics(surface,map,spacing,scratch,texels,samples);
+    if(rays)buildReflectionField(surface,field,rays,scratch,samples,map);
 }
 } // namespace zeno::water

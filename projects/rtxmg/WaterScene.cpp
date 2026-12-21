@@ -9,8 +9,8 @@
 #include <stdexcept>
 
 namespace zeno::water {
-void projectCaustics(const zeno_water_device::Surface*,zeno_water_device::CausticMap,float,float*,uint2*);
-void buildReflectionField(const zeno_water_device::Surface*,zeno_water_device::ReflectionField,ushort4*,float*);
+void projectWaterLight(const zeno_water_device::Surface*,zeno_water_device::CausticMap,float,uint2*,
+                       zeno_water_device::ReflectionField,ushort4*,float*,bool);
 namespace {
 void check(cudaError_t error){if(error)throw std::runtime_error(std::string("Water scene CUDA: ")+cudaGetErrorString(error));}
 using zeno_water_device::CausticMap;
@@ -143,9 +143,12 @@ CausticMap projection(const SceneSurface& input,const View& view) {
     const float advance=.22f*CausticSize*pitch/std::max(1.e-8f,std::hypot(front(0),front(4),front(8)));
     eye[0]+=advance*front(0);
     eye[2]+=advance*front(8);
+    // At matching optical widths both projections use cell centers.
+    // Keep the phase fixed even if reflection is switched off or culled.
+    const float phase=optics.spacing==2.f*pitch ? .5f : 0.f;
     auto origin=[&](int axis,int dim) {
         const float center=!s.infinite && s.size[dim]<=.75f*CausticSize*pitch?s.center[axis]:eye[axis];
-        return (std::round(center/(8.f*pitch))*8.f-.5f*CausticSize)*pitch;
+        return (std::round(center/(8.f*pitch))*8.f-.5f*CausticSize+phase)*pitch;
     };
     const float z=optics.focusDepth;
     return {nullptr,{origin(0,0),origin(2,1)},pitch,sun,optics.ior,
@@ -295,6 +298,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
         if(sourceChanged){source.version=++p.nextVersion;changed=true;}
         if(contentChanged)source.contentVersion=++p.nextContentVersion;
         source.interfaceSun=sunInterface(input);
+        bool rebuildMap=false,rebuildField=false;
         auto map=projection(input,view);
         if(map.pitch>0.f && source.runtime->handle() && maps<MapLimit) {
             ++maps;
@@ -308,9 +312,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
                 if(!sourceChanged && hits.demand(source.slot)==Demand::None) {
                     map={}; // Cold view reentry uses direct evaluation until the next update.
                 } else {
-                    projectCaustics(source.runtime->launch().surfaces,map,input.caustics.spacing,p.scratch,source.texels);
-                    source.runtime->rendered(0,true);
-                    source.spacing=input.caustics.spacing;
+                    rebuildMap=true;
                 }
             }
             total.bytes+=mapBytes();
@@ -318,7 +320,6 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
             map={};
             if(source.texels){check(cudaFreeAsync(source.texels,0));source.texels=nullptr;}
         }
-        source.map=map;
         auto field=reflectionField(input,view);
         if(field.width && source.runtime->handle() && fields<MapLimit) {
             ++fields;
@@ -335,15 +336,24 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
             field.rays=source.rays;
             // Radiometry and receiver distance are uniforms. Only changes to
             // the wave field, grid or local light direction require a new pass.
-            if(contentChanged || !sameField(field,source.reflection)) {
-                buildReflectionField(source.runtime->launch().surfaces,field,source.rays,p.scratch);
-                source.runtime->rendered(0,true);
-            }
+            rebuildField=contentChanged || !sameField(field,source.reflection);
             total.bytes+=bytes;
         } else {
             field={};
             if(source.rays){check(cudaFreeAsync(source.rays,0));source.rays=nullptr;}
         }
+        if(rebuildMap || rebuildField) {
+            // Only writable outputs can be used for temporary wave samples.
+            // The other map may still hold a valid result for this frame.
+            // Shore and wake terms can depend on the reflection foam guide.
+            const bool wavesOnly=input.settings.shore.file.empty() && input.settings.wakes.empty();
+            projectWaterLight(source.runtime->launch().surfaces,map,input.caustics.spacing,
+                              rebuildMap?source.texels:nullptr,field,rebuildField?source.rays:nullptr,
+                              p.scratch,wavesOnly);
+            source.runtime->rendered(0,true);
+        }
+        if(rebuildMap)source.spacing=input.caustics.spacing;
+        source.map=map;
         source.reflection=field;
     }
     if(!maps && !fields && p.scratch){check(cudaFreeAsync(p.scratch,0));p.scratch=nullptr;}
