@@ -101,6 +101,7 @@ enum ShaderCompileFeature : unsigned int {
     ShaderFeatureSunReceiver = 256u,
     ShaderFeatureOpenOcean = 512u,
     ShaderFeatureWaterReflection = 1024u,
+    ShaderFeatureWaterCrest = 4096u,
     ShaderFeaturesAll = ShaderFeatureSharc | ShaderFeatureCaustics | ShaderFeatureLocalLights | ShaderFeatureHorizontalWater | ShaderFeatureWaterWake
 };
 ////these are all material independent stuffs;

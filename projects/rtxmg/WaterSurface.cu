@@ -28,7 +28,7 @@
 
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
-    if(wakeChop!=b.wakeChop ||
+    if(wakeChop!=b.wakeChop || crestDepth!=b.crestDepth ||
        !(shore==b.shore) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
        bubbleScattering!=b.bubbleScattering || bubbleFeedback!=b.bubbleFeedback ||
        (!wakes.empty() && !(conditions==b.conditions)) ||
@@ -713,6 +713,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             b.fieldTimes[i]=s.time;b.fieldLoopDurations[i]=s.loopDuration;b.fieldGenerations[i]=p.generations[i];
         }
         auto& d=b.uploadSurfaces.data[i];d={};d.field=ptr<const float4>(b.fields[i]->p);d.ocean=domains[i];
+        d.crestDepth=s.crestDepth;
         std::copy(s.center.begin(),s.center.end(),d.center);std::copy(s.size.begin(),s.size.end(),d.size);
         d.foamThreshold=s.foamThreshold;d.foamLifetime=lifetime;
         if((horizontal && s.foamThreshold<1.f) || !s.shore.file.empty() ||

@@ -756,7 +756,7 @@ extern "C" __global__ void __closesthit__radiance()
         const float scattered=air+crest;
         if(scattered>0.f) {
             const float diffuse=1.f-mats.specTrans;
-            const vec3 water=clamp(vec3(mats.transColor),vec3(0.f),vec3(1.f));
+            vec3 water=clamp(vec3(mats.transColor),vec3(0.f),vec3(1.f));
             // Surface froth keeps the authored foam color. Submerged
             // bubbles return light through a column of the water itself.
             vec3 bubbles=.72f*water;
@@ -766,6 +766,10 @@ extern "C" __global__ void __closesthit__radiance()
                     const float d=length/mats.transTintDepth;
                     return vec3(powf(tint.x,d),powf(tint.y,d),powf(tint.z,d));
                 };
+#ifdef ZENO_WATER_CREST
+                const auto* ocean=waterGeometry::surface();
+                if(crest>0.f && ocean && ocean->crestDepth>0.f)water=water*attenuation(ocean->crestDepth);
+#endif
                 if(air>0.f)bubbles=bubbles*attenuation(bubblePath);
             }
             const vec3 tint=air*bubbles+crest*water;

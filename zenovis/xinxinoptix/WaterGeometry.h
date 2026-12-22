@@ -140,6 +140,16 @@ __forceinline__ __device__ float backlight(const zeno_water_device::Surface& s,
     const float height=fminf(1.f,wave.height/(1.65f*s.amplitude));
     const float squeeze=fminf(1.f,fmaxf(0.f,-(d.xx+d.zz)*4.f));
     const float visibility=fminf(1.f,-dot(ray,up)*18.f)*fminf(1.f,dot(light,up)*18.f);
+#ifdef ZENO_WATER_CREST
+    if(s.crestDepth>0.f) {
+        // Limit the path length in a thin crest. At grazing incidence
+        // the exit is through the opposite face rather than the base.
+        const float elevation=fminf(-dot(ray,up),dot(light,up));
+        const float path=s.crestDepth*height/(.35f+.65f*elevation+.36f*squeeze);
+        const float scatter=1.f-expf(-path*(.24f+.9f*squeeze));
+        return fminf(.46f,.61f*key.w*visibility*forward*forward*scatter);
+    }
+#endif
     return .16f*key.w*visibility*forward*forward*height*(.18f+.82f*squeeze);
 }
 // Specialize the wave lookup so height-only hits carry no lateral derivatives.

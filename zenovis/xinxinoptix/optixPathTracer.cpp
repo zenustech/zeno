@@ -1853,6 +1853,7 @@ static unsigned waterFeatures()
     unsigned features = defaultScene.waterSettings.empty() ? 0u : OptixUtil::ShaderFeatureOpenOcean;
     for (const auto& [key, water] : defaultScene.waterSettings) {
         if (!water.infinite || !water.shore.file.empty()) features &= ~OptixUtil::ShaderFeatureOpenOcean;
+        if (water.infinite && water.crestDepth>0.f) features |= OptixUtil::ShaderFeatureWaterCrest;
         if (water.choppiness > 0.f) features |= OptixUtil::ShaderFeatureHorizontalWater;
         if (!water.wakes.empty()) features |= OptixUtil::ShaderFeatureWaterWake;
     }
@@ -2219,6 +2220,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             macros.emplace_back("--define-macro=ZENO_WATER_HEIGHT_ONLY=1");
         if (variant.kind == MegaGeometryKind::Water && !(key.second & OptixUtil::ShaderFeatureWaterWake))
             macros.emplace_back("--define-macro=ZENO_WATER_NO_WAKE=1");
+        if (variant.kind == MegaGeometryKind::Water && (key.second & OptixUtil::ShaderFeatureWaterCrest))
+            macros.emplace_back("--define-macro=ZENO_WATER_CREST=1");
         if (variant.kind == MegaGeometryKind::Water && (key.second & OptixUtil::ShaderFeatureWaterCaustics))
             macros.emplace_back("--define-macro=ZENO_WATER_CAUSTICS=1");
         queueSurface(key, variant.moduleIndex, std::move(macros));

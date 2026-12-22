@@ -121,6 +121,7 @@ struct Settings {
     uint32_t resolution=256, seed=42, maxClusters=8192, ellipse=0;
     bool infinite=false;
     float bubbleScattering=1.f,splashScale=1.f;
+    float crestDepth=0.f;
     float wakeChop=0.f;
     bool localFlip=false;
     bool stabilizeRR=false; // Scene-level postprocessing, independent of the FFT and GAS.
@@ -197,6 +198,8 @@ Settings readSettings(const Json& json) {
         throw std::runtime_error("Water bubble feedback must be in [0,2]");
     s.wakeChop=json.value("wakeChop",0.f);
     if(!(s.wakeChop>=0.f && s.wakeChop<=2.f))throw std::runtime_error("Invalid wake chop");
+    s.crestDepth=json.value("crestDepth",0.f);
+    if(!(s.crestDepth>=0.f && s.crestDepth<=10.f))throw std::runtime_error("Invalid water crest depth");
     s.localFlip=json.value("localFlip",false);
     if(!(s.bubbleScattering>=0.f && s.bubbleScattering<=4.f && s.splashScale>=0.f && s.splashScale<=4.f))
         throw std::runtime_error("Invalid water interaction parameters");

@@ -73,6 +73,7 @@ struct Surface {
     float2 foamPulse;
     unsigned long long bubbleTexture;
     float bubblePhase;
+    float crestDepth;
 };
 // Maps are in the water's rest plane. Each texel stores four depths at
 // the same flat-interface entry point, so oblique rays interpolate in phase.

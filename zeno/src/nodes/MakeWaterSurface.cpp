@@ -89,6 +89,8 @@ struct MakeWaterSurface : INode {
         if(current[0]!=0.f || current[1]!=0.f)settings["current"]={current[0],current[1]};
         const float wakeChop=parameter("wakeChop",0.f,0.f,2.f);
         if(wakeChop>0.f)settings["wakeChop"]=wakeChop;
+        const float crestDepth=parameter("crestDepth",0.f,0.f,10.f);
+        if(crestDepth>0.f)settings["crestDepth"]=crestDepth;
         const float spread=parameter("windSpread",0.f,0.f,90.f);
         if(spread>0.f && spread<1.f)throw std::runtime_error("Water wind spread must be zero or at least one degree");
         if(spread>0.f)settings["windSpread"]=spread;
@@ -153,6 +155,7 @@ ZENDEFNODE(MakeWaterSurface,{
      {"group-line","Crests and foam"},
      {"float","choppiness","0","Move water toward wave crests. 0 disables horizontal motion, 1 is natural and 2 exaggerates crests. Steep spectra are limited."},
      {"float","foamThreshold","0.24","Fractional area compression where whitecaps start. Lower values give more foam. Connect ShaderInputAttr waterFoam to your material."},
+     {"float","crestDepth","0","Optical path length at a backlit crest in metres. Zero uses the standard crest lighting."},
      {"float","foamLifetime","0","FFT whitecap lifetime in seconds. Zero uses only current crests. Requires choppiness."},
 
      {"group-line","Wake conditions"},
