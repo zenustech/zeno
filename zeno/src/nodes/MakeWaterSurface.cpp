@@ -4,6 +4,7 @@
 #include <zeno/extra/GlobalState.h>
 #include <tinygltf/json.hpp>
 #include <cmath>
+#include <algorithm>
 
 namespace zeno {
 struct MakeWaterSurface : INode {
@@ -100,6 +101,24 @@ struct MakeWaterSurface : INode {
             settings["peakEnhancement"]=parameter("peakEnhancement",3.3f,1.f,7.f);
             // The renderer measures amplitude as RMS height. Hs is four times RMS.
             settings["amplitude"]=.25f*parameter("significantHeight",1.f,0.f,400.f);
+            // Deep-water JONSWAP growth in dimensionless fetch (Apsley,
+            // Hydraulics 3, section 3.5.1). Limit the available fetch when
+            // the wind has not persisted long enough to develop the sea.
+            const double fetch=1000.*parameter("windFetch",0.f,0.f,10000.f);
+            if(fetch>0.) {
+                constexpr double g=9.81;
+                const double u=parameter("windSpeed",3.f,0.f,100.f);
+                const double seconds=3600.*parameter("windDuration",0.f,0.f,8760.f);
+                if(u>0.) {
+                    double x=g*fetch/(u*u);
+                    if(seconds>0.)x=std::min(x,std::pow(g*seconds/(68.8*u),1.5));
+                    settings["amplitude"]=.25*u*u/g*std::min(.2433,.0016*std::sqrt(x));
+                    settings["peakPeriod"]=u/g*std::min(8.134,.286*std::cbrt(x));
+                } else {
+                    settings["amplitude"]=0.f;
+                    settings["peakPeriod"]=0.f;
+                }
+            }
         }
         const float swell=parameter("swellHeight",0.f,0.f,400.f);
         if(swell>0.f) {
@@ -107,6 +126,11 @@ struct MakeWaterSurface : INode {
             if(!std::isfinite(direction[0])||!std::isfinite(direction[1])||(!direction[0]&&!direction[1]))
                 throw std::runtime_error("Water swell requires a finite nonzero direction");
             settings["swellHeight"]=swell;
+            const float gamma=parameter("swellEnhancement",0.f,0.f,7.f);
+            if(gamma>0.f) {
+                if(gamma<1.f)throw std::runtime_error("Swell peak enhancement must be zero or at least one");
+                settings["swellEnhancement"]=gamma;
+            }
             settings["swellDirection"]={direction[0],direction[1]};
             settings["swellPeriod"]=parameter("swellPeriod",10.f,.1f,100.f);
             settings["swellSpread"]=parameter("swellSpread",10.f,1.f,90.f);
@@ -135,7 +159,7 @@ ZENDEFNODE(MakeWaterSurface,{
      {"group-line","Wind waves"},
      {"enum Phillips JONSWAP","spectrum","Phillips","Wind wave model. Swell can be added to either model."},
      {"vec2f","windDirection","1,0","Local X,Z direction of travel. Symmetric Phillips waves use this as their axis."},
-     {"float","windSpeed","3","Wind speed in m/s. JONSWAP uses this only when peakPeriod is zero."},
+     {"float","windSpeed","3","Wind speed in m/s for Phillips, automatic wind period and fetch."},
      {"float","windSpread","0","Half-power angle in degrees toward windDirection (1 to 90). Zero keeps Phillips symmetric or uses 35 degrees for JONSWAP."},
 
      {"group-line","Phillips"},
@@ -144,11 +168,14 @@ ZENDEFNODE(MakeWaterSurface,{
      {"group-line","JONSWAP"},
      {"float","significantHeight","1","JONSWAP significant wave height in metres. Zero disables wind waves."},
      {"float","peakPeriod","0","JONSWAP peak period in seconds. Zero estimates it as 0.8 times wind speed in m/s."},
+     {"float","windFetch","0","Wind fetch in km. Positive values derive JONSWAP height and period from the wind in deep water."},
+     {"float","windDuration","0","Wind duration in hours for positive fetch. Zero assumes steady wind."},
      {"float","peakEnhancement","3.3","JONSWAP peak sharpness from 1 to 7."},
 
      {"group-line","Swell"},
      {"float","swellHeight","0","Independent swell significant height in metres. Zero disables swell."},
      {"vec2f","swellDirection","1,0","Local X,Z direction the swell travels toward."},
+     {"float","swellEnhancement","0","Zero uses narrow Gaussian swell. Values 1..7 select a second JONSWAP peak."},
      {"float","swellPeriod","10","Peak swell period in seconds."},
      {"float","swellSpread","10","Swell half-power angle in degrees from 1 to 90."},
 

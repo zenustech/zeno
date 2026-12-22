@@ -15,7 +15,7 @@ inline double windPeriod(const Settings& s) {
 inline void validateSea(const Settings& s) {
     const auto& a=s.sea;
     const auto in=[](float v,float lo,float hi){return v>=lo && v<=hi;};
-    if(!in(a.peakPeriod,0,100)||!in(a.peakEnhancement,1,7)||
+    if((a.swellEnhancement!=0.f && !in(a.swellEnhancement,1,7)) || !in(a.peakPeriod,0,100)||!in(a.peakEnhancement,1,7)||
        (a.windSpread!=0.f&&!in(a.windSpread,1,90))||!in(a.swellHeight,0,400)||
        !in(a.swellPeriod,.1f,100)||!in(a.swellSpread,1,90)||!in(s.rmsHeight(),0,100))
         throw std::runtime_error("Invalid wind spectrum or swell parameters");
@@ -106,7 +106,8 @@ inline void addLayer(const Settings& s,bool swell,float2* coefficients,Moments& 
             // Zero spread on Phillips preserves its original symmetric cos^2.
             const double c=(kx*wx+kz*wz)/k;
             const double directional=spread>0. ? std::pow(std::clamp(.5*(1.-c),0.,1.),exponent) : c*c;
-            const double density=spectral?density2D(k,s.depth,peak,a.peakEnhancement,swell)*directional:
+            const double gamma=swell?a.swellEnhancement:a.peakEnhancement;
+            const double density=spectral?density2D(k,s.depth,peak,gamma,swell && gamma==0.)*directional:
                 std::exp(-1./(k2*L*L))*directional*std::exp(-k2*.0004)/(k2*k2);
             // Integrate once across all cascades using relative cell area.
             const double p=density*weight*scale*scale;

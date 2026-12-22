@@ -11,10 +11,12 @@ namespace zeno::water {
 struct SeaState {
     bool jonswap=false;
     float peakPeriod=0.f, peakEnhancement=3.3f, windSpread=0.f;
+    float swellEnhancement=0.f;
     float swellHeight=0.f, swellPeriod=10.f, swellSpread=10.f;
     std::array<float,2> swellDirection{1.f,0.f};
     bool operator==(const SeaState& b) const {
-        return jonswap==b.jonswap && peakPeriod==b.peakPeriod && peakEnhancement==b.peakEnhancement &&
+        return swellEnhancement==b.swellEnhancement && jonswap==b.jonswap &&
+               peakPeriod==b.peakPeriod && peakEnhancement==b.peakEnhancement &&
                windSpread==b.windSpread && swellHeight==b.swellHeight && swellPeriod==b.swellPeriod &&
                swellSpread==b.swellSpread && swellDirection==b.swellDirection;
     }
@@ -150,6 +152,7 @@ Settings readSettings(const Json& json) {
     sea.peakPeriod=json.value("peakPeriod",sea.peakPeriod);
     sea.peakEnhancement=json.value("peakEnhancement",sea.peakEnhancement);
     sea.windSpread=json.value("windSpread",sea.windSpread);
+    sea.swellEnhancement=json.value("swellEnhancement",0.f);
     sea.swellHeight=json.value("swellHeight",sea.swellHeight);
     sea.swellDirection=json.value("swellDirection",sea.swellDirection);
     sea.swellPeriod=json.value("swellPeriod",sea.swellPeriod);
