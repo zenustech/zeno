@@ -77,6 +77,8 @@ struct MakeWaterSurface : INode {
                 throw std::runtime_error(std::string("Water ")+name+" is out of range");
             return v;
         };
+        const float wakeChop=parameter("wakeChop",0.f,0.f,2.f);
+        if(wakeChop>0.f)settings["wakeChop"]=wakeChop;
         const float spread=parameter("windSpread",0.f,0.f,90.f);
         if(spread>0.f && spread<1.f)throw std::runtime_error("Water wind spread must be zero or at least one degree");
         if(spread>0.f)settings["windSpread"]=spread;
@@ -144,6 +146,7 @@ ZENDEFNODE(MakeWaterSurface,{
      {"float","foamLifetime","0","Trail duration in seconds. Zero uses only current crests. Foam requires choppiness."},
 
      {"group-line","Wake interaction"},
+     {"float","wakeChop","0","Lateral compression of dispersive ship waves from 0 to 2. Zero preserves the linear wake."},
      {"float","bubbleFeedback","1","Wake bubble drag transferred to the surrounding water, from 0 to 2. Zero disables feedback."},
      {"float","bubbleScattering","1","Submerged bubble scattering strength from 0 to 4. Zero disables the aerated layer."},
      {"float","splashScale","1","Impact spray and detached sheet strength from 0 to 4. Zero disables splashes."},

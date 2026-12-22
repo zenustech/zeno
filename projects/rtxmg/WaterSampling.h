@@ -848,13 +848,45 @@ __device__ __forceinline__ void addFlow(const Surface& s,float x,float z,Sample&
     // Raise only the dense, freshly churned part of a wake. All three
     // callers (geometry, shading and motion) see exactly the same height.
     if(film>.012f) {
-        constexpr float ramp=3.5f;
+        constexpr float ramp=1.85f;
+        // Break up the layer on the scale of a propeller eddy. Weight
+        // both the optical density and the actual crest by the local
+        // concentration so holes cut through the aerated layer.
+        float2 eddy;
+        const float field=foamNoise(1.65f*x+.87f*z,1.65f*z-.87f*x,&eddy);
+        const float t=fminf(1.f,fmaxf(0.f,(field-.16f)*1.48f));
+        const float mix=t*t*(3.f-2.f*t);
         const float cap=fminf(1.f,(film-.012f)*ramp);
-        const float slope=gain*grid.scale*ramp/65535.f;
+        const float depth=cap*(.36f+.64f*mix);
+        const float dc=cap*.64f*6.f*t*(1.f-t)*1.48f;
+        const float slope=cap<1.f?gain*grid.scale*ramp*(.36f+.64f*mix)/65535.f:0.f;
         const float d0=float(c0&65535),d1=float(c1&65535),d2=float(c2&65535),d3=float(c3&65535);
         const float du=slope*((1-b)*(d1-d0)+b*(d3-d2));
         const float dv=slope*((1-a)*(d2-d0)+a*(d3-d1));
-        foamCap(wave,guide,x,z,.014f,cap,du,dv);
+        // The flow grid is Eulerian. Pull its gradient back to the
+        // rest plane before combining it with the moving foam detail.
+        const float sx=d?du*(1.f+d->xx)+dv*d->zx:du;
+        const float sz=d?dv*(1.f+d->zz)+du*d->xz:dv;
+        foamCap(wave,guide,x,z,.065f,depth,sx+dc*(1.65f*eddy.x-.87f*eddy.y),
+                sz+dc*(1.65f*eddy.y+.87f*eddy.x));
+        if(foam && grid.film) {
+            // Filter fine, moving surface parcels back to the coarse
+            // solution as the projected footprint exceeds a film texel.
+            const float scale=grid.scale*FilmScale;
+            const float weight=1.f-wakeRamp((12.f*area*scale*scale-.42f)*.38f);
+            if(weight>0.f) {
+                const float U=u*FilmScale,V=v*FilmScale;
+                const int I=int(U),J=int(V);
+                const float A=U-I,B=V-J;
+                const auto* q=grid.film+J*FilmSize+I;
+                const float high=((1.f-B)*((1.f-A)*q[0]+A*q[1])+
+                                   B*((1.f-A)*q[FilmSize]+A*q[FilmSize+1]))/255.f;
+                // Keep some coarse coverage for breaking waves and
+                // entrained air that have no surface particle yet.
+                film+=weight*.66f*(gain*high-film);
+            }
+        }
+        film=.012f+(film-.012f)*(.39f+.61f*mix);
     }
     if(!foam)return;
     if(air)*air+=(1.f-*air)*gain*bilerp(c0>>16,c1>>16,c2>>16,c3>>16)/65535.f;

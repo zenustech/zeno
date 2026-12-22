@@ -135,6 +135,42 @@ static __global__ void finishGravity(const float2* surface,float2* bulk,const fl
     bulk[id]={bounded(absorb*(wave.x+equilibrium(i+dx,j+dz,f)),.38f),bounded(absorb*wave.y,3.f)};
 }
 
+// Riesz transform of the current free wave. The input packs height
+// and vertical velocity into a single complex FFT. Recover height first,
+// then pack the two real horizontal offsets into one inverse FFT.
+static __global__ void waveOffsets(float2* spectrum) {
+    const int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    const int i=y*N+x,j=((N-y)%N)*N+(N-x)%N;
+    if(i>j)return;
+    if(i==j){spectrum[i]={};return;}
+    const auto a=spectrum[i],b=spectrum[j];
+    const float re=.5f*(a.x+b.x),im=.5f*(a.y-b.y);
+    const int k=x>N/2?x-N:x,l=y>N/2?y-N:y;
+    const float inv=rsqrtf(float(k*k+l*l))/pixels;
+    const float u=x==N/2?0.f:k*inv,v=y==N/2?0.f:l*inv;
+    spectrum[i]={-u*im-v*re,u*re-v*im};
+    spectrum[j]={ u*im+v*re,-u*re+v*im};
+}
+
+static __global__ void chopWave(const float2* offsets,const float2* input,float2* output,float amount) {
+    const int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    const int i=y*N+x;
+    const float fade=__saturatef((min(min(x,N-1-x),min(y,N-1-y))-2)/32.f);
+    if(fade==0.f){output[i]=input[i];return;}
+    // Clamp the inverse map to a sub-cell excursion near breaking.
+    // Quadratic interpolation avoids damping the crest on translation.
+    const auto delta=offsets[i];
+    const float r=amount*fade;
+    const float f=-r*rsqrtf(1.f+2.f*r*r*(delta.x*delta.x+delta.y*delta.y));
+    const float dx=delta.x*f,dy=delta.y*f;
+    auto interp=[](float2 a,float2 b,float2 c,float t) {
+        auto q=[&](float l,float m,float h){return m+.5f*t*((h-l)+t*(l+h-2.f*m));};
+        return make_float2(q(a.x,b.x,c.x),q(a.y,b.y,c.y));
+    };
+    auto row=[&](int j){return interp(input[j-1],input[j],input[j+1],dx);};
+    output[i]=interp(row(i-N),row(i),row(i+N),dy);
+}
+
 // The cuFFT plan belongs to the stream's timeline, never to a checkpoint.
 // The consumed current buffer is scratch until the next integration step.
 class Airy {
@@ -147,6 +183,22 @@ public:
     Airy(const Airy&)=delete;
     Airy& operator=(const Airy&)=delete;
     ~Airy(){if(plan)cufftDestroy(plan);}
+    float2* chop(Waves* pool,unsigned phase,float cell,float amount,cudaStream_t stream) {
+        auto* src=pool->gravity[phase];
+        if(!plan)return src;
+        auto* dst=pool->gravity[1-phase];
+        auto* scratch=reinterpret_cast<float2*>(pool->state[1-phase]);
+        check(cufftSetStream(plan,stream));
+        check(cufftSetWorkArea(plan,scratch));
+        check(cufftExecC2C(plan,src,dst,CUFFT_FORWARD));
+        const dim3 block(32,8),grid(N/32,N/8);
+        waveOffsets<<<grid,block,0,stream>>>(dst);
+        check(cufftExecC2C(plan,dst,dst,CUFFT_INVERSE));
+        chopWave<<<grid,block,0,stream>>>(dst,src,scratch,amount/cell);
+        const auto err=cudaMemcpyAsync(dst,scratch,pixels*sizeof(float2),cudaMemcpyDeviceToDevice,stream);
+        if(err!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(err));
+        return dst;
+    }
     void advance(Waves* pool,unsigned phase,int sx,int sz,const Forces& f,cudaStream_t stream) {
         if(!plan) {
             cufftHandle tmp{};

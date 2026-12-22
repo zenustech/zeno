@@ -14,7 +14,7 @@ constexpr int N=FlowSize, pixels=N*N, capacity=131072;
 constexpr size_t outputBytes=pixels*sizeof(float4);
 struct Particle {
     float x,z,y,life; // y relative to the surface, negative for submerged air
-    float vx,vz,vy,weight;
+    float vx,vz,vy,weight; // At y=0, negative vy encodes remaining crest transport time.
 };
 struct Waves {
     float2 gravity[2][pixels]; // radiated height and vertical velocity
@@ -40,6 +40,7 @@ struct Frame {
     HullProfile profiles[MaxWakes];
     float feedback;
     float depth;
+    float chop;
 };
 struct Hull {
     float x,z,fx,fz,speed,turn,beam,length,draft,foam,jet;
@@ -171,7 +172,7 @@ static __global__ void integrate(const float4* src,float4* dst,int sx,int sz,For
         float side=shove*(9.f*entry-4.f*exit)*q*wet/halfBeam;
         float along=shove*wet*(1.7f*entry-.6f*exit);
         const float rail=bell((fabsf(q)-halfBeam)*6.f)*entry;
-        air+=dt*w.foam*w.speed*.28f*rail;
+        air+=dt*w.foam*w.speed*.86f*rail;
         // A propeller drives a stern jet with two counter-rotating shear
         // layers. Shed alternating vortices into the current, then leave
         // them to advect in the grid. The outside of a turn gets more wash.
@@ -193,7 +194,11 @@ static __global__ void integrate(const float4* src,float4* dst,int sx,int sz,For
                 along+=curl*dq;
                 side+=curl*da;
             }
-            air+=impulse*w.foam*1.75f*jet;
+            // The jet entrains air along the shear layers. Avoid a solid
+            // streak of foam down its centreline.
+            const float shear=bell(5.2f*(fabsf(lane)-.29f));
+            const float planing=__saturatef(w.speed*rsqrtf(9.81f*w.length)-.35f);
+            air+=impulse*w.foam*((.28f-.23f*planing)*jet+(1.45f-.60f*planing)*shear*bell(1.9f*(aft-.31f))*(1.f+.53f*pulse));
         }
         vx+=w.fx*along+w.fz*side;
         vz+=w.fz*along-w.fx*side;
@@ -211,7 +216,7 @@ __device__ inline float rand01(unsigned& state) {
     return float((x^(x>>22u))>>8)*5.96046448e-8f;
 }
 
-__device__ inline Particle emit(const Hull& w,unsigned seed,float dt) {
+__device__ inline Particle emit(const Hull& w,unsigned seed,float dt,float time) {
     const float speed=__saturatef(w.speed*.18f);
     if(w.foam<=0.f || speed<=0.f)return {};
     const float side=rand01(seed)<.5f?-1.f:1.f;
@@ -233,12 +238,41 @@ __device__ inline Particle emit(const Hull& w,unsigned seed,float dt) {
             1.2f+rand01(seed)*1.9f,.11f*w.speed*w.fx+w.fz*drift,
             .11f*w.speed*w.fz-w.fx*drift,airborne?.8f+surge:.18f,strength};
     }
+    // A bow breaker propagates through the liquid faster than a parcel
+    // drifts. Carry the front in world space, then release the aerated
+    // parcels into the local flow at different times behind the lip.
+    const float froude=w.speed*rsqrtf(9.81f*w.length);
+    const float plane=__saturatef((froude-.18f)*2.3f);
+    const float drive=plane*__saturatef(15.f*w.draft/w.beam);
+    if(rand01(seed)<.68f*drive) {
+        const bool bow=rand01(seed)<.78f;
+        const float jitter=rand01(seed)+rand01(seed)-1.f;
+        const float forward=(bow?.325f:-.46f)*w.length+dt*(.5f-rand01(seed))*w.speed;
+        const auto edges=section(w,forward);
+        const float beam=side>0.f?edges.y:-edges.x;
+        const float reach=__saturatef((beam/w.beam)*2.f);
+        const float spread=side*(fmaxf(.23f*w.beam,beam)+(.058f+.14f*jitter)*w.beam);
+        const float group=fminf(.32f*w.speed,.268f*sqrtf(9.81f*w.length));
+        const float u=rand01(seed);
+        // Neighboring parcels leave together as a breaking crest. Vary
+        // lateral speed and entrained air by the passage of each surge.
+        const float phase=time*sqrtf(9.81f/w.beam);
+        const float surge=.62f*__sinf(8.3f*phase+side)+.38f*__sinf(15.4f*phase-2.f*side);
+        const float drift=side*group*(bow?.91f:.24f)*
+                          (.96f+.097f*jitter+.105f*side*w.turn+.126f*surge);
+        const float along=(bow?.052f:-.09f)*w.speed;
+        const float duration=(bow?3.f:2.f)*(.075f+.925f*u);
+        const float mass=w.foam*speed*(.45f+.55f*reach)*(.75f+rand01(seed))*(bow?2.65f+.93f*surge:1.17f);
+        return {w.x+w.fx*forward+w.fz*spread,w.z+w.fz*forward-w.fx*spread,0.f,
+                duration+.75f+1.6f*rand01(seed),w.fx*along+w.fz*drift,
+                w.fz*along-w.fx*drift,-duration,mass};
+    }
     const float r=rand01(seed),r2=rand01(seed);
     const bool jet=w.jet && r<.61f;
     const bool rail=!jet && r2<.63f;
     const float a=jet?.49f*w.length+rand01(seed)*.35f*w.beam:
         rail?(-.42f+.29f*rand01(seed))*w.length:(.32f+.19f*rand01(seed))*w.length;
-    const float q=jet?(rand01(seed)+rand01(seed)-1.f)*.39f:
+    const float q=jet?side*(.23f+(rand01(seed)+rand01(seed)-1.f)*.32f):
         side*(.29f+.22f*rand01(seed)+(rail?.36f*a/w.length:0.f));
     const float outer=__saturatef(.5f+side*w.turn*.5f);
     const float vx=w.speed*(jet?-.13f-.34f*rand01(seed):.04f+.22f*rand01(seed));
@@ -247,7 +281,7 @@ __device__ inline Particle emit(const Hull& w,unsigned seed,float dt) {
     const float air=rand01(seed);
     const float y=air<(jet?.50f:.16f)?-.18f*rand01(seed):0.f;
     const float vy=y<0.f?.10f+.24f*rand01(seed):air>.93f?speed*(.4f+rand01(seed)):0.f;
-    const float strength=w.foam*speed*speed*(jet?1.f:.36f)*(.5f+rand01(seed));
+    const float strength=w.foam*speed*speed*(jet?.76f-.44f*drive:.56f)*(.5f+rand01(seed));
     const float forward=-a+dt*(.5f-rand01(seed))*w.speed;
     const float spread=w.beam*q*(jet?1.f:.48f+1.1f*rand01(seed));
     const float lifetime=jet?5.f+5.5f*rand01(seed):(2.f+5.9f*rand01(seed))*fminf(1.f,w.beam);
@@ -267,7 +301,7 @@ static __global__ void advect(Particle* particles,const float4* field,const floa
     const unsigned id=blockIdx.x*blockDim.x+threadIdx.x;
     const unsigned slot=(id-first)&(capacity-1);
     auto p=particles[id];
-    if(slot<births)p=emit(f.hulls[slot%f.count],sequence+slot,f.dt);
+    if(slot<births)p=emit(f.hulls[slot%f.count],sequence+slot,f.dt,f.time);
     if(p.life<=0.f) {if(slot<births)particles[id]={};return;}
     const float u=(p.x-f.x)/f.cell,v=(p.z-f.z)/f.cell;
     if(!(u>=1.f && u<N-2 && v>=1.f && v<N-2)) {particles[id]={};return;}
@@ -384,15 +418,18 @@ static __global__ void publish(const float4* state,const float2* gravity,const u
     // case and the nonbreaking flanks purely specular.
     const float curve=(4.f*w->x-w[1].x-w[-1].x-w[N].x-w[-N].x)/(cell*cell);
     const float steep=__saturatef(9.f*(w->x*curve-.016f));
-    const float breaking=.074f*steep*__saturatef(w->x*15.f)*__saturatef(.56f+w->y)*__saturatef(m.w*235.f);
-    const float foam=fade*breaking+fade*.40f*(1.f-__expf(-gain*mass-.12f*m.w));
+    const float breaking=.32f*steep*__saturatef(w->x*15.f)*__saturatef(.56f+w->y)*__saturatef(m.w*235.f);
+    // Dense surface parcels hide the darker liquid. Account for
+    // freshly entrained air at the rails before parcels resurface.
+    const float coverage=1.f-__expf(-2.68f*gain*mass-.73f*m.w);
+    const float foam=fade*(coverage+breaking*(1.f-coverage));
     const float bubbles=fade*.29f*(1.f-__expf(-1.9f*gain*air-.85f*m.w));
     const unsigned packed=unsigned(foam*65535.f+.5f)|(unsigned(bubbles*65535.f+.5f)<<16);
     // Coverage saturates even as parcels continue to pack together.
     // Resolve their drained mass as an additional, smoothly limited foam
     // layer. The gradient differentiates the binomial smoothing footprint.
     const float column=gain*mass;
-    const float lift=fade*fminf(.042f,.30f*cell);
+    const float lift=fade*fminf(.070f,.56f*cell);
     const float inv=1.f/(.8f+column);
     const float grad=2.f*lift*.8f*gain*inv*inv/cell;
     cells[id]=make_float4(height+lift*column*inv,dx+grad*mx,dz+grad*mz,__uint_as_float(packed));
@@ -417,7 +454,7 @@ public:
     static Frame planAfter(const Settings& s,const Frame& last) {
         Frame a{};
         a.count=unsigned(s.wakes.size());a.cell=spacing(s);a.time=s.time;
-        a.flipEnabled=s.localFlip;a.depth=s.depth;a.feedback=s.bubbleFeedback;
+        a.flipEnabled=s.localFlip;a.depth=s.depth;a.feedback=s.bubbleFeedback;a.chop=s.wakeChop;
         a.splashScale=s.splashScale;a.scattering=s.bubbleScattering;
         float longest=0.f;
         for(unsigned i=0;i<a.count;++i) {
@@ -552,8 +589,12 @@ public:
                 pool->gravity[current],a.cell,a.feedback);
             sequence+=births;
         }
+        // The solver state remains linear. Publication and queries see
+        // the same horizontally displaced elevation on the Eulerian grid.
+        auto* gravity=pool->gravity[current];
+        if(a.chop>0.f && age>0.f)gravity=airy.chop(pool,current,a.cell,a.chop,stream);
         if(!white)out.cells=cells=pool->state[1-current];
-        publish<<<grid,block,0,stream>>>(pool->state[current],pool->gravity[current],white?white->density:nullptr,cells,a.cell);
+        publish<<<grid,block,0,stream>>>(pool->state[current],gravity,white?white->density:nullptr,cells,a.cell);
         checked(cudaGetLastError());
         last=a;
         return out;

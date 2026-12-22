@@ -29,7 +29,8 @@
 
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
-    if(!(shore==b.shore) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
+    if(wakeChop!=b.wakeChop ||
+       !(shore==b.shore) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
        bubbleScattering!=b.bubbleScattering || bubbleFeedback!=b.bubbleFeedback ||
        waterlines!=b.waterlines || profiles!=b.profiles)return false;
     const auto fields=[](const auto& w){return std::tie(w.x,w.z,w.fx,w.fz,w.speed,w.width,w.length,w.hullLength,w.wavelength,w.amplitude,w.foam,w.phase,w.phaseRate,w.propeller,w.impulseDuration,w.groupSpeed,w.entryAspect);};
@@ -775,7 +776,11 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             interaction->cells.reserve(flow::workspaceBytes(true,s.localFlip),p.stream);
             const size_t liquidBytes=flow::publishedBytes(flow::reservedSheets(s));
             const bool aerated=frame.scattering>0.f;
-            output->reserve(liquidBytes+(aerated?flow::profileBytes:0),p.stream);
+            const bool fineFilm=std::any_of(s.wakes.begin(),s.wakes.end(),[](const auto& w) {
+                return w.impulseDuration==0.f && w.foam>0.f && w.amplitude>0.f;
+            });
+            const size_t filmOffset=liquidBytes+(aerated?flow::profileBytes:0);
+            output->reserve(filmOffset+(fineFilm?flow::filmPixels:0),p.stream);
             auto* store=ptr<flow::Storage>(interaction->cells.p);
             d.flow=interaction->solver.update(frame,store,ptr<float4>(output->p),p.stream);
             if(aerated) {
@@ -790,6 +795,19 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
                 flow::bubbleProfile<<<flow::pixels/256,256,0,p.stream>>>(d.flow.cells,bins,layers);
                 check(cudaGetLastError());
                 d.flow.bubbleLayers=layers;
+            }
+            if(fineFilm) {
+                // Reuse the bubble histogram workspace after its last read.
+                constexpr size_t bytes=flow::filmPixels*sizeof(unsigned);
+                p.staging.reserve(bytes,p.stream);
+                auto* bins=ptr<unsigned>(p.staging.p);
+                auto* film=ptr<unsigned char>(output->p+filmOffset);
+                check(cudaMemsetAsync(bins,0,bytes,p.stream));
+                flow::depositFilm<<<flow::capacity/256,256,0,p.stream>>>(store->white.drops,bins,d.flow);
+                flow::filterFilm<<<dim3(FilmSize/32,FilmSize/8),dim3(32,8),0,p.stream>>>(
+                    bins,film,d.flow.scale*FilmScale);
+                check(cudaGetLastError());
+                d.flow.film=film;
             }
         } else {
             if(output){output->release(p.stream);output.reset();}
@@ -957,6 +975,7 @@ void Runtime::commitMotion() {
             if(!sameFields)check(cudaMemcpyAsync(ptr<void>(dst),surface.flow.cells,n,cudaMemcpyDeviceToDevice,0));
             surface.flow.cells=ptr<const float4>(dst);
             surface.flow.bubbleLayers=nullptr;
+            surface.flow.film=nullptr;
             if(surface.flow.sheetSlots)surface.flow.sheets=ptr<const Sheet>(dst+flow::outputBytes);
             dst+=n;
         }

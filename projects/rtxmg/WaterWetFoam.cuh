@@ -28,6 +28,44 @@ static __global__ void collectAir(const Particle* particles,int4* moments,Forces
     splat(id+N,(1-u)*v);splat(id+N+1,u*v);
 }
 
+// Publish a sharper surface film from the existing parcels. No second
+// simulation, extra checkpoint or history copy is required. Bilinear
+// splats integrate the short streak traced by a fast moving parcel.
+constexpr size_t filmPixels=size_t(FilmSize)*FilmSize;
+static __global__ void depositFilm(const Particle* drops,unsigned* bins,FlowField field) {
+    const auto p=drops[blockIdx.x*blockDim.x+threadIdx.x];
+    if(p.life<=0.f || p.y<0.f || p.y>.035f)return;
+    const float scale=field.scale*FilmScale;
+    const float u=(p.x-field.x)*scale,v=(p.z-field.z)*scale;
+    const float mass=512.f*fminf(6.f,p.weight)*__saturatef(p.life)*__saturatef(1.f-p.y*28.f);
+    const float dt=fminf(.023f*scale,.78f*rsqrtf(.01f+p.vx*p.vx+p.vz*p.vz));
+    #pragma unroll
+    for(int sign=-3;sign<=3;sign+=2) {
+        const float x=u+sign*dt*p.vx,y=v+sign*dt*p.vz;
+        if(!(x>=0.f && x<FilmSize-1 && y>=0.f && y<FilmSize-1))continue;
+        const int i=int(x),j=int(y),id=j*FilmSize+i;
+        const float a=x-i,b=y-j;
+        atomicAdd(bins+id,__float2uint_rn(mass*(1.f-a)*(1.f-b)));
+        atomicAdd(bins+id+1,__float2uint_rn(mass*a*(1.f-b)));
+        atomicAdd(bins+id+FilmSize,__float2uint_rn(mass*(1.f-a)*b));
+        atomicAdd(bins+id+FilmSize+1,__float2uint_rn(mass*a*b));
+    }
+}
+static_assert(capacity*2048ull*6<0xffffffffull);
+
+static __global__ void filterFilm(const unsigned* bins,unsigned char* coverage,float scale) {
+    const int i=blockIdx.x*blockDim.x+threadIdx.x,j=blockIdx.y*blockDim.y+threadIdx.y;
+    const int id=j*FilmSize+i;
+    if(i<1 || j<1 || i>=FilmSize-1 || j>=FilmSize-1){coverage[id]=0;return;}
+    auto row=[](const unsigned* p){return float(p[-1])+2.f*p[0]+p[1];};
+    const auto* p=bins+id;
+    const float mass=row(p-FilmSize)+2.f*row(p)+row(p+FilmSize);
+    const int edge=min(min(i,j),min(FilmSize-1-i,FilmSize-1-j));
+    const float fade=__saturatef((float(edge)/FilmScale-2.f)/32.f);
+    const float depth=mass*(.00034f*2.68f/(16.f*2048.f))*scale*scale;
+    coverage[id]=static_cast<unsigned char>(__float2uint_rn(255.f*fade*(1.f-__expf(-depth))));
+}
+
 // Reconstruct depths only when publishing a render bank. Keeping these
 // moments out of the timeline also handles a rewind with zero integration steps.
 static_assert(BubbleLayers==8);
@@ -126,7 +164,16 @@ __device__ inline float3 guideParcel(Particle& p,unsigned id,float ux,float uz,f
                                    const int4* grid,float u,float v,const Forces& f) {
     const float dt=f.dt;
     float3 reaction{};
-    if(p.y>0.f || (p.y==0.f && p.vy>0.f)) {
+    if(p.y==0.f && p.vy<0.f) {
+        // Preserve the propagation direction at emission through turns.
+        // Dissipate on steeper opposing slopes and hand off to normal
+        // foam transport once this part of the crest has broken.
+        const float face=__saturatef(p.vx*slopeX+p.vz*slopeZ);
+        p.vy=fminf(0.f,p.vy+dt*(1.f+.65f*face));
+        p.vx+=dt*(.13f*ux-.19f*slopeX);
+        p.vz+=dt*(.13f*uz-.19f*slopeZ);
+        p.weight*=1.f-dt*(.24f+.46f*face);
+    } else if(p.y>0.f || (p.y==0.f && p.vy>0.f)) {
         p.vx+=dt*.9f*(ux-p.vx);p.vz+=dt*.9f*(uz-p.vz);
         p.vy-=9.81f*dt;
         p.y=fmaxf(0.f,p.y+dt*p.vy);

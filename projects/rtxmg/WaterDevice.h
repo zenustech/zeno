@@ -41,6 +41,7 @@ struct ShoreField {
     float foamLift;
 };
 constexpr int FlowSize=512;
+constexpr int FilmScale=4,FilmSize=FlowSize*FilmScale;
 constexpr int BubbleLayers=8;
 constexpr float BubbleStep=.035f; // metres below the instantaneous surface
 // Detached sheets use the regular structured triangle template. Their
@@ -63,6 +64,7 @@ struct FlowField {
     const Sheet* sheets;
     unsigned sheetSlots;
     float scattering;
+    const unsigned char* film; // Fine coverage, for shading only.
     const unsigned* bubbleLayers; // Two planes of four packed extinction samples. Render banks only.
 };
 struct Surface {

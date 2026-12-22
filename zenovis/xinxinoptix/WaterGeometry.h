@@ -197,7 +197,10 @@ __forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float3* va
         attrs.proceduralTriangle=true;attrs.triangleUVs=uv;attrs.vertex_idx=make_uint3(0,1,2);
         const auto b=optixGetTriangleBarycentrics();
         const float tip=uv[0].y*(1-b.x-b.y)+uv[1].y*b.x+uv[2].y*b.y;
-        attrs.waterFoam=film->intensity*(.035f+.13f*tip*tip);
+        // Thinning sheets break up at the free rim first.
+        const float along=uv[0].x*(1-b.x-b.y)+uv[1].x*b.x+uv[2].x*b.y;
+        const float rim=zeno_water_device::foamNoise(8.f*along,3.f*tip);
+        attrs.waterFoam=film->intensity*(.064f+(.32f+.59f*rim)*tip*tip);
         attrs.waterBubbles=0.f;
         return;
     }
