@@ -20,13 +20,7 @@ struct Waves {
     float2 gravity[2][pixels]; // radiated height and vertical velocity
     float4 state[2][pixels]; // height, two current components, entrained air
 };
-struct Packet {
-    float4 origin[9],velocity[9];
-    float birth,launch,rx,rz;
-    unsigned generation;
-};
 struct Whitewater {
-    Packet packets[SheetsPerHull*MaxWakes];
     uint2 density[pixels];
     Particle drops[capacity];
 };
@@ -34,9 +28,10 @@ struct Storage { Waves waves; Whitewater white; };
 struct Frame {
     float time,cell,x,z;
     unsigned count,mask,anchor,flipEnabled;
-    float splashScale,scattering;
+    float scattering;
     Wake wakes[MaxWakes];
     Waterline shape[MaxWakes];
+    FoamSources sources[MaxWakes];
     HullProfile profiles[MaxWakes];
     float feedback;
     float depth;
@@ -44,16 +39,17 @@ struct Frame {
 };
 struct Hull {
     float x,z,fx,fz,speed,turn,beam,length,draft,foam,jet;
-    unsigned index;
     float wavelength;
     Waterline shape;
     float stern,bow,contact;
+    float planing,pressureCenter;
     float4 motion[HullProfile::count]; // lateral centre, tip, half-width, lateral velocity
+    FoamSources sources;
 };
 struct Forces {
     Hull hulls[MaxWakes];
     int count;
-    float x,z,cell,time,dt,splashScale,breakerGain,depth;
+    float x,z,cell,time,dt,breakerGain,depth;
 };
 
 }
@@ -71,6 +67,39 @@ inline float spacing(const Settings& s) {
 __device__ inline float bell(float x) {return __expf(-x*x);}
 __device__ inline float bounded(float x,float r){return fminf(r,fmaxf(-r,x));}
 
+// Flow is expressed in the moving hull's horizontal basis. The effective
+// draft drives surface pressure, while the source amplitude stays a gain.
+inline void wetHull(Hull& h,const Waterline& prev,float t) {
+    if(h.bow>h.stern)return; // The animated cage has its own cross sections.
+    auto& s=h.shape;
+    if(s.volume>=0.f && prev.volume>=0.f) {
+        auto lerp=[t](float a,float b){return a+(b-a)*t;};
+        s.stern=lerp(prev.stern,s.stern);s.bow=lerp(prev.bow,s.bow);
+        for(int i=0;i<2*Waterline::stations;++i)s.edge[i]=lerp(prev.edge[i],s.edge[i]);
+        s.volume=lerp(prev.volume,s.volume);s.area=lerp(prev.area,s.area);
+        s.center=lerp(prev.center,s.center);s.trim=lerp(prev.trim,s.trim);
+    }
+    const float length=h.length;
+    const float fr=h.speed/std::sqrt(9.81f*length);
+    // Spread the lift transition over a range of speeds. At speed a
+    // positive trim shifts the centre of pressure towards the transom.
+    const float u=std::clamp((fr-.32f)/.77f+1.4f*s.trim,0.f,1.f);
+    h.planing=u*u*(3.f-2.f*u);
+    const float span=s.bow>s.stern?s.bow-s.stern:length;
+    const float mid=.5f*(s.stern+s.bow);
+    float balance=0.f;
+    if(s.volume>=0.f) {
+        const float waterplane=std::max(.08f*length*h.beam,s.area);
+        const float immersion=s.volume/waterplane;
+        const float cover=std::clamp(s.area/(length*h.beam),0.f,1.f);
+        const float displacement=std::min(2.f,immersion/(.225f*h.beam));
+        const float load=std::sqrt(cover*(1.4f*displacement+.52f*h.planing));
+        h.draft*=std::min(1.8f,load);
+        balance=std::clamp((s.center-mid)/span,-.25f,.25f);
+    }
+    h.pressureCenter=std::clamp(balance-.14f*h.planing-.7f*s.trim,-.34f,.24f);
+}
+
 // Local coordinates are lateral and longitudinal metres. Smooth at
 // subcell scale so that a translating hull has no staircase in its forcing.
 __device__ inline float2 section(const Hull& w,float along) {
@@ -85,6 +114,19 @@ __device__ inline float2 section(const Hull& w,float along) {
     const float t=__saturatef(.5f-along/w.length);
     const float width=w.beam*(.07f+.43f*__saturatef(4.f*t*(1.f-t)+.88f*t*w.jet));
     return make_float2(-width,width);
+}
+
+// Launch at a station on the actual wet length. Positive trim moves
+// the point of entry aft.
+__device__ inline float stationZ(const Hull& w,float t) {
+    return w.shape.bow>w.shape.stern?w.shape.stern+t*(w.shape.bow-w.shape.stern):(t-.5f)*w.length;
+}
+__device__ inline float entryZ(const Hull& w) {
+    return stationZ(w,.85f+.48f*w.pressureCenter);
+}
+__device__ inline float aeration(const Hull& w) {
+    const float speed=__saturatef((w.speed*rsqrtf(9.81f*w.beam)-.38f)*.9f);
+    return __saturatef(14.f*w.draft/w.beam)*speed*speed*(3.f-2.f*speed);
 }
 }
 
@@ -154,10 +196,12 @@ static __global__ void integrate(const float4* src,float4* dst,int sx,int sz,For
             const float impulse=drive*(14.f*relative+7.f*fin*s*w.speed);
             vx+=w.fz*impulse;vz-=w.fx*impulse;
             h+=drive*(.32f*relative*s+.24f*w.speed*fin*(2.f*s*s-1.f));
-            air+=dt*mask*w.foam*(.7f*fin*w.speed+fabsf(relative)*.38f);
+            air+=dt*mask*w.foam*w.sources.hull*(.7f*fin*w.speed+fabsf(relative)*.38f);
             continue;
         }
-        const float station=a/w.length+.5f;
+        const bool shaped=w.shape.bow>w.shape.stern;
+        const float span=shaped?w.shape.bow-w.shape.stern:w.length;
+        const float station=shaped?(a+w.shape.bow)/span:a/w.length+.5f;
         if(station<-.17f || a>.5f*w.length+2.5f*w.beam || fabsf(q)>1.6f)continue;
 
         // The volume swept through each cross section raises
@@ -165,18 +209,19 @@ static __global__ void integrate(const float4* src,float4* dst,int sx,int sz,For
         const auto edges=section(w,-a);
         const float halfBeam=fmaxf(.04f,.5f*(edges.y-edges.x)/w.beam);
         const float wet=bell((q-.5f*(edges.x+edges.y)/w.beam)/halfBeam);
-        const float entry=bell((station-.15f)*6.f);
+        const float entry=bell((station-.15f+.48f*w.pressureCenter)*6.f);
         const float exit=bell((station-.92f)*7.f);
-        const float shove=w.draft*w.speed*dt/w.length;
+        const float shove=w.draft*w.speed*dt/fmaxf(.42f*w.length,span);
         h+=shove*wet*(entry-1.16f*exit);
         float side=shove*(9.f*entry-4.f*exit)*q*wet/halfBeam;
         float along=shove*wet*(1.7f*entry-.6f*exit);
-        const float rail=bell((fabsf(q)-halfBeam)*6.f)*entry;
-        air+=dt*w.foam*w.speed*.86f*rail;
+        const float edge=bell((fabsf(q-.5f*(edges.x+edges.y)/w.beam)-halfBeam)*7.f);
+        const float shoulder=bell((station-.64f)*3.3f);
+        air+=dt*w.foam*w.speed*edge*aeration(w)*(.85f*entry*w.sources.bow+.34f*shoulder*w.sources.hull);
         // A propeller drives a stern jet with two counter-rotating shear
         // layers. Shed alternating vortices into the current, then leave
         // them to advect in the grid. The outside of a turn gets more wash.
-        const float aft=(a-.5f*w.length)/w.beam;
+        const float aft=(a+(shaped?w.shape.stern:-.5f*w.length))/w.beam;
         if(w.jet>0.f && aft>-.55f) {
             const float swirl=__sinf(8.f*f.time+2.f*aft);
             const float lane=q-.12f*swirl-.16f*w.turn;
@@ -197,8 +242,9 @@ static __global__ void integrate(const float4* src,float4* dst,int sx,int sz,For
             // The jet entrains air along the shear layers. Avoid a solid
             // streak of foam down its centreline.
             const float shear=bell(5.2f*(fabsf(lane)-.29f));
-            const float planing=__saturatef(w.speed*rsqrtf(9.81f*w.length)-.35f);
-            air+=impulse*w.foam*((.28f-.23f*planing)*jet+(1.45f-.60f*planing)*shear*bell(1.9f*(aft-.31f))*(1.f+.53f*pulse));
+            const float wash=w.speed*rsqrtf(w.speed*w.speed+3.f*9.81f*w.beam);
+            air+=impulse*w.foam*w.sources.propeller*wash*
+                 ((.54f+.16f*pulse)*jet+(.55f-.31f*w.planing)*shear*bell(1.9f*(aft-.31f))*(1.f+.53f*pulse));
         }
         vx+=w.fx*along+w.fz*side;
         vz+=w.fz*along-w.fx*side;
@@ -217,7 +263,10 @@ __device__ inline float rand01(unsigned& state) {
 }
 
 __device__ inline Particle emit(const Hull& w,unsigned seed,float dt,float time) {
-    const float speed=__saturatef(w.speed*.18f);
+    // Keep the familiar cage response. Boat aeration depends on beam
+    // and remains sensitive to speed even past the onset of planing.
+    const float speed=w.bow>w.stern?__saturatef(w.speed*.18f):
+        w.speed*rsqrtf(w.speed*w.speed+1.5f*9.81f*w.beam);
     if(w.foam<=0.f || speed<=0.f)return {};
     const float side=rand01(seed)<.5f?-1.f:1.f;
     if(w.bow>w.stern) {
@@ -228,7 +277,7 @@ __device__ inline Particle emit(const Hull& w,unsigned seed,float dt,float time)
         const auto q=envelope(w,z);
         const float fin=exposure(q.y,w.beam);
         const float surge=__saturatef(.3f*fabsf(q.w));
-        const float strength=w.foam*speed*speed*surfaceWeight(q.y,w.beam)*(.045f+.67f*fin+.36f*surge);
+        const float strength=w.foam*w.sources.hull*speed*speed*surfaceWeight(q.y,w.beam)*(.045f+.67f*fin+.36f*surge);
         if(strength<.0005f)return {};
         const float x=q.x+side*(q.z+w.beam*(.06f+.19f*rand01(seed)));
         const float drift=q.w*.48f+side*w.speed*(.04f+.12f*fin)*rand01(seed);
@@ -242,49 +291,55 @@ __device__ inline Particle emit(const Hull& w,unsigned seed,float dt,float time)
     // drifts. Carry the front in world space, then release the aerated
     // parcels into the local flow at different times behind the lip.
     const float froude=w.speed*rsqrtf(9.81f*w.length);
-    const float plane=__saturatef((froude-.18f)*2.3f);
-    const float drive=plane*__saturatef(15.f*w.draft/w.beam);
+    const float wet=aeration(w);
+    const float drive=wet*__saturatef((froude-.26f)*1.9f);
     if(rand01(seed)<.68f*drive) {
         const bool bow=rand01(seed)<.78f;
         const float jitter=rand01(seed)+rand01(seed)-1.f;
-        const float forward=(bow?.325f:-.46f)*w.length+dt*(.5f-rand01(seed))*w.speed;
+        const float gain=bow?w.sources.bow:w.sources.hull;
+        if(gain<=0.f)return {};
+        const float forward=(bow?entryZ(w):stationZ(w,.06f))+dt*(.5f-rand01(seed))*w.speed;
         const auto edges=section(w,forward);
         const float beam=side>0.f?edges.y:-edges.x;
         const float reach=__saturatef((beam/w.beam)*2.f);
-        const float spread=side*(fmaxf(.23f*w.beam,beam)+(.058f+.14f*jitter)*w.beam);
+        const float spread=side*(beam+(.068f+.12f*jitter)*w.beam);
         const float group=fminf(.32f*w.speed,.268f*sqrtf(9.81f*w.length));
         const float u=rand01(seed);
         // Neighboring parcels leave together as a breaking crest. Vary
         // lateral speed and entrained air by the passage of each surge.
         const float phase=time*sqrtf(9.81f/w.beam);
         const float surge=.62f*__sinf(8.3f*phase+side)+.38f*__sinf(15.4f*phase-2.f*side);
-        const float drift=side*group*(bow?.91f:.24f)*
+        const float drift=side*group*(bow?.76f+.28f*reach:.19f)*
                           (.96f+.097f*jitter+.105f*side*w.turn+.126f*surge);
         const float along=(bow?.052f:-.09f)*w.speed;
-        const float duration=(bow?3.f:2.f)*(.075f+.925f*u);
-        const float mass=w.foam*speed*(.45f+.55f*reach)*(.75f+rand01(seed))*(bow?2.65f+.93f*surge:1.17f);
+        const float duration=(bow?2.85f:1.6f)*(.12f+.88f*u);
+        const float mass=gain*w.foam*speed*(.42f+.58f*reach)*(.75f+rand01(seed))*(bow?2.9f+1.03f*surge:.67f);
         return {w.x+w.fx*forward+w.fz*spread,w.z+w.fz*forward-w.fx*spread,0.f,
-                duration+.75f+1.6f*rand01(seed),w.fx*along+w.fz*drift,
+                duration+.52f+1.14f*rand01(seed),w.fx*along+w.fz*drift,
                 w.fz*along-w.fx*drift,-duration,mass};
     }
     const float r=rand01(seed),r2=rand01(seed);
     const bool jet=w.jet && r<.61f;
     const bool rail=!jet && r2<.63f;
-    const float a=jet?.49f*w.length+rand01(seed)*.35f*w.beam:
-        rail?(-.42f+.29f*rand01(seed))*w.length:(.32f+.19f*rand01(seed))*w.length;
-    const float q=jet?side*(.23f+(rand01(seed)+rand01(seed)-1.f)*.32f):
-        side*(.29f+.22f*rand01(seed)+(rail?.36f*a/w.length:0.f));
+    // Keep source selection independent of the gains so muting one
+    // channel cannot redirect its particle budget to another.
+    const float gain=jet?w.sources.propeller:w.sources.hull*wet;
+    if(gain<=0.f)return {};
+    const float z=jet?stationZ(w,0.f)-rand01(seed)*.32f*w.beam:
+        stationZ(w,rail?.12f+.62f*rand01(seed):.12f*rand01(seed));
+    const auto edge=section(w,z);
+    const float spread=jet?w.beam*(.07f*side+.18f*(rand01(seed)+rand01(seed)-1.f)):
+        (side>0.f?edge.y:edge.x)+side*w.beam*(.02f+.1f*rand01(seed));
     const float outer=__saturatef(.5f+side*w.turn*.5f);
     const float vx=w.speed*(jet?-.13f-.34f*rand01(seed):.04f+.22f*rand01(seed));
-    const float vz=w.speed*side*(jet?.16f*rand01(seed):(.015f+.18f*rand01(seed))*
+    const float vz=w.speed*side*(jet?.084f*rand01(seed):(.015f+.14f*rand01(seed))*
                                   (.6f+.9f*outer)*fminf(1.f,w.beam));
     const float air=rand01(seed);
-    const float y=air<(jet?.50f:.16f)?-.18f*rand01(seed):0.f;
+    const float y=air<(jet?.72f:.16f)?-(jet?.33f:.18f)*rand01(seed):0.f;
     const float vy=y<0.f?.10f+.24f*rand01(seed):air>.93f?speed*(.4f+rand01(seed)):0.f;
-    const float strength=w.foam*speed*speed*(jet?.76f-.44f*drive:.56f)*(.5f+rand01(seed));
-    const float forward=-a+dt*(.5f-rand01(seed))*w.speed;
-    const float spread=w.beam*q*(jet?1.f:.48f+1.1f*rand01(seed));
-    const float lifetime=jet?5.f+5.5f*rand01(seed):(2.f+5.9f*rand01(seed))*fminf(1.f,w.beam);
+    const float strength=gain*w.foam*speed*speed*(jet?.65f:.42f)*(.5f+rand01(seed));
+    const float forward=z+dt*(.5f-rand01(seed))*w.speed;
+    const float lifetime=jet?5.f+5.5f*rand01(seed):(1.6f+2.5f*rand01(seed))*fminf(1.f,w.beam);
     return {w.x+w.fx*forward+w.fz*spread,w.z+w.fz*forward-w.fx*spread,
         y,lifetime,w.fx*vx+w.fz*vz,w.fz*vx-w.fx*vz,vy,strength};
 }
@@ -331,56 +386,6 @@ static __global__ void advect(Particle* particles,const float4* field,const floa
     deposit(base+N,(1-h)*vfrac);deposit(base+N+1,h*vfrac);
 }
 
-
-// Integrate the contact impulse on each side independently. The lateral
-// flow, the rising face of a wave and steering into it all increase lift.
-static __global__ void launchPackets(const float4* state,const float2* gravity,Packet* packets,Forces f,unsigned tick) {
-    const auto& w=f.hulls[blockIdx.x/2];
-    const int side=blockIdx.x%2?1:-1;
-    const unsigned col=threadIdx.x;
-    const float rx=side*w.fz,rz=-side*w.fx;
-    float along=.32f*w.length,offset=.39f*w.beam,entry=1.f,boost=0.f;
-    if(w.bow>w.stern) {
-        along=w.contact;
-        const auto q=envelope(w,along);
-        entry=exposure(q.y,w.beam);
-        if(entry<=0.f)return;
-        offset=side*q.x+q.z;
-        boost=fmaxf(0.f,side*q.w);
-    }
-    const float x=w.x+along*w.fx+offset*rx;
-    const float z=w.z+along*w.fz+offset*rz;
-    const int i=int((x-f.x)/f.cell),j=int((z-f.z)/f.cell);
-    if(i<2 || i>=N-2 || j<2 || j>=N-2 || col>=9)return;
-    const auto* water=state+j*N+i;
-    const auto current=water[0];
-    const float face=.5f*(w.fx*(water[1].x-water[-1].x)+w.fz*(water[N].x-water[-N].x))/f.cell;
-    const float speed=fmaxf(0.f,w.speed-w.fx*current.y-w.fz*current.z);
-    const auto swell=gravity[j*N+i];
-    const float impact=.28f*fmaxf(0.f,swell.y)+speed*(.153f+fmaxf(0.f,face)+.052f*side*w.turn)+
-                       .68f*fmaxf(0.f,current.y*rx+current.z*rz);
-    unsigned seed=tick*953u+w.index*17u+blockIdx.x*891u;
-    const float energy=fminf(1.5f,(impact+.38f*boost)*entry*f.splashScale*__saturatef(w.draft*13.f/w.beam));
-    if(energy<.33f || rand01(seed)>.75f*energy)return;
-    const float lift=fminf(3.1f,energy*(1.40f+1.13f*rand01(seed)));
-    const float yaw=.42f+.43f*rand01(seed);
-    const float drift=w.speed*(.32f+.31f*rand01(seed));
-    // A packet spans a short segment of the rail. Correlated lateral
-    // velocity makes a curling lip instead of nine independent flat facets.
-    const float ribbon=fminf(.19f,w.beam*(.054f+.068f*rand01(seed)));
-    const float u=(int(col)-4)*.25f;
-    const float phase=6.2831853f*rand01(seed);
-    const float edge=__sinf(4.f*u+phase);
-    const float lateral=lift*(yaw+.08f*edge-.08f*u*u);
-    auto& q=packets[w.index*SheetsPerHull+(blockIdx.x%2)*SheetsPerSide+tick%SheetsPerSide];
-    const float strip=ribbon*u;
-    const float cy=current.x+swell.x+.012f;
-    q.origin[col]=make_float4(x+strip*(w.fx-.26f*rx),cy,z+strip*(w.fz-.26f*rz),phase);
-    const float vy=lift*(1.f-.15f*u*u+.057f*edge);
-    q.velocity[col]=make_float4(drift*w.fx+lateral*rx,vy,drift*w.fz+lateral*rz,ribbon*(.21f+.085f*edge));
-    if(!col){q.birth=f.time;q.generation=tick+1;q.launch=lift;q.rx=rx;q.rz=rz;}
-}
-
 static __global__ void publish(const float4* state,const float2* gravity,const uint2* bins,float4* cells,float cell) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x,j=blockIdx.y*blockDim.y+threadIdx.y;
     const int id=j*N+i;
@@ -413,16 +418,10 @@ static __global__ void publish(const float4* state,const float2* gravity,const u
         }
     }
     const float gain=.00034f/(65536.f*cell*cell);
-    // Short-lived whitecap on the rising side of a sharp radiated
-    // crest. Use the deposited air as the seed, leaving the foam-free
-    // case and the nonbreaking flanks purely specular.
-    const float curve=(4.f*w->x-w[1].x-w[-1].x-w[N].x-w[-N].x)/(cell*cell);
-    const float steep=__saturatef(9.f*(w->x*curve-.016f));
-    const float breaking=.32f*steep*__saturatef(w->x*15.f)*__saturatef(.56f+w->y)*__saturatef(m.w*235.f);
     // Dense surface parcels hide the darker liquid. Account for
     // freshly entrained air at the rails before parcels resurface.
     const float coverage=1.f-__expf(-2.68f*gain*mass-.73f*m.w);
-    const float foam=fade*(coverage+breaking*(1.f-coverage));
+    const float foam=fade*coverage;
     const float bubbles=fade*.29f*(1.f-__expf(-1.9f*gain*air-.85f*m.w));
     const unsigned packed=unsigned(foam*65535.f+.5f)|(unsigned(bubbles*65535.f+.5f)<<16);
     // Coverage saturates even as parcels continue to pack together.
@@ -441,10 +440,9 @@ inline void checked(cudaError_t err) {
 
 class Solver {
     Frame last{};
-    unsigned current=0,sequence=0;
+    unsigned current=0,sequence=0,primed=0;
     float remainder=0.f,age=0.f;
     bool initialized3D=false;
-    int lastTick=0;
 public:
     unsigned phase() const {return current;}
     const Frame& frame() const {return last;}
@@ -455,10 +453,10 @@ public:
         Frame a{};
         a.count=unsigned(s.wakes.size());a.cell=spacing(s);a.time=s.time;
         a.flipEnabled=s.localFlip;a.depth=s.depth;a.feedback=s.bubbleFeedback;a.chop=s.wakeChop;
-        a.splashScale=s.splashScale;a.scattering=s.bubbleScattering;
+        a.scattering=s.bubbleScattering;
         float longest=0.f;
         for(unsigned i=0;i<a.count;++i) {
-            a.shape[i]=s.waterlines[i];a.profiles[i]=s.profiles[i];
+            a.shape[i]=s.waterlines[i];a.profiles[i]=s.profiles[i];a.sources[i]=s.foamSources[i];
             const auto& w=a.wakes[i]=s.wakes[i];
             if(w.impulseDuration>0.f)continue;
             const bool stopped=a.count==last.count && (last.mask&(1u<<i)) &&
@@ -485,7 +483,7 @@ public:
             const float maxStep=delta*(1.f+2.f*std::max(w.speed,v.speed))+2.f*a.cell;
             reset=w.propeller!=v.propeller || w.width!=v.width || w.hullLength!=v.hullLength ||
                   std::abs(w.x-v.x)>maxStep || std::abs(w.z-v.z)>maxStep ||
-                  (delta==0.f && (w.x!=v.x || w.z!=v.z || w.fx!=v.fx || w.fz!=v.fz ||
+                  (delta==0.f && (!(a.sources[i]==last.sources[i]) || w.x!=v.x || w.z!=v.z || w.fx!=v.fx || w.fz!=v.fz ||
                                   w.speed!=v.speed || w.foam!=v.foam || w.amplitude!=v.amplitude));
         }
         if(reset) {
@@ -493,30 +491,47 @@ public:
             if(white)checked(cudaMemsetAsync(white,0,sizeof(Whitewater),stream));
             if(local)checked(cudaMemsetAsync(local,0,sizeof(flip::History),stream));
             initialized3D=false;
-            lastTick=int(std::floor(a.time*12.f));
-            current=sequence=0;age=remainder=0.f;last=a;delta=0.f;
+            current=sequence=primed=0;age=remainder=0.f;last=a;delta=0.f;
+            // A moving hull already has a wake on the first frame. Seed
+            // the same flow and foam solver at constant speed and trim,
+            // without advancing the timeline or the ambient wave spectrum.
+            // Animated cages require actual poses, so start those normally.
+            for(unsigned i=0;i<a.count;++i)if(a.mask&(1u<<i)) {
+                const auto& w=a.wakes[i];
+                if(w.speed>.001f && a.profiles[i].bow<=a.profiles[i].stern)
+                    primed|=1u<<i;
+            }
+            if(primed) {
+                delta=.875f;
+                last.time-=delta;
+                for(unsigned i=0;i<a.count;++i)if(primed&(1u<<i)) {
+                    auto& w=last.wakes[i];
+                    const float travel=delta*std::min(w.speed,22.f);
+                    w.x-=travel*w.fx;w.z-=travel*w.fz;
+                }
+            }
         }
         if(a.anchor!=last.anchor || !local)initialized3D=false;
-        age+=delta;
+        if(!reset)age+=delta;
         FlowField out{};
         out.scattering=a.scattering;
         out.x=a.x;out.z=a.z;out.scale=1.f/a.cell;out.cells=cells;out.hulls=a.mask;
         for(unsigned i=0;i<a.count;++i)if(a.mask&(1u<<i)) {
             const auto& w=a.wakes[i];
             const float d=std::max(std::abs(w.x-a.x-.5f*N*a.cell),std::abs(w.z-a.z-.5f*N*a.cell));
-            out.blend[i]=std::min(1.f,age*2.f)*std::clamp((.46f*N-d/a.cell)/64.f,0.f,1.f);
+            const float blend=(primed&(1u<<i))?1.f:std::min(1.f,age*2.f);
+            out.blend[i]=blend*std::clamp((.46f*N-d/a.cell)/64.f,0.f,1.f);
         }
         const dim3 block(32,8),grid(N/32,N/8);
         // Fixed upper bound for the Courant number even at the finest spacing.
         const int steps=delta>0.f?std::max(1,int(std::ceil(delta*std::max(72.f,5.f/a.cell)-.0001f))):0;
         for(int k=0;k<steps;++k) {
             const float t=(k+.5f)/steps;
-            Forces f{};f.splashScale=a.splashScale;f.depth=a.depth;
+            Forces f{};f.depth=a.depth;
             f.cell=a.cell;f.dt=delta/steps;f.time=last.time+delta*t;f.x=a.x;f.z=a.z;
             for(unsigned i=0;i<a.count;++i)if(a.mask&(1u<<i)) {
                 const auto& w=a.wakes[i];const auto& v=last.wakes[i];
                 auto mix=[&](float x,float y){return x+(y-x)*t;};
-                f.breakerGain=std::max(f.breakerGain,w.foam*out.blend[i]);
                 const float speed=mix(v.speed,w.speed);
                 if((speed<=.001f && a.profiles[i].bow<=a.profiles[i].stern) || out.blend[i]<=0.f)continue;
                 const float x=mix(v.x,w.x),z=mix(v.z,w.z);
@@ -524,11 +539,20 @@ public:
                 const float norm=std::max(.001f,std::sqrt(fx*fx+fz*fz));
                 const float turn=std::clamp((v.fz*w.fx-v.fx*w.fz)/delta*.62f,-1.f,1.f);
                 const float length=w.hullLength>0.f?w.hullLength:2.7f*w.width;
+                // Ease in the oldest part of the initial trail to avoid
+                // an impulse from suddenly applying full hull pressure.
+                const float drive=out.blend[i]*(reset?std::min(1.f,5.f*t):1.f);
                 const float draft=std::min(w.amplitude,.25f*w.width);
                 f.hulls[f.count++]={x,z,fx/norm,fz/norm,std::min(speed,22.f),turn,w.width,length,
-                    draft*out.blend[i],w.foam*out.blend[i],float(w.propeller!=0),i,w.wavelength,a.shape[i]};
+                    draft*drive,w.foam*drive,float(w.propeller!=0),w.wavelength,a.shape[i]};
                 auto& h=f.hulls[f.count-1];
                 const auto& b=a.profiles[i];
+                h.sources=a.sources[i];
+                if(b.bow<=b.stern) {
+                    wetHull(h,reset?a.shape[i]:last.shape[i],t);
+                    if(h.draft<=0.f){--f.count;continue;}
+                }
+                f.breakerGain=std::max(f.breakerGain,h.foam*h.sources.breaker);
                 if(b.bow>b.stern) {
                     const auto& prev=last.profiles[i].bow>last.profiles[i].stern?last.profiles[i]:b;
                     h.stern=mix(prev.stern,b.stern);h.bow=mix(prev.bow,b.bow);
@@ -549,7 +573,7 @@ public:
             integrate<<<grid,block,0,stream>>>(pool->state[current],pool->state[1-current],sx,sz,f);
             airy.advance(pool,current,sx,sz,f,stream);
             current=1-current;
-            if(local) {
+            if(local && !reset) {
                 auto w=a.wakes[a.anchor];
                 const auto& v=last.wakes[a.anchor];
                 auto mix=[&](float x,float y){return x+(y-x)*t;};
@@ -557,14 +581,11 @@ public:
                 const float dx=mix(v.fx,w.fx),dz=mix(v.fz,w.fz);
                 const float norm=std::max(.001f,std::sqrt(dx*dx+dz*dz));
                 w.fx=dx/norm;w.fz=dz/norm;
+                w.foam*=a.sources[a.anchor].breaker;
                 flip::step(local,scratch,f,pool->state[current],w,!initialized3D,stream);
                 initialized3D=true;
             }
             if(!white)continue;
-            const int tick=int(floorf((f.time+.5f*f.dt)*12.f));
-            if(f.count && f.splashScale>0.f && tick!=lastTick)
-                launchPackets<<<2*f.count,32,0,stream>>>(pool->state[current],pool->gravity[current],white->packets,f,unsigned(tick));
-            lastTick=tick;
             const bool draw=k==steps-1;
             if(draw)checked(cudaMemsetAsync(white->density,0,sizeof(white->density),stream));
             // Keep at least 10.5 seconds of history even with all eight
@@ -592,7 +613,7 @@ public:
         // The solver state remains linear. Publication and queries see
         // the same horizontally displaced elevation on the Eulerian grid.
         auto* gravity=pool->gravity[current];
-        if(a.chop>0.f && age>0.f)gravity=airy.chop(pool,current,a.cell,a.chop,stream);
+        if(a.chop>0.f && (primed || age>0.f))gravity=airy.chop(pool,current,a.cell,a.chop,stream);
         if(!white)out.cells=cells=pool->state[1-current];
         publish<<<grid,block,0,stream>>>(pool->state[current],gravity,white?white->density:nullptr,cells,a.cell);
         checked(cudaGetLastError());

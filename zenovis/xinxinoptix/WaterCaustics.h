@@ -214,7 +214,7 @@ __device__ __forceinline__ float sunlight(const WaterOptics& opts,const MatInput
     const auto dir=shadow.waterLeg?shadow.airDirection:optixGetWorldRayDirection();
     if(dot(dir,key)<opts.cosAngle || ior<=1.f || roughness>=.5f)return 1.f;
     const auto* s=waterGeometry::surface();
-    if(!s || waterGeometry::sheet())return 1.f;
+    if(!s)return 1.f;
     if((s->amplitude==0.f || !s->field) && !hasShore(*s) && !s->wakeCount && !s->flow.cells)return 1.f;
     auto from=::transformPoint(optixGetWorldRayOrigin(),attrs.worldToObject);
     auto light=::transformVector(dir,attrs.worldToObject);

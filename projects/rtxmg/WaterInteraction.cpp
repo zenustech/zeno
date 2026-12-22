@@ -31,12 +31,50 @@ std::vector<water::Probe> centers(const Prim& points,vec2f fallback) {
 // Clip local mesh edges against the reference free surface. No dependence
 // on the emitter's own displacement, and no mesh crosses the cache boundary.
 // The envelope approximates a single hull. Separate hulls use separate wakes.
-Json waterlineProfile(const PrimitiveObject& hull,float level) {
+Json waterlineProfile(const PrimitiveObject& hull,float level,const Prim& pose,float seaLevel,Json& wake) {
+    // Express the free surface in hull coordinates, including heel and
+    // trim. FloatOnWater already supplies the incident level at the boat.
+    float roll=0.f,pitch=0.f;
+    if(pose) {
+        if(pose->size()!=1)throw std::runtime_error("WaterWake expects one hull transform");
+        const float vertical=pose->attr<vec3f>("r1")[0][1];
+        if(!(vertical>.1f))throw std::runtime_error("WaterWake needs an upright hull");
+        const float water=pose->has_attr("waterLevel")?pose->attr<float>("waterLevel")[0]:seaLevel;
+        level=(water-pose->verts[0][1])/vertical;
+        roll=pose->attr<vec3f>("r0")[0][1]/vertical;
+        pitch=pose->attr<vec3f>("r2")[0][1]/vertical;
+    }
+    if(hull.verts.values.empty() || !std::isfinite(level+roll+pitch))
+        throw std::runtime_error("Invalid WaterWake hull or pose");
+    auto height=[&](float x,float z){return level-roll*x-pitch*z;};
+    float half=0.f,low=std::numeric_limits<float>::max(),high=-low,minGap=low;
+    for(const auto& v:hull.verts) {
+        half=std::max(half,std::abs(v[0]));low=std::min(low,v[2]);high=std::max(high,v[2]);
+        minGap=std::min(minGap,v[1]-height(v[0],v[2]));
+    }
+    if(!(half>0.f && high>low && std::isfinite(half+high-low)))
+        throw std::runtime_error("Invalid WaterWake hull bounds");
+    water::boat::Hull columns(2.f*half,high-low,.5f*(low+high));
+    const auto& vertices=hull.verts.values;
+    auto triangle=[&](int i,int j,int k){columns.triangle(vertices.at(i),vertices.at(j),vertices.at(k));};
+    for(const auto& t:hull.tris)triangle(t[0],t[1],t[2]);
+    for(const auto& t:hull.quads){triangle(t[0],t[1],t[2]);triangle(t[0],t[2],t[3]);}
+    for(const auto& poly:hull.polys)for(int i=2;i<poly[1];++i) {
+        const auto& v=hull.loops.values;
+        triangle(v.at(poly[0]),v.at(poly[0]+i-1),v.at(poly[0]+i));
+    }
+    float volume=0.f,moment=0.f;
+    for(const auto& c:columns.cells) {
+        const float dv=columns.area*std::max(0.f,height(c.x,c.z)-c.keel);
+        volume+=dv;moment+=dv*c.z;
+    }
+    const float trim=std::clamp(pitch,-1.f,1.f);
     std::vector<vec2f> cuts;
     auto edge=[&](int i,int j) {
         const auto& a=hull.verts.values.at(i);const auto& b=hull.verts.values.at(j);
-        if((a[1]<=level)==(b[1]<=level))return;
-        const auto p=a+(b-a)*((level-a[1])/(b[1]-a[1]));
+        const float da=a[1]-height(a[0],a[2]),db=b[1]-height(b[0],b[2]);
+        if((da<=0.f)==(db<=0.f))return;
+        const auto p=a+(b-a)*(da/(da-db));
         if(!std::isfinite(p[0]+p[2]))throw std::runtime_error("Nonfinite WaterWake hull");
         cuts.emplace_back(p[0],p[2]);
     };
@@ -45,11 +83,19 @@ Json waterlineProfile(const PrimitiveObject& hull,float level) {
     for(const auto& p:hull.polys)for(int i=0;i<p[1];++i)
         edge(hull.loops.values.at(p[0]+i),hull.loops.values.at(p[0]+(i+1)%p[1]));
     auto limits=std::minmax_element(cuts.begin(),cuts.end(),[](auto a,auto b){return a[1]<b[1];});
-    if(cuts.empty())throw std::runtime_error("WaterWake hull does not intersect the specified waterline");
+    if(cuts.empty()) {
+        if(!pose || minGap<0.f)throw std::runtime_error("WaterWake hull does not intersect the specified waterline");
+        // During a jump, keep the old waves moving without emitting more.
+        wake["hydrostatics"]={0.f,0.f,0.f,trim};
+        Json empty=Json::array({low,high});
+        for(int i=0;i<2*water::Waterline::stations;++i)empty.push_back(0.f);
+        return empty;
+    }
     const float z0=(*limits.first)[1],z1=(*limits.second)[1];
     if(z1-z0<.001f)throw std::runtime_error("Degenerate WaterWake hull section");
     Json profile=Json::array({z0,z1});
     constexpr int count=water::Waterline::stations;
+    float area=0.f;
     for(int j=0;j<count;++j) {
         const float z=z0+(z1-z0)*(j+.5f)/count;
         float left=0.f,right=0.f;
@@ -62,7 +108,9 @@ Json waterlineProfile(const PrimitiveObject& hull,float level) {
             left=std::min(left,x);right=std::max(right,x);
         }
         profile.push_back(left);profile.push_back(right);
+        area+=(right-left)*(z1-z0)/count;
     }
+    wake["hydrostatics"]={volume,area,volume>0.f?moment/volume:0.f,trim};
     return profile;
 }
 
@@ -472,6 +520,11 @@ struct WaterWake : INode {
         json["wakes"].push_back({{"x",pos[0]},{"z",pos[1]},{"fx",fx},{"fz",fz},{"speed",speed},{"width",width},
                       {"length",length},{"hullLength",hull},{"wavelength",wavelength},{"amplitude",amplitude},{"foam",foam},
                       {"phase",speed>0.f?0.f:omega*s.time},{"phaseRate",omega},{"propeller",get_input2<bool>("propeller")}});
+        const std::array<float,4> gains{get_input2<float>("bowFoam",1.f),get_input2<float>("hullFoam",1.f),
+                                        get_input2<float>("breakerFoam",1.f),get_input2<float>("propellerFoam",1.f)};
+        for(float gain:gains)if(!(gain>=0.f && gain<=2.f))
+            throw std::runtime_error("WaterWake foam source gains must be between 0 and 2");
+        if(gains!=std::array<float,4>{1.f,1.f,1.f,1.f})json["wakes"].back()["foamSources"]=gains;
         if(has_input("hull")) {
             const auto mesh=get_input<PrimitiveObject>("hull");
             const auto& data=mesh->userData();
@@ -497,7 +550,11 @@ struct WaterWake : INode {
                     a.push_back(ridge[0]*fz-ridge[2]*fx);a.push_back(height+ridge[1]);a.push_back(q.radius);
                 }
                 wake["profile"]=std::move(a);
-            } else wake["waterline"]=waterlineProfile(*mesh,line);
+            } else {
+                const auto pose=has_input("hullPose")?get_input<PrimitiveObject>("hullPose"):nullptr;
+                auto section=waterlineProfile(*mesh,line,pose,s.center[1],wake);
+                wake["waterline"]=std::move(section);
+            }
         }
         auto out=std::make_shared<PrimitiveObject>(*water);
         out->userData().set2("waterSettings",json.dump());
@@ -519,8 +576,12 @@ ZENDEFNODE(WaterWake,{
      {"float","foam","0.85","Contribution to the material's waterFoam attribute, from 0 to 1."},
      {"bool","propeller","1","Include a turbulent jet and aerated trail behind powered vessels."},
      {"prim","hull","","Local hull mesh or animated MegaGeometryAsset OBJ sequence, bow along +Z."},
-     {"prim","hullPose","","FloatOnWater xforms for an animated hull. Without a pose, use waterline for immersion."},
-     {"float","waterline","0","Local Y of the resting water plane, normally the FloatOnWater draft."}},
+     {"prim","hullPose","","FloatOnWater transform for immersion, heel and trim. Without a pose, use the waterline."},
+     {"float","waterline","0","Local Y of the resting water plane, normally the FloatOnWater draft."},
+     {"float","bowFoam","1","Bow spray and the outward-moving shoulders of a boat wake. Gain 0 to 2."},
+     {"float","hullFoam","1","Air entrained at the hull and shed from its sides. Gain 0 to 2."},
+     {"float","breakerFoam","1","Air from steep, breaking wake crests. Gain 0 to 2."},
+     {"float","propellerFoam","1","Aeration of the propeller wash, independent of its thrust. Gain 0 to 2."}},
     {{"prim","surface"},{"vec2f","position"},{"float","heading"}},{},{"water"}
 });
 

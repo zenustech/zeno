@@ -34,8 +34,12 @@ struct Waterline {
     static constexpr int stations=24;
     float stern=0.f,bow=0.f;
     float edge[2*stations]{};
+    // Projected waterplane and submerged volume in the current pose.
+    // A negative volume denotes a legacy profile with no hydrostatics.
+    float volume=-1.f,area=0.f,center=0.f,trim=0.f;
     bool operator==(const Waterline& b) const {
-        if(stern!=b.stern || bow!=b.bow)return false;
+        if(stern!=b.stern || bow!=b.bow || volume!=b.volume || area!=b.area ||
+           center!=b.center || trim!=b.trim)return false;
         for(int i=0;i<stations*2;++i)if(edge[i]!=b.edge[i])return false;
         return true;
     }
@@ -58,6 +62,13 @@ struct HullProfile {
     }
 };
 
+struct FoamSources {
+    float bow=1.f,hull=1.f,breaker=1.f,propeller=1.f;
+    bool operator==(const FoamSources& b) const {
+        return bow==b.bow && hull==b.hull && breaker==b.breaker && propeller==b.propeller;
+    }
+};
+
 struct Settings {
     std::array<float,3> center{0,0,0};
     std::array<float,2> size{10,10}, wind{1,0};
@@ -65,6 +76,7 @@ struct Settings {
     SeaState sea;
     ShoreSettings shore;
     std::vector<zeno_water_device::Wake> wakes;
+    std::array<FoamSources,zeno_water_device::MaxWakes> foamSources{};
     std::array<Waterline,zeno_water_device::MaxWakes> waterlines{};
     std::array<HullProfile,zeno_water_device::MaxWakes> profiles{};
     float bubbleFeedback=0.f;
@@ -158,11 +170,25 @@ Settings readSettings(const Json& json) {
     const auto append=[&](const auto& w) {
         if(s.wakes.size()>=zeno_water_device::MaxWakes)
             throw std::runtime_error("Too many WaterWake sources on one surface");
+        if(w.contains("foamSources")) {
+            const auto& a=w.at("foamSources");
+            if(!a.is_array() || a.size()!=4)throw std::runtime_error("Invalid wake foam source count");
+            for(const auto& v:a)if(!(v.is_number() && v>=0.f && v<=2.f))
+                throw std::runtime_error("Invalid wake foam source gain");
+            s.foamSources[s.wakes.size()]={a[0],a[1],a[2],a[3]};
+        }
         if(w.contains("waterline")) {
             auto& shape=s.waterlines[s.wakes.size()];
             const auto& a=w.at("waterline");
             const auto bad=[] {throw std::runtime_error("Invalid hull waterline");};
             if(!a.is_array() || a.size()!=2+Waterline::stations*2)bad();
+            if(w.contains("hydrostatics")) {
+                const auto& h=w.at("hydrostatics");
+                if(!h.is_array() || h.size()!=4)bad();
+                shape.volume=h[0];shape.area=h[1];shape.center=h[2];shape.trim=h[3];
+                if(!(shape.volume>=0.f && shape.area>=0.f && std::abs(shape.trim)<=1.f) ||
+                   !std::isfinite(shape.volume+shape.area+shape.center))bad();
+            }
             shape.stern=a[0];shape.bow=a[1];
             if(!(shape.bow>shape.stern) || !std::isfinite(shape.bow-shape.stern))bad();
             for(int i=0;i<2*Waterline::stations;++i) {
@@ -188,6 +214,10 @@ Settings readSettings(const Json& json) {
         s.wakes.push_back({w.at("x"),w.at("z"),w.at("fx"),w.at("fz"),w.at("speed"),w.at("width"),
                 w.at("length"),w.at("wavelength"),w.at("amplitude"),w.at("foam"),w.at("phase"),w.at("phaseRate"),
                 w.value("hullLength",0.f),w.value("propeller",true),w.value("impulseDuration",0.f),w.value("groupSpeed",0.f),w.value("entryAspect",0.f)});
+        auto& wake=s.wakes.back();
+        const auto& g=s.foamSources[s.wakes.size()-1];
+        if(g.bow==0.f && g.hull==0.f && g.breaker==0.f && (!wake.propeller || g.propeller==0.f))
+            wake.foam=0.f;
     };
     if(json.contains("wake"))append(json.at("wake")); // Single-source descriptors from saved frames.
     if(json.contains("wakes")) {

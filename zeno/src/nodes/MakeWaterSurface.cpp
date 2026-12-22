@@ -149,7 +149,7 @@ ZENDEFNODE(MakeWaterSurface,{
      {"float","wakeChop","0","Lateral compression of dispersive ship waves from 0 to 2. Zero preserves the linear wake."},
      {"float","bubbleFeedback","1","Wake bubble drag transferred to the surrounding water, from 0 to 2. Zero disables feedback."},
      {"float","bubbleScattering","1","Submerged bubble scattering strength from 0 to 4. Zero disables the aerated layer."},
-     {"float","splashScale","1","Impact spray and detached sheet strength from 0 to 4. Zero disables splashes."},
+     {"float","splashScale","1","WaterSpray particle strength from 0 to 4. Zero disables spray."},
      {"bool","localFlip","0","Offline 3D particle and pressure simulation around the longest moving wake. Extra GPU time and memory."},
 
      {"group-line","FFT grid"},

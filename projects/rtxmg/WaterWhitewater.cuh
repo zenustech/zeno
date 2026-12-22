@@ -1,5 +1,6 @@
 #pragma once
 #include "WaterSampling.h"
+#include "WaterSettings.h"
 
 namespace zeno::water::whitewater {
 using namespace zeno_water_device;
@@ -28,7 +29,7 @@ __device__ float square(float v) { return v*v; }
 
 // Local flow around a displacement hull. A spreading aerated jet behind
 // the transom is visible under the thinner ropes of surface foam.
-__global__ void transport(unsigned* out,Wake w,float ahead,float scale) {
+__global__ void transport(unsigned* out,Wake w,FoamSources sources,float ahead,float scale) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x,j=blockIdx.y*blockDim.y+threadIdx.y;
     if(i>=FoamCols || j>=FoamRows)return;
     const float a=(w.length+ahead)*i/(FoamCols-1.f)-ahead;
@@ -47,7 +48,7 @@ __global__ void transport(unsigned* out,Wake w,float ahead,float scale) {
     const float lateral=side/spread;
     const float swash=foamNoise(1.55f*track,.6f*lateral-.28f*seconds)-.5f;
     const float plume=lateral+swash*(.06f+.045f*age);
-    const float start=w.propeller?wakeRamp(.55f+3.f*stern):0.f;
+    const float start=w.propeller?sources.propeller*wakeRamp(.55f+3.f*stern):0.f;
     const float velocity=.22f*log1pf(age)*expf(-square(plume/.41f));
     const auto p=backtrace(track+velocity,plume,.36f*wakeRamp(bow*2.f)+age);
     const float body=foamNoise(4.7f*p.x-2.5f*p.y,5.8f*p.y+2.1f*p.x);
@@ -61,7 +62,8 @@ __global__ void transport(unsigned* out,Wake w,float ahead,float scale) {
     // rise. The dense front sheet fans out from the two shoulders.
     const float hull=dist-radius-.06f*age;
     const float rim=hull+.16f*(p.y-plume)+.09f*(body-.5f);
-    const float sheet=expf(-square(rim)/(.014f+.025f*age))*
+    const float entry=wakeRamp((.62f-bow)*2.5f);
+    const float sheet=(sources.hull+(sources.bow-sources.hull)*entry)*expf(-square(rim)/(.014f+.025f*age))*
         (1.f-.5f*wakeRamp(bow))*expf(-.34f*age);
     const float jetWidth=.23f+.065f*age;
     const float jet=side+(.09f+.03f*age)*swash+.21f*(p.y-plume);
@@ -80,9 +82,10 @@ __global__ void transport(unsigned* out,Wake w,float ahead,float scale) {
                (__float2uint_rn(__saturatef(bubbles)*65535.f)<<16);
 }
 }
-inline void evaluate(WakeGrid& grid,const Wake& w,unsigned* out,cudaStream_t stream) {
+inline void evaluate(WakeGrid& grid,const Wake& w,FoamSources sources,unsigned* out,cudaStream_t stream) {
     grid.whitewater=out;
+    grid.breakerFoam=sources.breaker;
     grid.foamScale=(FoamRows-1.f)/(.4f*w.length+2.7f*w.width);
-    transport<<<dim3((FoamCols+31)/32,(FoamRows+7)/8),dim3(32,8),0,stream>>>(out,w,grid.ahead,grid.foamScale);
+    transport<<<dim3((FoamCols+31)/32,(FoamRows+7)/8),dim3(32,8),0,stream>>>(out,w,sources,grid.ahead,grid.foamScale);
 }
 } // namespace zeno::water::whitewater

@@ -294,7 +294,6 @@ __forceinline__ __device__ void evaluateShadowCutout()
 
     attrs.isShadowRay = true;
     MatOutput mats = surfaceMaterial(rt_data, attrs, prd->textureConeWidth, prd->textureConeSpread);
-    if constexpr (structuredGeometry::water)if(waterGeometry::sheet())mats.thin=true;
     shadingNorm = mats.nrm;
     shadingNorm = faceforward( shadingNorm, -ray_dir, shadingNorm );
 
@@ -744,17 +743,14 @@ extern "C" __global__ void __closesthit__radiance()
 
     // Scattering through a translucent crest changes the BSDF weights,
     // not the presence of the liquid interface or its refraction guide.
-    bool clearWater=false;
+    bool clearWater=false, submergedBubbles=false;
 #if defined(ZENO_WATER_ONLY)
-    if(waterGeometry::sheet()) {
-        // The sheet is an open interface. Never push it on the volume stack.
-        mats.thin=true;
-        mats.smoothness=0.f;
-    } else if(mats.specTrans>0.f && mats.metallic<1.f) {
+    if(mats.specTrans>0.f && mats.metallic<1.f) {
         // Redistribute transmitted energy through the material's diffuse
         // response, so visibility, exposure and indirect lighting still apply.
         const float air=mats.specTrans*waterGeometry::aeration(attrs,ray_dir,mats.ior);
-        clearWater=mats.specTrans==1.f && air==0.f;
+        submergedBubbles=air>0.f;
+        clearWater=mats.specTrans==1.f && !submergedBubbles;
         const float crest=mats.thin?0.f:(mats.specTrans-air)*crestLight*(1.f-attrs.waterFoam);
         const float scattered=air+crest;
         if(scattered>0.f) {
@@ -894,9 +890,10 @@ extern "C" __global__ void __closesthit__radiance()
                 }
             }
         }
-        // A trace of foam must not abruptly turn off ocean reflection
-        // sampling or put direct-light shadow origins underwater.
-        const bool partialFoam=(attrs.waterFoam>0.f || attrs.waterBubbles>0.f) && mats.specTrans>0.f;
+        // A refracted ray can reach bubbles outside the surface foam mask.
+        // Keep ocean reflection sampling and shadow offsets across that boundary.
+        const bool partialFoam=(attrs.waterFoam>0.f || attrs.waterBubbles>0.f || submergedBubbles)
+                               && mats.specTrans>0.f;
         // A grazing reflection can cross several wave fronts on its way
         // to the sky. Apply the same compensated sampling to the next two
         // surface hits, but leave diffuse and underwater paths alone.

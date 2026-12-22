@@ -447,7 +447,7 @@ __device__ __forceinline__ float2 shipFoam(const WakeGrid& grid,const Wake& w,fl
     // Curvature by itself marks long, unbroken stripes along the Kelvin
     // crests. Require overturning tendency and local transport as well.
     const float crest=wakeRamp((-wave.w*w.width-1.4f)*.5f)*wakeRamp(wave.x*inv*40.f);
-    const float breaking=crest*wakeRamp(3.f*compression+.8f*air);
+    const float breaking=grid.breakerFoam*crest*wakeRamp(3.f*compression+.8f*air);
     if(film>0.f || breaking>0.f) {
         const float x=(w.x*w.fx+w.z*w.fz-a-(d?d->x*w.fx+d->z*w.fz:0.f))*inv;
         const float y=(b-(d?d->x*w.fz-d->z*w.fx:0.f))*inv;
@@ -973,11 +973,6 @@ __device__ __forceinline__ float2 restPosition(const Surface& s,const Patch& p,u
     return make_float2(x,z);
 }
 __device__ __forceinline__ float3 position(const Surface& s,const Patch& p,unsigned int i,unsigned int j) {
-    if(p.depth==SheetDepth) {
-        const auto& sheet=s.flow.sheets[p.x];
-        const auto point=sheet.points[j*(GridSegments+1)+i];
-        return s.transformed?transformPoint(s.objectToGeometry,point):point;
-    }
     const auto uv=restPosition(s,p,i,j);
     const auto point=displaced(s,uv.x,uv.y);
     return s.transformed?transformPoint(s.objectToGeometry,point):point;

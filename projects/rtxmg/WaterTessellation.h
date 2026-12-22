@@ -21,7 +21,7 @@ struct TessellationInput {
 struct TessellationStats {
     unsigned int clusters,minDepth,maxDepth,limited;
     float effectivePixels;
-    unsigned int cutChanged,sheets;
+    unsigned int cutChanged;
 };
 namespace tessellation {
 using zeno_water_device::Patch;

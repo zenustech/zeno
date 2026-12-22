@@ -43,16 +43,23 @@ __device__ inline float equilibrium(float i,float j,const Forces& f) {
         // Arc Blanc's lateral V and longitudinal trim, used as pressure
         // instead of stamping a new height into the liquid every step.
         const float froude=fminf(2.f,w.speed*rsqrtf(9.81f*w.beam));
-        const float target=w.draft*__saturatef(froude)*(1.15f*fabsf(side-mid)/w.beam+1.35f*t/length-.91f);
+        // A tapered displacement footprint evolves into a shorter,
+        // aft-loaded pressure patch. The free surface carries the waves
+        // away at the local dispersion speed, independent of the foam.
+        const float station=t/length;
+        const float lift=bell((station-.5f-w.pressureCenter)*(2.2f+1.65f*w.planing));
+        const float target=w.draft*__saturatef(froude)*
+            ((1.25f+.24f*w.planing)*fabsf(side-mid)/w.beam+
+             .66f*(station-.5f)-(.86f+.39f*w.planing)*lift);
 
         // Near the entry and transom the displaced volume produces two
         // outgoing shoulders. Balance their pressure beneath the keel.
         const float spread=fmaxf(.23f*w.beam,.5f*(edge.y-edge.x));
         const float r=(side-mid)/breadth,offset=spread/breadth;
-        const float bow=bell((t-.82f*length+.23f*fabsf(side-mid))/breadth);
+        const float bow=bell((t-(.82f+.50f*w.pressureCenter)*length+.23f*fabsf(side-mid))/breadth);
         const float aft=bell((t-.105f*length)/breadth);
         const float skirt=bell(r-offset)+bell(r+offset)-2.f*bell(r);
-        sum+=1.4f*wet*target+1.25f*w.draft*froude*skirt*(bow-(.42f+.28f*w.jet)*aft);
+        sum+=1.56f*wet*target+1.42f*w.draft*froude*skirt*(bow-(.42f+.35f*w.planing)*aft);
     }
     return sum;
 }
@@ -66,10 +73,34 @@ static __global__ void prepareGravity(const float2* src,float2* dst,float4* liqu
         wave=*p;
         if(f.breakerGain>0.f && wave.x>0.f && u>=1 && v>=1 && u<N-1 && v<N-1) {
             const float curve=(4.f*wave.x-p[1].x-p[-1].x-p[N].x-p[-N].x)/(f.cell*f.cell);
-            const float slope=__saturatef((.22f*curve-.105f)*5.f);
-            const float breaking=slope*slope*__saturatef(wave.x*24.f)*__saturatef(.64f+wave.y);
-            auto& air=liquid[id].w;
-            air=__saturatef(air+f.dt*.34f*f.breakerGain*breaking);
+            // Require steep flanks on a rising, convex crest. Curvature
+            // alone whitens the smooth face of a long travelling swell.
+            const float run=fmaxf(fmaxf(wave.x-p[1].x,wave.x-p[-1].x),
+                                  fmaxf(wave.x-p[N].x,wave.x-p[-N].x))/f.cell;
+            const float slope=__saturatef((run-.145f)*5.4f);
+            const float breaking=slope*slope*__saturatef(wave.x*curve*12.f)*__saturatef(.64f+wave.y);
+            if(breaking>0.f) {
+                // The wave field is shared. Attribute a breaking crest to
+                // nearby wake tracks, so muting one boat works in a fleet.
+                float gain=f.breakerGain;
+                if(f.count>1) {
+                    float total=0.f;
+                    gain=0.f;
+                    for(int n=0;n<f.count;++n) {
+                        const auto& w=f.hulls[n];
+                        const float dx=f.x+i*f.cell-w.x,dz=f.z+j*f.cell-w.z;
+                        const float bow=fmaxf(0.f,dx*w.fx+dz*w.fz-.5f*w.length);
+                        const float side=dx*w.fz-dz*w.fx;
+                        const float width=w.beam+.22f*fmaxf(0.f,-dx*w.fx-dz*w.fz);
+                        const float weight=bell(side/width)*bell(bow/w.beam);
+                        gain+=weight*w.foam*w.sources.breaker;
+                        total+=weight;
+                    }
+                    gain/=fmaxf(.05f,total);
+                }
+                auto& air=liquid[id].w;
+                air=__saturatef(air+f.dt*2.35f*gain*breaking);
+            }
         }
     }
     dst[id]={wave.x-equilibrium(i,j,f),wave.y};

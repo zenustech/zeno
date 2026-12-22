@@ -19,7 +19,7 @@ struct WakeGrid {
     const float* heights;
     float ahead,alongScale,acrossScale,spread;
     const unsigned* whitewater;
-    float foamScale;
+    float foamScale,breakerFoam;
 };
 struct WakeSource {
     Wake wake;

@@ -7,7 +7,6 @@
 #include "WaterFoam.cuh"
 #include "WaterKelvin.cuh"
 #include "WaterWhitewater.cuh"
-#include "WaterSheets.cuh"
 #include "WaterTimeline.cuh"
 #include "WaterSwash.cuh"
 #include "ClusterRuntime.h"
@@ -32,7 +31,7 @@ bool Settings::operator==(const Settings& b) const {
     if(wakeChop!=b.wakeChop ||
        !(shore==b.shore) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
        bubbleScattering!=b.bubbleScattering || bubbleFeedback!=b.bubbleFeedback ||
-       waterlines!=b.waterlines || profiles!=b.profiles)return false;
+       waterlines!=b.waterlines || profiles!=b.profiles || foamSources!=b.foamSources)return false;
     const auto fields=[](const auto& w){return std::tie(w.x,w.z,w.fx,w.fz,w.speed,w.width,w.length,w.hullLength,w.wavelength,w.amplitude,w.foam,w.phase,w.phaseRate,w.propeller,w.impulseDuration,w.groupSpeed,w.entryAspect);};
     if(wakes.size()!=b.wakes.size())return false;
     for(size_t i=0;i<wakes.size();++i)if(fields(wakes[i])!=fields(b.wakes[i]))return false;
@@ -111,7 +110,7 @@ std::array<float,4> wakeBounds(const Settings& s,const zeno_water_device::Wake& 
     return {x.first,z.first,x.second,z.second};
 }
 bool sameTopology(const Settings& a,const Settings& b) {
-    if(!(a.shore==b.shore) || flow::reservedSheets(a)!=flow::reservedSheets(b))return false;
+    if(!(a.shore==b.shore))return false;
     // The ocean selector uses the spectrum's slope and curvature. Advancing
     // wave time alone still allows both kinds of water to reuse the cut.
     if(a.wakes.size()!=b.wakes.size())return false;
@@ -217,22 +216,6 @@ __global__ void resolveWaterMotion(SurfaceMotionInput input,
     if (!entry.current)
         return;
     const auto hit = input.hits[pixel];
-    if(hit.face&SheetMotion) {
-        const unsigned slot=(hit.face&~SheetMotion)>>8,index=hit.face&255u;
-        if(index<entry.count && index<entry.previousCount && hit.transform!=SurfaceMotionInvalid) {
-            const auto& s=entry.current[index];const auto& old=entry.previous[index];
-            if(slot<s.flow.sheetSlots && slot<old.flow.sheetSlots) {
-                const auto& prev=old.flow.sheets[slot];
-                if(prev.generation==s.flow.sheets[slot].generation) {
-                    auto point=flow::onSheet(prev,hit.uv);
-                    if(old.transformed)point=zeno_water_device::transformPoint(old.objectToGeometry,point);
-                    surfaceMotionWrite(input,pixel,hit,point);
-                    return;
-                }
-            }
-        }
-        input.output[pixel]=make_float2(1.e9f,1.e9f);return;
-    }
     if (hit.face >= entry.count || hit.face >= entry.previousCount || hit.transform == SurfaceMotionInvalid) {
         input.output[pixel]=make_float2(1.e9f,1.e9f);return;
     }
@@ -284,7 +267,6 @@ struct Runtime::Impl {
         uint32_t maxSbt=0;
         uint64_t topologyRevision=0;
         size_t reservedClusters=0;
-        unsigned baseClusters=0,sheetCapacity=0;
         OptixAccelBufferSizes clasSizes{},gasSizes{};
         Statistics stats;
     };
@@ -413,7 +395,6 @@ struct Runtime::Impl {
         check(cudaEventElapsedTime(&b.stats.clasMs,b.clasBegin.event,b.clasEnd.event));
         const auto t=b.tessellationResult.data[0];
         if(!t.clusters || t.clusters>b.reservedClusters)throw std::runtime_error("Invalid GPU water tessellation count");
-        b.baseClusters=t.clusters-t.sheets;
         b.stats.clusters=t.clusters;b.stats.triangles=t.clusters*GridSegments*GridSegments*2;
         b.stats.minDepth=t.minDepth;b.stats.maxDepth=t.maxDepth;b.stats.qualityLimited=t.limited!=0;
         b.stats.effectiveEdgePixels=t.effectivePixels;
@@ -447,8 +428,8 @@ bool Runtime::Impl::finishSelection(OptixDeviceContext ctx,bool wait) {
     const bool reuseTopology=p.selection.reuseTopology,sbtChanged=p.selection.sbtChanged;
     // A reused cut or a completed selection gives an exact upper bound.
     // Keep indirect builds fully GPU-driven on the asynchronous animation path.
-    const unsigned fillClusters=reuseTopology?p.banks[p.active].baseClusters+b.sheetCapacity:
-        p.selection.readCount?b.tessellationResult.data[0].clusters+b.sheetCapacity:unsigned(selectionCapacity);
+    const unsigned fillClusters=reuseTopology?p.banks[p.active].stats.clusters:
+        p.selection.readCount?b.tessellationResult.data[0].clusters:unsigned(selectionCapacity);
     if(!fillClusters || fillClusters>selectionCapacity)throw std::runtime_error("Invalid GPU water selection count");
     const size_t capacity=fillClusters;
     const auto positionBytes=capacity*GridVertices*sizeof(float3);
@@ -460,9 +441,6 @@ bool Runtime::Impl::finishSelection(OptixDeviceContext ctx,bool wait) {
     b.gasArgs.reserve(sizeof(OptixClusterAccelBuildInputClustersArgs),p.stream);
     b.clas.reserve(capacity*p.templateClasStride,p.stream);
     check(cudaMemcpyAsync(ptr<void>(b.surfaces.p),b.uploadSurfaces.data,settings.size()*sizeof(zeno_water_device::Surface),cudaMemcpyHostToDevice,p.stream));
-    if(b.sheetCapacity)
-        flow::appendSheets<<<1,1,0,p.stream>>>(ptr<const Surface>(b.surfaces.p),unsigned(settings.size()),
-            ptr<Patch>(b.patches.p),ptr<TessellationStats>(b.tessellationTotal.p));
     fill<<<fillClusters,128,0,p.stream>>>(ptr<const zeno_water_device::Patch>(b.patches.p),ptr<const zeno_water_device::Surface>(b.surfaces.p),ptr<const TessellationStats>(b.tessellationTotal.p),
         ptr<float3>(p.staging.p),ptr<const CUdeviceptr>(p.templateHandle.p),ptr<OptixClusterAccelBuildInputTemplatesArgs>(b.arguments.p),
         b.clas.p,p.templateClasStride,ptr<CUdeviceptr>(b.clasHandles.p));
@@ -496,7 +474,7 @@ bool Runtime::Impl::finishSelection(OptixDeviceContext ctx,bool wait) {
     input.clusters.maxArgCount=1;input.clusters.maxTotalClusterCount=uint32_t(capacity);input.clusters.maxClusterCountPerArg=uint32_t(capacity);
     p.build(ctx,input,b.gasArgs.p,b.gas,b.gasHandle,&b.gasSizes);b.gasEnd.record(p.stream);
     check(cudaMemcpyAsync(b.result.data,ptr<void>(b.gasHandle.p),sizeof(uint64_t),cudaMemcpyDeviceToHost,p.stream));
-    if(!p.selection.readCount || b.sheetCapacity)
+    if(!p.selection.readCount)
         check(cudaMemcpyAsync(b.tessellationResult.data,ptr<void>(b.tessellationTotal.p),sizeof(TessellationStats),cudaMemcpyDeviceToHost,p.stream));
     b.done.record(p.stream);
     b.stats={};b.stats.pending=true;b.stats.submitMs=p.selection.submitMs+elapsed(submitStart);
@@ -631,15 +609,13 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         check(cudaMemcpyAsync(ptr<void>(b.instanceTransforms.p),b.uploadTransforms.data,transformCount*12*sizeof(float),cudaMemcpyHostToDevice,p.stream));
     }
     unsigned int offset=0,hashCapacity=0;
-    b.sheetCapacity=0;
-    for(const auto& s:settings)b.sheetCapacity+=flow::reservedSheets(s);
     size_t transformOffset=0;
     for(size_t i=0;selectTopology && i<settings.size();++i) {
         const auto& s=settings[i];auto& t=b.uploadTessellation.data[i];t={};
         std::copy(s.center.begin(),s.center.end(),t.center);std::copy(s.size.begin(),s.size.end(),t.size);std::copy(view.eye.begin(),view.eye.end(),t.eye);
         std::copy(view.right.begin(),view.right.end(),t.right);std::copy(view.up.begin(),view.up.end(),t.up);std::copy(view.front.begin(),view.front.end(),t.front);t.tanX=view.tanX;t.tanY=view.tanY;
         t.choppiness=p.spectra[i]->strength(s.choppiness);
-        t.projection=view.projection;t.amplitude=s.rmsHeight()+.125f*s.wakeAmplitude();t.edgePixels=s.edgePixels;t.ellipse=s.ellipse;t.capacity=s.maxClusters-flow::reservedSheets(s);t.offset=offset;t.hashOffset=hashCapacity;
+        t.projection=view.projection;t.amplitude=s.rmsHeight()+.125f*s.wakeAmplitude();t.edgePixels=s.edgePixels;t.ellipse=s.ellipse;t.capacity=s.maxClusters;t.offset=offset;t.hashOffset=hashCapacity;
         if(s.infinite) {
             t.center[0]=domains[i].x;t.center[2]=domains[i].z;
             t.size[0]=t.size[1]=domains[i].width;t.ellipse=0;
@@ -689,7 +665,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         t.hashSize=1;while(t.hashSize<2*t.capacity)t.hashSize*=2;
         offset+=t.capacity;hashCapacity+=t.hashSize;
     }
-    const size_t capacity=(selectTopology?offset:p.banks[p.active].baseClusters)+b.sheetCapacity;
+    const size_t capacity=selectTopology?offset:p.banks[p.active].stats.clusters;
     b.patches.reserve(capacity*sizeof(zeno_water_device::Patch),p.stream);
     b.tessellationTotal.reserve(sizeof(TessellationStats),p.stream);
     const bool cooperative=selectTopology && settings.size()==1 && settings.front().infinite &&
@@ -774,7 +750,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             if(!interaction)interaction=std::make_unique<Impl::Interaction>();
             if(!output)output=std::make_unique<Buffer>();
             interaction->cells.reserve(flow::workspaceBytes(true,s.localFlip),p.stream);
-            const size_t liquidBytes=flow::publishedBytes(flow::reservedSheets(s));
+            const size_t liquidBytes=flow::outputBytes;
             const bool aerated=frame.scattering>0.f;
             const bool fineFilm=std::any_of(s.wakes.begin(),s.wakes.end(),[](const auto& w) {
                 return w.impulseDuration==0.f && w.foam>0.f && w.amplitude>0.f;
@@ -830,7 +806,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             source.grid=ship->cache.update(s,source.wake,ptr<float>(ship->heights.p),p.stream);
             if(source.wake.foam>0.f && d.flow.blend[j]<1.f) {
                 ship->whitewater.reserve(whitewater::bytes,p.stream);
-                whitewater::evaluate(source.grid,source.wake,ptr<unsigned>(ship->whitewater.p),p.stream);
+                whitewater::evaluate(source.grid,source.wake,s.foamSources[j],ptr<unsigned>(ship->whitewater.p),p.stream);
             } else ship->whitewater.release(p.stream);
         }
         d.choppiness=strength;d.period=s.period;d.amplitude=s.rmsHeight();d.boundaryWidth=s.boundaryWidth;d.resolution=s.resolution;d.cascades=s.cascades;d.ellipse=s.ellipse;d.sbt=s.sbt;
@@ -838,12 +814,6 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         const auto inverse=mega::inverse(s.objectToGeometry);std::copy(inverse.begin(),inverse.end(),d.geometryToObject);
         d.clusterIdBase=s.clusterIdBase;d.flipWinding=mega::determinant(s.objectToGeometry)<0.;
         d.transformed=s.objectToGeometry!=mega::Identity;
-        if(d.flow.cells && flow::reservedSheets(s)) {
-            auto* store=ptr<flow::Storage>(interaction->cells.p);
-            auto* sheets=ptr<zeno_water_device::Sheet>(output->p+flow::outputBytes);
-            d.flow.sheets=sheets;d.flow.sheetSlots=flow::reservedSheets(s);
-            flow::expand<<<d.flow.sheetSlots,128,0,p.stream>>>(d,store->white.packets,s.time,sheets);
-        }
         for(unsigned band=0;band<s.cascades;++band) {
             const auto m=spectrum.variance[band];
             const auto axis=spectrum.direction[band];
@@ -870,7 +840,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         tessellation::compact<<<unsigned(settings.size()),256,0,p.stream>>>(ptr<const TessellationInput>(b.tessellationInputs.p),unsigned(settings.size()),ptr<const TessellationStats>(b.tessellationStats.p),
             ptr<const zeno_water_device::Patch>(p.workCut.p),ptr<zeno_water_device::Patch>(b.patches.p),ptr<TessellationStats>(b.tessellationTotal.p));
     } else {
-        const auto& source=p.banks[p.active];fillClusters=source.baseClusters;
+        const auto& source=p.banks[p.active];fillClusters=source.stats.clusters;
         if(b.topologyRevision!=p.topologyRevision) {
             // Only the other bank's first use needs a copy. Thereafter a fixed
             // camera animates without selection, balancing or patch transfers.
@@ -884,7 +854,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             ptr<const TessellationInput>(b.tessellationInputs.p),ptr<const TessellationStats>(b.tessellationStats.p),
             ptr<const zeno_water_device::Patch>(p.workCut.p),ptr<const tessellation::Key>(p.hashKeys.p),
             ptr<const unsigned int>(p.hashValues.p),ptr<const zeno_water_device::Patch>(source.patches.p),
-            source.baseClusters,ptr<TessellationStats>(b.tessellationTotal.p));
+            source.stats.clusters,ptr<TessellationStats>(b.tessellationTotal.p));
     }
     b.tessellationEnd.record(p.stream);
     // Small finite pools can occupy just a few grids out of a large budget.
@@ -955,7 +925,7 @@ void Runtime::commitMotion() {
         const auto bytes=size_t(surface.resolution)*surface.resolution*surface.cascades*sizeof(float4);
         if(!sameFields) {
             size_t total=bytes+size_t(surface.shore.size)*surface.shore.size*sizeof(float4);
-            if(surface.flow.cells)total+=flow::publishedBytes(surface.flow.sheetSlots);
+            if(surface.flow.cells)total+=flow::outputBytes;
             for(unsigned j=0;j<surface.wakeCount;++j)
                 if(surface.wakes[j].grid.heights)total+=kelvin::gridBytes;
             p.motionFields[i]->reserve(total,0);
@@ -971,12 +941,11 @@ void Runtime::commitMotion() {
             dst+=size;
         }
         if(surface.flow.cells) {
-            const auto n=flow::publishedBytes(surface.flow.sheetSlots);
+            const auto n=flow::outputBytes;
             if(!sameFields)check(cudaMemcpyAsync(ptr<void>(dst),surface.flow.cells,n,cudaMemcpyDeviceToDevice,0));
             surface.flow.cells=ptr<const float4>(dst);
             surface.flow.bubbleLayers=nullptr;
             surface.flow.film=nullptr;
-            if(surface.flow.sheetSlots)surface.flow.sheets=ptr<const Sheet>(dst+flow::outputBytes);
             dst+=n;
         }
         for(unsigned j=0;j<surface.wakeCount;++j) {
