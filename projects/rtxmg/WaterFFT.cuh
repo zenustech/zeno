@@ -26,6 +26,8 @@ inline void validateField(const Settings& s) {
     for(const auto& w:s.wakes) {
         if(!(w.width>=.01f && w.length>=w.width && w.wavelength>=.01f &&
           w.amplitude>=0.f && w.amplitude<=100.f && w.foam>=0.f && w.foam<=1.f && w.speed>=0.f) ||
+          !(w.impulseDuration>=0.f && w.impulseDuration<=60.f && w.groupSpeed>=0.f && std::isfinite(w.groupSpeed)) ||
+          !(w.entryAspect==0.f || (w.entryAspect>=1.f && w.entryAspect<=8.f && w.impulseDuration>0.f)) ||
           w.hullLength<0.f || !std::isfinite(w.x+w.z+w.speed+w.length+w.wavelength+w.phase+w.phaseRate+w.hullLength) ||
           !(std::abs(w.fx*w.fx+w.fz*w.fz-1.f)<1.e-4f))
             throw std::runtime_error("Invalid local water source");

@@ -8,6 +8,8 @@ struct Wake {
     float x,z,fx,fz,speed,width,length,wavelength,amplitude,foam,phase,phaseRate;
     float hullLength;
     unsigned propeller;
+    float impulseDuration,groupSpeed; // Zero for persistent wake and ripple sources.
+    float entryAspect; // Projected major/minor ratio for a falling body, zero for manual sources.
 };
 // One half of the symmetric ship wave, in hull coordinates. Two guard
 // samples at the edges allow cubic filtering without periodic wraparound.

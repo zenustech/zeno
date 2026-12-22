@@ -62,7 +62,7 @@ namespace zeno::water::flow {
 inline float spacing(const Settings& s) {
     float span=24.f;
     for(const auto& w:s.wakes)
-        if(w.amplitude>0.f)
+        if(w.amplitude>0.f && w.impulseDuration==0.f)
             span=std::max(span,std::min(128.f,std::max(2.f*w.length,4.f*w.hullLength)));
     return span/N;
 }
@@ -423,6 +423,7 @@ public:
         for(unsigned i=0;i<a.count;++i) {
             a.shape[i]=s.waterlines[i];a.profiles[i]=s.profiles[i];
             const auto& w=a.wakes[i]=s.wakes[i];
+            if(w.impulseDuration>0.f)continue;
             const bool stopped=a.count==last.count && (last.mask&(1u<<i)) &&
                 a.time>=last.time && a.time-last.time<=.25f &&
                 last.wakes[i].propeller==w.propeller && last.wakes[i].width==w.width;

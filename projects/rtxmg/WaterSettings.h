@@ -184,7 +184,7 @@ Settings readSettings(const Json& json) {
         }
         s.wakes.push_back({w.at("x"),w.at("z"),w.at("fx"),w.at("fz"),w.at("speed"),w.at("width"),
                 w.at("length"),w.at("wavelength"),w.at("amplitude"),w.at("foam"),w.at("phase"),w.at("phaseRate"),
-                w.value("hullLength",0.f),w.value("propeller",true)});
+                w.value("hullLength",0.f),w.value("propeller",true),w.value("impulseDuration",0.f),w.value("groupSpeed",0.f),w.value("entryAspect",0.f)});
     };
     if(json.contains("wake"))append(json.at("wake")); // Single-source descriptors from saved frames.
     if(json.contains("wakes")) {

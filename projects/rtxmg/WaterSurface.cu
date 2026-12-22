@@ -32,7 +32,7 @@ bool Settings::operator==(const Settings& b) const {
     if(!(shore==b.shore) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
        bubbleScattering!=b.bubbleScattering || bubbleFeedback!=b.bubbleFeedback ||
        waterlines!=b.waterlines || profiles!=b.profiles)return false;
-    const auto fields=[](const auto& w){return std::tie(w.x,w.z,w.fx,w.fz,w.speed,w.width,w.length,w.hullLength,w.wavelength,w.amplitude,w.foam,w.phase,w.phaseRate,w.propeller);};
+    const auto fields=[](const auto& w){return std::tie(w.x,w.z,w.fx,w.fz,w.speed,w.width,w.length,w.hullLength,w.wavelength,w.amplitude,w.foam,w.phase,w.phaseRate,w.propeller,w.impulseDuration,w.groupSpeed,w.entryAspect);};
     if(wakes.size()!=b.wakes.size())return false;
     for(size_t i=0;i<wakes.size();++i)if(fields(wakes[i])!=fields(b.wakes[i]))return false;
     return sea==b.sea && std::tie(center,size,wind,amplitude,choppiness,foamThreshold,foamLifetime,period,windSpeed,depth,time,loopDuration,edgePixels,boundaryWidth,resolution,seed,maxClusters,ellipse,infinite,stabilizeRR,cascades,sbt,clusterIdBase,objectToGeometry,poolToWorld,instanceTransforms)==
@@ -98,7 +98,7 @@ bool sameSpectrum(const Settings& a,const Settings& b) {
 std::array<float,4> wakeBounds(const Settings& s,const zeno_water_device::Wake& w) {
     if(!(w.amplitude>0.f))return {};
     const float cell=std::max(1.f,2.f*w.width);
-    const float radius=w.speed>0.f?kelvin::across(w):w.length;
+    const float radius=w.speed>0.f?kelvin::across(w):w.length*std::sqrt(std::max(1.f,w.entryAspect));
     auto axis=[&](float x,float f,float lateral) {
         const float begin=std::floor(x/cell)*cell;
         const float span=w.speed>0.f?-w.length*f:0.f;
@@ -117,7 +117,7 @@ bool sameTopology(const Settings& a,const Settings& b) {
     for(size_t i=0;i<a.wakes.size();++i) {
         const auto& x=a.wakes[i];const auto& y=b.wakes[i];
         if(x.amplitude!=y.amplitude || x.wavelength!=y.wavelength || x.width!=y.width ||
-           x.length!=y.length || x.hullLength!=y.hullLength ||
+           x.length!=y.length || x.entryAspect!=y.entryAspect || x.hullLength!=y.hullLength ||
            (a.infinite && wakeBounds(a,x)!=wakeBounds(b,y)))return false;
     }
     return a.choppiness==b.choppiness && a.infinite==b.infinite && (!a.infinite || sameSpectrum(a,b)) &&
@@ -543,7 +543,13 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     };
     // Publish a new binding together with its complete CLAS cut, even when the
     // largest SBT index stays the same (for example, swapping two materials).
-    const bool blocking=!interactive || !sameBindings || p.banks[p.active].maxSbt!=maxSbt ||
+    // Keep the falling object and its impact on the same frame.
+    const bool paired=std::any_of(settings.begin(),settings.end(),[](const auto& s){
+        return std::any_of(s.wakes.begin(),s.wakes.end(),[](const auto& w){
+            return w.entryAspect>0.f && w.amplitude>0.f;
+        });
+    });
+    const bool blocking=!interactive || paired || !sameBindings || p.banks[p.active].maxSbt!=maxSbt ||
         !coversView(p.active) || !coversView(p.pending) || !coversView(p.selection.bank);
     try {
     if(p.selection.bank>=0 && !p.finishSelection(ctx,blocking))return changed;
@@ -661,7 +667,10 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             }
             for(const auto& w:s.wakes)if(w.amplitude>0.f) {
                 // A camera-independent bound also works on an otherwise flat ocean.
-                const float k=6.2831853f/std::min(w.width,w.wavelength);
+                // An impact's radius controls its envelope, not its wavelength.
+                const float k=w.impulseDuration>0.f?
+                    std::sqrt(std::max(1.f,w.entryAspect))*std::hypot(6.2831853f/w.wavelength,1.f/(.86f*w.width)):
+                    6.2831853f/std::min(w.width,w.wavelength);
                 const float h2=w.amplitude*w.amplitude;
                 auto& region=t.wakes[t.wakeCount++];
                 region.variance=make_float3(h2,h2*k*k,h2*k*k*k*k);

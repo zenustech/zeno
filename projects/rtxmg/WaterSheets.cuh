@@ -69,7 +69,10 @@ static __global__ void appendSheets(const Surface* surfaces,unsigned count,Patch
 
 inline unsigned reservedSheets(const Settings& s) {
     if(s.splashScale<=0.f || s.wakes.empty())return 0;
-    return std::min<unsigned>(unsigned(s.wakes.size())*SheetsPerHull,s.maxClusters/16u);
+    // Slots are indexed by source. Only trim trailing analytical events.
+    unsigned count=unsigned(s.wakes.size());
+    while(count && s.wakes[count-1].impulseDuration>0.f)--count;
+    return std::min<unsigned>(count*SheetsPerHull,s.maxClusters/16u);
 }
 inline size_t publishedBytes(unsigned slots) {
     return outputBytes+slots*sizeof(Sheet);

@@ -462,6 +462,51 @@ __device__ __forceinline__ float2 shipFoam(const WakeGrid& grid,const Wake& w,fl
 }
 
 
+// Separate the short-lived sheet at entry from the much longer lived
+// gravity wave. A little trapped air stays near the collapsing cavity.
+__device__ __forceinline__ void impactCrown(const Wake& w,float x,float z,float radius,float2 grad,
+                float age,float ramp,float end,float& height,float& gx,float& gz,float& froth) {
+    const float inv=1.f/w.width;
+    const float travel=age*w.groupSpeed*inv;
+    const float r=radius*inv;
+    const float weight=ramp*end*end;
+    froth=0.f;
+    if(w.entryAspect>0.f && r<2.f) {
+        // Short-lived air dragged back up by the collapsing cavity.
+        // Keep it near the entry point instead of moving it with the ring.
+        const float t=(travel-.69f)*2.85f;
+        const float patch=foamNoise(4.7f*x*inv,4.7f*z*inv);
+        froth=.40f*weight*expf(-t*t-2.9f*r*r)*wakeRamp(3.f*patch-.92f);
+    }
+
+    const float front=(w.entryAspect>0.f?.86f:.24f)+1.64f*travel;
+    const float offset=r-front;
+    const float width=.14f+.042f*travel;
+    if(fabsf(offset)>4.f*width+.26f)return;
+    const float f=inv/(1.f+.49f*travel);
+    float2 a,b;
+    const float swirl=foamNoise(1.53f*f*x-.77f*f*z+.3f,1.53f*f*z+.77f*f*x+.6f,&a)-.5f;
+    const float lace=foamNoise(5.6f*f*x+2.4f*f*z,5.6f*f*z-2.4f*f*x,&b)-.5f;
+    const float ax=f*(1.53f*a.x+.77f*a.y),az=f*(1.53f*a.y-.77f*a.x);
+    const float bx=f*(5.6f*b.x-2.4f*b.y),bz=f*(5.6f*b.y+2.4f*b.x);
+    const float q=(offset+.23f*swirl+.062f*lace)/width;
+    const float lip=expf(-q*q);
+    const float rim=.88f+.68f*swirl+.86f*lace;
+    const float fringe=rim*rim;
+    const float gain=w.foam*fminf(w.amplitude,.48f*w.width)*weight*1.36f*expf(-1.5f*travel-1.92f*travel*travel);
+    const float slope=-2.f*q*fringe/width;
+    height+=gain*lip*fringe;
+    gx+=gain*lip*(slope*(inv*grad.x+.23f*ax+.062f*bx)+2.f*rim*(.68f*ax+.86f*bx));
+    gz+=gain*lip*(slope*(inv*grad.y+.23f*az+.062f*bz)+2.f*rim*(.68f*az+.86f*bz));
+
+    // Aeration drains and fragments rather than widening with the packet.
+    // The broader, almost clear lip catches the environment by reflection.
+    const float strip=q+.56f*lace;
+    const float laceMask=wakeRamp(.82f+1.38f*swirl+1.9f*lace-.56f*travel);
+    const float bubbles=expf(-3.45f*strip*strip)*(.13f+.67f*laceMask);
+    froth+=weight*expf(-1.48f*travel)*bubbles;
+}
+
 // Standalone stationary sources emit circular ripples. The analytical
 // solution also covers a cold seek or a hull outside the interaction grid.
 __device__ __forceinline__ void addWake(const Surface& s,const WakeSource& source,float x,float z,
@@ -505,17 +550,80 @@ __device__ __forceinline__ void addWake(const Surface& s,const WakeSource& sourc
         const auto white=foam && w.foam>0.f?shipFoam(grid,w,a,b,h,d,guide?guide->pixelVariance:0.f):float2{};
         froth=(1.f-blend)*white.x;air=(1.f-blend)*white.y;
     } else {
-        const float radius=sqrtf(X*X+Z*Z+.01f*w.width*w.width);
+        const float core=.01f*w.width*w.width;
+        float radius=sqrtf(X*X+Z*Z+core);
+        float2 grad=make_float2(X/radius,Z/radius);
+        if(w.entryAspect>1.f) {
+            // Match the projected contact ellipse at entry. Farther out
+            // wave propagation becomes isotropic. Differentiate the blend
+            // too, so the shading normal and probe velocity stay consistent.
+            const float u=(X*w.fx+Z*w.fz)/w.entryAspect;
+            const float v=(Z*w.fx-X*w.fz)*w.entryAspect;
+            const float ex=u*w.fx-v*w.fz,ez=u*w.fz+v*w.fx;
+            const float e=sqrtf(X*ex+Z*ez+core);
+            const float r2=radius*radius;
+            const float blend=16.f*w.width*w.width/(16.f*w.width*w.width+r2);
+            const float dr=(1.f-blend)*(1.f-2.f*blend*(e-radius)/radius);
+            grad=make_float2(dr*grad.x+blend*ex/e,dr*grad.y+blend*ez/e);
+            radius+=blend*(e-radius);
+        }
         if(radius>=w.length)return;
         const float t=1.f-radius/w.length;
-        const float falloff=rsqrtf(1.f+radius/w.width);
-        const float gain=w.amplitude*falloff*t*t;
-        float sn,cs;sincosf(k*radius-w.phase,&sn,&cs);
-        height=gain*cs;
-        const float dr=-gain*k*sn-height*.5f/(w.width+radius)-2.f*w.amplitude*falloff*t*cs/w.length;
-        gx=dr*X/radius;gz=dr*Z/radius;
-        rate=gain*sn*w.phaseRate;
-        froth=t*t*falloff*fmaxf(0.f,cs);
+        if(w.impulseDuration>0.f) {
+            // A transient packet with independent group and phase speed.
+            // The emitter precomputes both for the selected depth.
+            const float age=w.phase;
+            if(!(age>0.f && age<w.impulseDuration))return;
+            const float speed=w.groupSpeed;
+            const float scale=.86f*w.width+.18f*age*speed;
+            const float q=(radius-age*speed)/scale;
+            // Six standard deviations put the discarded displacement below
+            // float precision on the main wave, including for a steep hit.
+            if(fabsf(q)>6.f)return;
+            const float end=1.f-age/w.impulseDuration;
+            const float onset=w.entryAspect>0.f?fmaxf(12.f,10.f/w.impulseDuration):10.f/w.impulseDuration;
+            const float a=fminf(1.f,age*onset);
+            const float ramp=a*a*(3.f-2.f*a);
+            const float e=expf(-.5f*q*q)*rsqrtf(1.f+radius/w.width);
+            const float gain=w.amplitude*t*t*end*end*e;
+            float sn,cs;sincosf(k*radius-age*w.phaseRate,&sn,&cs);
+            height=gain*ramp*cs;
+            const float dr=-gain*ramp*(k*sn+cs*(q/scale+.5f/(w.width+radius)))
+                          -2.f*gain*ramp*cs/(w.length-radius);
+            gx=dr*grad.x;gz=dr*grad.y;
+            const float dramp=6.f*a*(1.f-a)*onset;
+            rate=gain*(ramp*w.phaseRate*sn+cs*dramp)+height*
+                (q*(1.f+.18f*q)*speed/scale-2.f/(w.impulseDuration-age));
+            froth=0.f;
+            if(w.entryAspect>0.f && radius<2.f*w.width) {
+                // Cavity collapse and the rebound jet belong to the liquid,
+                // even with foam disabled. Differentiate in time for probes.
+                const float inv=1.f/w.width,r=radius*inv,t=age*speed*inv;
+                const float tau=t-.61f;
+                const float dip=-1.24f*expf(-4.8f*r*r-8.f*t*t);
+                const float jet=3.08f*expf(-17.f*r*r-35.f*tau*tau);
+                const float pulse=w.amplitude*end*end;
+                const float h=pulse*ramp*(dip+jet);
+                const float dh=-pulse*ramp*r*inv*(9.6f*dip+34.f*jet);
+                height+=h;
+                gx+=dh*grad.x;gz+=dh*grad.y;
+                rate+=pulse*(dramp*(dip+jet)-ramp*speed*inv*(16.f*t*dip+70.f*tau*jet))
+                     -2.f*h/(w.impulseDuration-age);
+            }
+            // Buoyancy probes follow liquid. Geometry, motion and shading
+            // all follow the same displaced top surface of the froth.
+            if(!velocity && w.foam>0.f)
+                impactCrown(w,X,Z,radius,grad,age,ramp,end,height,gx,gz,froth);
+        } else {
+            const float falloff=rsqrtf(1.f+radius/w.width);
+            const float gain=w.amplitude*falloff*t*t;
+            float sn,cs;sincosf(k*radius-w.phase,&sn,&cs);
+            height=gain*cs;
+            const float dr=-gain*k*sn-height*.5f/(w.width+radius)-2.f*w.amplitude*falloff*t*cs/w.length;
+            gx=dr*X/radius;gz=dr*Z/radius;
+            rate=gain*sn*w.phaseRate;
+            froth=t*t*falloff*fmaxf(0.f,cs);
+        }
     }
     if(!isOcean(s) && s.boundaryWidth>0.f) {
         const float px=(x-s.center[0])/(.5f*s.size[0]),pz=(z-s.center[2])/(.5f*s.size[1]);
@@ -541,7 +649,16 @@ __device__ __forceinline__ void addWake(const Surface& s,const WakeSource& sourc
         guide->variance+=(1.f-f*f)*(gx*gx+gz*gz);
     }
     if(velocity)velocity->y+=rate+gx*velocity->x+gz*velocity->z;
-    if(foam && froth>0.f && w.speed==0.f) {
+    if(foam && froth>0.f && w.impulseDuration>0.f) {
+        float2 slope{};
+        const float area=guide?guide->pixelVariance:0.f;
+        const float fresh=fminf(1.f,.72f*froth);
+        froth=foamDetail(s,froth,restX,restZ,area,fresh,guide?&slope:nullptr);
+        if(guide) {
+            guide->foamSlope.x+=w.foam*froth*slope.x;
+            guide->foamSlope.y+=w.foam*froth*slope.y;
+        }
+    } else if(foam && froth>0.f && w.speed==0.f) {
         const float scale=2.f/w.width;
         const float x0=restX*scale,z0=restZ*scale;
         const float patch=foamNoise(3.f*x0,3.f*z0);

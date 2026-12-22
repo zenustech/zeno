@@ -291,6 +291,158 @@ ZENDEFNODE(WaterShore,{
      {"float","foam","1","Breaking foam strength from 0 to 2. Use waterFoam in the bound shader."}},
     {{"prim","surface"}},{},{"water"}});
 
+// Both a hand placed impulse and a falling rigid object feed the same
+// transient gravity packet. No history dependency when scrubbing the shot.
+static Prim impulse(const Prim& source,Json json,const vec2f& pos,float start,float duration,
+                    float radius,float strength,float foam,float aspect=0.f,vec2f axis=vec2f(0,1)) {
+    const auto s=water::readSettings(json);
+    const float age=s.time-start;
+    if(!(radius>=.02f && radius<=100.f && strength>=0.f && strength<=100.f &&
+         duration>=.05f && duration<=60.f && foam>=0.f && foam<=1.f &&
+         std::isfinite(age+pos[0]+pos[1]) && s.depth>0.f))
+        throw std::runtime_error("Invalid water impact position, dimensions or timing");
+    if(s.wakes.size()>=zeno_water_device::MaxWakes)
+        throw std::runtime_error("Water impact exceeds water source limit");
+    const bool active=age>0.f && age<duration && strength>0.f;
+    const float wavelength=3.f*radius,k=6.28318530718f/wavelength;
+    const float kd=std::min(30.f,k*s.depth),c=std::tanh(kd);
+    const float omega=std::sqrt(9.81f*k*c);
+    const float group=.5f*9.81f*(c+kd*(1.f-c*c))/omega;
+    const float reach=5.f*radius+2.f*duration*group;
+    json["wakes"].push_back({{"x",pos[0]},{"z",pos[1]},{"fx",axis[0]},{"fz",axis[1]},
+        {"speed",0.f},{"width",radius},{"length",reach},{"wavelength",wavelength},
+        {"amplitude",active?strength:0.f},{"foam",active?foam:0.f},{"phase",age},{"phaseRate",omega},
+        {"propeller",false},{"groupSpeed",group},{"impulseDuration",duration},{"entryAspect",aspect}});
+    auto out=std::make_shared<PrimitiveObject>(*source);
+    out->userData().set2("waterSettings",json.dump());
+    return out;
+}
+
+struct WaterImpulse : INode {
+    void apply() override {
+        const auto source=get_input<PrimitiveObject>("surface");
+        set_output("surface",impulse(source,descriptor(source),get_input2<vec2f>("position"),
+            get_input2<float>("startTime"),get_input2<float>("duration"),get_input2<float>("radius"),
+            get_input2<float>("amplitude"),get_input2<float>("foam")));
+    }
+};
+ZENDEFNODE(WaterImpulse,{
+    {{"prim","surface"},{"vec2f","position","0,0","Impact position in local X and Z."},
+     {"float","startTime","0","Surface simulation time in seconds."},{"float","duration","4","Lifetime in seconds."},
+     {"float","radius","0.5","Initial footprint radius in metres."},{"float","amplitude","0.15","Height scale in metres."},
+     {"float","foam","0.6","Foam along the spreading front."}},
+    {{"prim","surface"}},{},{"water"}
+});
+
+// Vertical entry of a sinking rigid object. The same clock drives the
+// instance and the wave. Approximate the contact patch by an oriented
+// ellipse. The impulse is independent of the camera and render grid.
+struct WaterDrop : INode {
+    water::QueryField field;
+    Json last;
+    float flight=0.f,relative=0.f;
+    void apply() override {
+        const auto source=get_input<PrimitiveObject>("surface");
+        const auto body=get_input<PrimitiveObject>("object");
+        const auto json=descriptor(source);
+        auto s=water::readSettings(json);
+        const auto pos=get_input2<vec2f>("position");
+        const float release=get_input2<float>("releaseTime"),height=get_input2<float>("height");
+        const float mass=get_input2<float>("mass"),foam=get_input2<float>("foam");
+        const float time=s.time;
+        if(body->size()<3 || !(mass>0.f && height>0.f && foam>=0.f && foam<=1.f &&
+           std::isfinite(release+height+mass+pos[0]+pos[1])) || !s.shore.file.empty() ||
+           !s.wakes.empty())
+            throw std::runtime_error("WaterDrop needs a mesh, positive height and mass, and undisturbed water");
+
+        // Take spans of the actual mesh in the principal directions of
+        // its XZ projection. Centre the instance even for an offset pivot.
+        vec3f lo=body->verts[0],hi=lo;
+        for(const auto& v:body->verts) {
+            if(!std::isfinite(v[0]+v[1]+v[2]))throw std::runtime_error("Nonfinite WaterDrop vertex");
+            for(int j=0;j<3;++j){lo[j]=std::min(lo[j],v[j]);hi[j]=std::max(hi[j],v[j]);}
+        }
+        const auto center=(hi+lo)*.5f;
+        double diff=0,crossTerm=0;
+        for(const auto& v:body->verts) {
+            const double x=v[0]-center[0],z=v[2]-center[2];
+            diff+=x*x-z*z;crossTerm+=2*x*z;
+        }
+        const float angle=.5f*float(std::atan2(crossTerm,diff));
+        vec2f axis(std::cos(angle),std::sin(angle));
+        float major=0,minor=0;
+        for(const auto& v:body->verts) {
+            const float x=v[0]-center[0],z=v[2]-center[2];
+            major=std::max(major,std::abs(x*axis[0]+z*axis[1]));
+            minor=std::max(minor,std::abs(z*axis[0]-x*axis[1]));
+        }
+        if(minor>major){std::swap(major,minor);axis=vec2f(-axis[1],axis[0]);}
+        if(!(minor>.001f && major<=100.f && major*minor>=.0004f))throw std::runtime_error("Invalid WaterDrop footprint");
+        const float radius=std::sqrt(major*minor);
+        const float area=3.14159265f*major*minor;
+        constexpr float gravity=9.81f;
+        // The trajectory starts with its bottom height above mean level.
+        // Bracket the intersection with the animated surface, then refine
+        // the time using the signed vertical gap. Cache for random seeks.
+        auto key=json;
+        key["time"]={release,height,pos[0],pos[1]};
+        if(last!=key) {
+            auto sample=[&](float t) {
+                s.time=release+t;
+                auto hit=field.evaluate(s,{{pos[0],pos[1]}}).front();
+                if(!hit.valid)throw std::runtime_error("WaterDrop is outside the water surface");
+                return hit;
+            };
+            const float y=s.center[1]+height;
+            if(sample(0.f).y>=y)throw std::runtime_error("WaterDrop starts below the wave. Increase height.");
+            float a=0.f,b=std::sqrt(2.f*(height+6.f*s.rmsHeight())/gravity)+.01f;
+            for(int i=0;i<6 && y-.5f*gravity*b*b>sample(b).y;++i)b*=1.5f;
+            for(int i=0;i<16;++i) {
+                const float t=.5f*(a+b);
+                if(y-.5f*gravity*t*t>sample(t).y)a=t;else b=t;
+            }
+            flight=b;
+            const auto hit=sample(flight);
+            if(y-.5f*gravity*b*b>hit.y)throw std::runtime_error("WaterDrop did not reach water");
+            const float rise=hit.vy+(hit.vx*hit.nx+hit.vz*hit.nz)/std::max(.2f,hit.ny);
+            relative=std::max(0.f,gravity*flight+rise);
+            last=std::move(key);
+        }
+        const float energy=.5f*mass*relative*relative;
+        if(!std::isfinite(energy))throw std::runtime_error("WaterDrop energy is out of range");
+        // A finite amount of liquid participates. Limit the transfer for
+        // heavy projectiles and the amplitude for steep, breaking waves.
+        const float liquid=1000.f*area*radius;
+        const float transferred=energy*(liquid/(liquid+mass));
+        const float amplitude=std::min(.92f*radius,std::sqrt(.095f*transferred/(1000.f*gravity*area)));
+        const float aeration=foam*std::min(1.f,2.2f*amplitude/radius);
+        const float start=release+flight;
+        auto surface=impulse(source,json,pos,start,get_input2<float>("duration"),radius,
+            amplitude,aeration,std::min(8.f,major/minor),axis);
+        // Quadratic drag after contact. Position and speed are continuous.
+        const float t=std::clamp(time-release,0.f,flight);
+        const float drag=.5f*1000.f*.65f*area/mass;
+        const float travel=gravity*flight*std::max(0.f,time-start);
+        const float immersion=drag>0.f?std::log1p(drag*travel)/drag:travel;
+        Frames pose(1);
+        pose.right[0]={1,0,0};pose.up[0]={0,1,0};pose.forward[0]={0,0,1};
+        pose.prim->verts[0]={pos[0]-center[0],s.center[1]+height-lo[1]-.5f*gravity*t*t-immersion,pos[1]-center[2]};
+        set_output("surface",std::move(surface));
+        set_output("xforms",std::move(pose.prim));
+        set_output2("impactTime",start);
+        set_output2("energy",energy);
+    }
+};
+ZENDEFNODE(WaterDrop,{
+    {{"prim","surface","","Connect MakeWaterSurface before other interactions."},
+     {"prim","object","","Local mesh of the sinking body. Instance this mesh with xforms."},
+     {"vec2f","position","0,0","Horizontal entry position in water coordinates."},
+     {"float","height","2","Bottom clearance above mean water level in metres at release."},
+     {"float","mass","150","Mass in kilograms."},{"float","releaseTime","0","Surface time at release in seconds."},
+     {"float","duration","3","Lifetime of the disturbance in seconds."},{"float","foam","1","Breaking foam strength."}},
+    {{"prim","surface"},{"prim","xforms"},{"float","impactTime"},{"float","energy","","Relative impact energy in joules."}},{},{"water"}
+});
+
 struct WaterWake : INode {
     water::HullSequence sequence;
     void apply() override {
