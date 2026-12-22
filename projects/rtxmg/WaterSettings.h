@@ -69,6 +69,27 @@ struct FoamSources {
     }
 };
 
+// Map water conditions to relative rates once per update. The reference
+// sea preserves the original wake calibration. These are visual controls,
+// not a chemistry model or a change to the FFT whitecap spectrum.
+struct WakeRates {
+    float entrainment, radius, surfaceDecay, bubbleDecay;
+};
+struct WakeConditions {
+    std::array<float,2> current{}; // Surface-local XZ, metres per second
+    float salinity=35.f,foamPersistence=1.f,bubbleLifetime=1.f;
+    bool operator==(const WakeConditions& b) const {
+        return current==b.current && salinity==b.salinity &&
+               foamPersistence==b.foamPersistence && bubbleLifetime==b.bubbleLifetime;
+    }
+    WakeRates rates() const {
+        // More coalescence in fresh water gives larger, faster-rising
+        // bubbles and less stable film. The response tapers in salt water.
+        const float merge=(35.f-salinity)/(35.f+2.f*salinity);
+        return {1.f-.32f*merge,1.f+.85f*merge,(1.f+.72f*merge)/foamPersistence,1.f/bubbleLifetime};
+    }
+};
+
 struct Settings {
     std::array<float,3> center{0,0,0};
     std::array<float,2> size{10,10}, wind{1,0};
@@ -79,6 +100,7 @@ struct Settings {
     std::array<FoamSources,zeno_water_device::MaxWakes> foamSources{};
     std::array<Waterline,zeno_water_device::MaxWakes> waterlines{};
     std::array<HullProfile,zeno_water_device::MaxWakes> profiles{};
+    WakeConditions conditions;
     float bubbleFeedback=0.f;
     float wakeAmplitude() const {
         float total=0.f;
@@ -156,6 +178,20 @@ Settings readSettings(const Json& json) {
     s.foamLifetime=json.value("foamLifetime",s.foamLifetime);
     s.bubbleScattering=json.value("bubbleScattering",1.f);
     s.splashScale=json.value("splashScale",1.f);
+    auto& c=s.conditions;
+    c.salinity=json.value("salinity",c.salinity);
+    c.foamPersistence=json.value("foamPersistence",c.foamPersistence);
+    c.bubbleLifetime=json.value("bubbleLifetime",c.bubbleLifetime);
+    if(json.contains("current")) {
+        const auto& v=json.at("current");
+        if(!v.is_array() || v.size()!=2 || !v[0].is_number() || !v[1].is_number())
+            throw std::runtime_error("Wake current requires X and Z velocities");
+        c.current={v[0],v[1]};
+    }
+    if(!(c.salinity>=0.f && c.salinity<=40.f && c.foamPersistence>=.1f && c.foamPersistence<=4.f &&
+         c.bubbleLifetime>=.1f && c.bubbleLifetime<=4.f &&
+         std::abs(c.current[0])<=5.f && std::abs(c.current[1])<=5.f))
+        throw std::runtime_error("Invalid wake water conditions");
     s.bubbleFeedback=json.value("bubbleFeedback",0.f);
     if(!(s.bubbleFeedback>=0.f && s.bubbleFeedback<=2.f))
         throw std::runtime_error("Water bubble feedback must be in [0,2]");

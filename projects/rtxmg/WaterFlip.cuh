@@ -19,6 +19,7 @@ struct Scratch {
 struct Tank {
     float x,z,h,dt,baseX,baseZ,invCell;
     float cx,cz,fx,fz,beam,length,speed,draft,foam;
+    float driftX,driftZ;
 };
 
 __device__ inline float clamp1(float v,float m){return fminf(m,fmaxf(-m,v));}
@@ -147,6 +148,7 @@ static __global__ void gather(History* history,const Scratch* g,Tank b) {
     p.v={transfer(p.v.x,change.x,pic.x),transfer(p.v.y,change.y,pic.y),transfer(p.v.z,change.z,pic.z)};
     if(p.x.y>b.h)p.v.y-=9.81f*b.dt*__saturatef((p.x.y-b.h)/b.h);
     p.x.x+=b.dt*p.v.x;p.x.y+=b.dt*p.v.y;p.x.z+=b.dt*p.v.z;
+    p.x.x+=b.driftX;p.x.z+=b.driftZ;
     const float bed=-(waterline-1.05f)*b.h;
     if(p.x.y<bed){p.x.y=bed;p.v.y=fmaxf(0.f,p.v.y);}
     history->points[id]=p;
@@ -180,7 +182,7 @@ inline void step(History* history,Scratch* g,const Forces& f,float4* grid,const 
     const float length=w.hullLength>0.f?w.hullLength:2.7f*w.width;
     const float h=std::clamp(length/26.f,.08f,.4f);
     Tank b{w.x-.5f*X*h,w.z-.5f*Z*h,h,f.dt,f.x,f.z,1.f/f.cell,
-           w.x,w.z,w.fx,w.fz,w.width,length,std::min(w.speed,18.f),std::max(.8f*h,std::min(.32f*w.width,2.f*w.amplitude)),w.foam};
+           w.x,w.z,w.fx,w.fz,w.width,length,std::min(w.speed,18.f),std::max(.8f*h,std::min(.32f*w.width,2.f*w.amplitude)),w.foam,f.driftX,f.driftZ};
     const auto e=cudaMemsetAsync(g->sums,0,sizeof(g->sums),stream);
     if(e!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(e));
     scatter<<<particles/256,256,0,stream>>>(history,g,grid,b,initialize);

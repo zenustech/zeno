@@ -163,6 +163,7 @@ __device__ inline float2 guideFoam(Particle& p,const int4* grid,float u,float v,
 __device__ inline float3 guideParcel(Particle& p,unsigned id,float ux,float uz,float slopeX,float slopeZ,
                                    const int4* grid,float u,float v,const Forces& f) {
     const float dt=f.dt;
+    const float aging=dt*(p.y<0.f?f.rates.bubbleDecay:f.rates.surfaceDecay);
     float3 reaction{};
     if(p.y==0.f && p.vy<0.f) {
         // Preserve the propagation direction at emission through turns.
@@ -172,7 +173,7 @@ __device__ inline float3 guideParcel(Particle& p,unsigned id,float ux,float uz,f
         p.vy=fminf(0.f,p.vy+dt*(1.f+.65f*face));
         p.vx+=dt*(.13f*ux-.19f*slopeX);
         p.vz+=dt*(.13f*uz-.19f*slopeZ);
-        p.weight*=1.f-dt*(.24f+.46f*face);
+        p.weight*=1.f-aging*(.24f+.46f*face);
     } else if(p.y>0.f || (p.y==0.f && p.vy>0.f)) {
         p.vx+=dt*.9f*(ux-p.vx);p.vz+=dt*.9f*(uz-p.vz);
         p.vy-=9.81f*dt;
@@ -185,7 +186,7 @@ __device__ inline float3 guideParcel(Particle& p,unsigned id,float ux,float uz,f
             // of a buoyant bubble relative to the local guide water. Effective
             // inertia includes displaced water. Radius stays fixed per slot.
             unsigned seed=id^0xb87463f5u;
-            const float radius=.00022f*__expf(2.84f*rand01(seed));
+            const float radius=.00022f*f.rates.radius*__expf(2.84f*rand01(seed));
             const float a=1.f+dt*4.5e-6f/(radius*radius),b=dt*.375f/radius;
             const float dx=p.vx-ux,dz=p.vz-uz,dy=p.vy+dt*9.81f*(1.f-.36f*packing.y);
             const float speed=sqrtf(dx*dx+dy*dy+dz*dz);
@@ -204,9 +205,9 @@ __device__ inline float3 guideParcel(Particle& p,unsigned id,float ux,float uz,f
             p.vx+=(ux-p.vx)*drag-slide*slopeX;
             p.vz+=(uz-p.vz)*drag-slide*slopeZ;
         }
-        p.weight*=1.f-dt*(.42f-.23f*packing.x);
+        p.weight*=1.f-aging*(.42f-.23f*packing.x);
     }
-    p.x+=dt*p.vx;p.z+=dt*p.vz;p.life-=dt;
+    p.x+=dt*p.vx;p.z+=dt*p.vz;p.life-=aging;
     return reaction;
 }
 

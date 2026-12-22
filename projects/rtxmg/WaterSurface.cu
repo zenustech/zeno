@@ -31,6 +31,7 @@ bool Settings::operator==(const Settings& b) const {
     if(wakeChop!=b.wakeChop ||
        !(shore==b.shore) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
        bubbleScattering!=b.bubbleScattering || bubbleFeedback!=b.bubbleFeedback ||
+       (!wakes.empty() && !(conditions==b.conditions)) ||
        waterlines!=b.waterlines || profiles!=b.profiles || foamSources!=b.foamSources)return false;
     const auto fields=[](const auto& w){return std::tie(w.x,w.z,w.fx,w.fz,w.speed,w.width,w.length,w.hullLength,w.wavelength,w.amplitude,w.foam,w.phase,w.phaseRate,w.propeller,w.impulseDuration,w.groupSpeed,w.entryAspect);};
     if(wakes.size()!=b.wakes.size())return false;
@@ -806,7 +807,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             source.grid=ship->cache.update(s,source.wake,ptr<float>(ship->heights.p),p.stream);
             if(source.wake.foam>0.f && d.flow.blend[j]<1.f) {
                 ship->whitewater.reserve(whitewater::bytes,p.stream);
-                whitewater::evaluate(source.grid,source.wake,s.foamSources[j],ptr<unsigned>(ship->whitewater.p),p.stream);
+                whitewater::evaluate(source.grid,source.wake,s.foamSources[j],s.conditions,ptr<unsigned>(ship->whitewater.p),p.stream);
             } else ship->whitewater.release(p.stream);
         }
         d.choppiness=strength;d.period=s.period;d.amplitude=s.rmsHeight();d.boundaryWidth=s.boundaryWidth;d.resolution=s.resolution;d.cascades=s.cascades;d.ellipse=s.ellipse;d.sbt=s.sbt;

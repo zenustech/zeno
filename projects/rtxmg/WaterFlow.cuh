@@ -29,6 +29,7 @@ struct Frame {
     float time,cell,x,z;
     unsigned count,mask,anchor,flipEnabled;
     float scattering;
+    WakeConditions conditions;
     Wake wakes[MaxWakes];
     Waterline shape[MaxWakes];
     FoamSources sources[MaxWakes];
@@ -50,6 +51,8 @@ struct Forces {
     Hull hulls[MaxWakes];
     int count;
     float x,z,cell,time,dt,breakerGain,depth;
+    float driftX,driftZ; // Displacement of the local water frame in one substep
+    WakeRates rates;
 };
 
 }
@@ -173,7 +176,7 @@ static __global__ void integrate(const float4* src,float4* dst,int sx,int sz,For
     float h=m.x+diff*(l.x+r.x+b.x+t.x-4.f*m.x)-.16f*k*(r.y-l.y+t.z-b.z);
     float vx=transport(m.y,l.y,r.y,b.y,t.y)-4.905f*k*(r.x-l.x);
     float vz=transport(m.z,l.z,r.z,b.z,t.z)-4.905f*k*(t.x-b.x);
-    float air=transport(m.w,l.w,r.w,b.w,t.w)*(1.f-.66f*dt);
+    float air=transport(m.w,l.w,r.w,b.w,t.w)*(1.f-.66f*dt*f.rates.bubbleDecay);
     const float x=f.x+i*f.cell,z=f.z+j*f.cell;
     for(int n=0;n<f.count;++n) {
         const auto& w=f.hulls[n];
@@ -372,9 +375,12 @@ static __global__ void advect(Particle* particles,const float4* field,const floa
     const auto impulse=guideParcel(p,id,dx,dz,sx,sz,moments+index,a,b,f);
     if(reaction && submerged)
         scatterDrag(reaction,index,a,b,fminf(6.f,p.weight)*__saturatef(p.life),impulse);
+    // Bin in the same water frame as the liquid. Only the stored position
+    // moves with the current. Relative velocities still drive bubble drag.
+    p.x+=f.driftX;p.z+=f.driftZ;
     particles[id]=p;
     if(!draw || p.y>.035f)return;
-    const float du=(p.x-f.x)/f.cell,dv=(p.z-f.z)/f.cell;
+    const float du=(p.x-(f.x+f.driftX))/f.cell,dv=(p.z-(f.z+f.driftZ))/f.cell;
     if(!(du>=0 && dv>=0 && du<N-1 && dv<N-1))return;
     const float mass=4096.f*p.weight*__saturatef(p.life)*__saturatef(1.f-p.y*28.f);
     const int base=int(dv)*N+int(du);
@@ -442,6 +448,7 @@ class Solver {
     Frame last{};
     unsigned current=0,sequence=0,primed=0;
     float remainder=0.f,age=0.f;
+    float offsetX=0.f,offsetZ=0.f; // Fractional cell drift, saved with the solver checkpoints
     bool initialized3D=false;
 public:
     unsigned phase() const {return current;}
@@ -453,7 +460,7 @@ public:
         Frame a{};
         a.count=unsigned(s.wakes.size());a.cell=spacing(s);a.time=s.time;
         a.flipEnabled=s.localFlip;a.depth=s.depth;a.feedback=s.bubbleFeedback;a.chop=s.wakeChop;
-        a.scattering=s.bubbleScattering;
+        a.scattering=s.bubbleScattering;a.conditions=s.conditions;
         float longest=0.f;
         for(unsigned i=0;i<a.count;++i) {
             a.shape[i]=s.waterlines[i];a.profiles[i]=s.profiles[i];a.sources[i]=s.foamSources[i];
@@ -477,7 +484,8 @@ public:
     FlowField update(const Frame& a,Waves* pool,float4* cells,cudaStream_t stream,Airy& airy,Whitewater* white=nullptr,
                      flip::History* local=nullptr,flip::Scratch* scratch=nullptr) {
         float delta=a.time-last.time;
-        bool reset=!last.mask || a.count!=last.count || a.cell!=last.cell || delta<0.f || delta>.25f;
+        bool reset=!last.mask || a.count!=last.count || a.cell!=last.cell || delta<0.f || delta>.25f ||
+                   (delta==0.f && !(a.conditions==last.conditions));
         for(unsigned i=0;!reset && i<a.count;++i) {
             const auto& w=a.wakes[i];const auto& v=last.wakes[i];
             const float maxStep=delta*(1.f+2.f*std::max(w.speed,v.speed))+2.f*a.cell;
@@ -515,7 +523,26 @@ public:
         if(!reset)age+=delta;
         FlowField out{};
         out.scattering=a.scattering;
-        out.x=a.x;out.z=a.z;out.scale=1.f/a.cell;out.cells=cells;out.hulls=a.mask;
+        // Translate the whole local solution in a uniform current. Reuse
+        // the solver's integer grid shift and keep its subcell remainder
+        // instead of repeatedly resampling (and diffusing) both grids.
+        const auto& cur=a.conditions.current;
+        const float driftX=.5f*delta*(last.conditions.current[0]+cur[0]);
+        const float driftZ=.5f*delta*(last.conditions.current[1]+cur[1]);
+        auto shift=[&](float& offset,float origin,float prev,float drift) {
+            if(reset){offset=0.f;return 0;}
+            // Preserve an exact half-cell offset when rendering the same
+            // time again. Rounding it twice could move the published grid.
+            if(drift==0.f)return int(std::round((origin-prev)/a.cell));
+            const float travel=offset+drift;
+            const int cellsMoved=int(std::round(travel/a.cell));
+            offset=travel-cellsMoved*a.cell;
+            return int(std::round((origin-prev)/a.cell))-cellsMoved;
+        };
+        const int shiftX=shift(offsetX,a.x,last.x,driftX);
+        const int shiftZ=shift(offsetZ,a.z,last.z,driftZ);
+        out.x=a.x+offsetX;out.z=a.z+offsetZ;out.scale=1.f/a.cell;out.cells=cells;out.hulls=a.mask;
+        const auto rates=a.conditions.rates();
         for(unsigned i=0;i<a.count;++i)if(a.mask&(1u<<i)) {
             const auto& w=a.wakes[i];
             const float d=std::max(std::abs(w.x-a.x-.5f*N*a.cell),std::abs(w.z-a.z-.5f*N*a.cell));
@@ -528,13 +555,15 @@ public:
         for(int k=0;k<steps;++k) {
             const float t=(k+.5f)/steps;
             Forces f{};f.depth=a.depth;
-            f.cell=a.cell;f.dt=delta/steps;f.time=last.time+delta*t;f.x=a.x;f.z=a.z;
+            f.cell=a.cell;f.dt=delta/steps;f.time=last.time+delta*t;
+            f.rates=rates;f.driftX=driftX/steps;f.driftZ=driftZ/steps;
+            f.x=out.x-(steps-k)*f.driftX;f.z=out.z-(steps-k)*f.driftZ;
             for(unsigned i=0;i<a.count;++i)if(a.mask&(1u<<i)) {
                 const auto& w=a.wakes[i];const auto& v=last.wakes[i];
                 auto mix=[&](float x,float y){return x+(y-x)*t;};
                 const float speed=mix(v.speed,w.speed);
                 if((speed<=.001f && a.profiles[i].bow<=a.profiles[i].stern) || out.blend[i]<=0.f)continue;
-                const float x=mix(v.x,w.x),z=mix(v.z,w.z);
+                const float x=mix(v.x,w.x)-.5f*f.driftX,z=mix(v.z,w.z)-.5f*f.driftZ;
                 const float fx=mix(v.fx,w.fx),fz=mix(v.fz,w.fz);
                 const float norm=std::max(.001f,std::sqrt(fx*fx+fz*fz));
                 const float turn=std::clamp((v.fz*w.fx-v.fx*w.fz)/delta*.62f,-1.f,1.f);
@@ -543,8 +572,9 @@ public:
                 // an impulse from suddenly applying full hull pressure.
                 const float drive=out.blend[i]*(reset?std::min(1.f,5.f*t):1.f);
                 const float draft=std::min(w.amplitude,.25f*w.width);
-                f.hulls[f.count++]={x,z,fx/norm,fz/norm,std::min(speed,22.f),turn,w.width,length,
-                    draft*drive,w.foam*drive,float(w.propeller!=0),w.wavelength,a.shape[i]};
+                const float through=std::clamp(speed-(cur[0]*fx+cur[1]*fz)/norm,0.f,22.f);
+                f.hulls[f.count++]={x,z,fx/norm,fz/norm,through,turn,w.width,length,
+                    draft*drive,w.foam*drive*rates.entrainment,float(w.propeller!=0),w.wavelength,a.shape[i]};
                 auto& h=f.hulls[f.count-1];
                 const auto& b=a.profiles[i];
                 h.sources=a.sources[i];
@@ -568,8 +598,7 @@ public:
                     }
                 }
             }
-            const int sx=k?0:int(std::round((a.x-last.x)/a.cell));
-            const int sz=k?0:int(std::round((a.z-last.z)/a.cell));
+            const int sx=k?0:shiftX,sz=k?0:shiftZ;
             integrate<<<grid,block,0,stream>>>(pool->state[current],pool->state[1-current],sx,sz,f);
             airy.advance(pool,current,sx,sz,f,stream);
             current=1-current;
@@ -581,7 +610,9 @@ public:
                 const float dx=mix(v.fx,w.fx),dz=mix(v.fz,w.fz);
                 const float norm=std::max(.001f,std::sqrt(dx*dx+dz*dz));
                 w.fx=dx/norm;w.fz=dz/norm;
-                w.foam*=a.sources[a.anchor].breaker;
+                w.x-=.5f*f.driftX;w.z-=.5f*f.driftZ;
+                w.speed=std::max(0.f,w.speed-cur[0]*w.fx-cur[1]*w.fz);
+                w.foam*=a.sources[a.anchor].breaker*rates.entrainment;
                 flip::step(local,scratch,f,pool->state[current],w,!initialized3D,stream);
                 initialized3D=true;
             }

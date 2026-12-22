@@ -77,6 +77,16 @@ struct MakeWaterSurface : INode {
                 throw std::runtime_error(std::string("Water ")+name+" is out of range");
             return v;
         };
+        const float salinity=parameter("salinity",35.f,0.f,40.f);
+        const float persistence=parameter("foamPersistence",1.f,.1f,4.f);
+        const float lifetime=parameter("bubbleLifetime",1.f,.1f,4.f);
+        const auto current=get_input2<vec2f>("current",vec2f(0.f));
+        if(!(std::abs(current[0])<=5.f && std::abs(current[1])<=5.f))
+            throw std::runtime_error("Wake current must be within +/-5 m/s on each axis");
+        if(salinity!=35.f)settings["salinity"]=salinity;
+        if(persistence!=1.f)settings["foamPersistence"]=persistence;
+        if(lifetime!=1.f)settings["bubbleLifetime"]=lifetime;
+        if(current[0]!=0.f || current[1]!=0.f)settings["current"]={current[0],current[1]};
         const float wakeChop=parameter("wakeChop",0.f,0.f,2.f);
         if(wakeChop>0.f)settings["wakeChop"]=wakeChop;
         const float spread=parameter("windSpread",0.f,0.f,90.f);
@@ -143,7 +153,13 @@ ZENDEFNODE(MakeWaterSurface,{
      {"group-line","Crests and foam"},
      {"float","choppiness","0","Move water toward wave crests. 0 disables horizontal motion, 1 is natural and 2 exaggerates crests. Steep spectra are limited."},
      {"float","foamThreshold","0.24","Fractional area compression where whitecaps start. Lower values give more foam. Connect ShaderInputAttr waterFoam to your material."},
-     {"float","foamLifetime","0","Trail duration in seconds. Zero uses only current crests. Foam requires choppiness."},
+     {"float","foamLifetime","0","FFT whitecap lifetime in seconds. Zero uses only current crests. Requires choppiness."},
+
+     {"group-line","Wake conditions"},
+     {"vec2f","current","0,0","Current carrying the local wake in water X and Z, in metres per second. Each component ranges from -5 to 5."},
+     {"float","salinity","35","Salt concentration in g/kg from 0 to 40. Fresh water is 0, seawater about 35. Controls wake bubble size and foam retention."},
+     {"float","foamPersistence","1","Surface wake foam lifetime multiplier, 0.1 to 4. Higher values slow drainage."},
+     {"float","bubbleLifetime","1","Submerged wake bubble lifetime multiplier, 0.1 to 4. Higher values retain entrained air longer."},
 
      {"group-line","Wake interaction"},
      {"float","wakeChop","0","Lateral compression of dispersive ship waves from 0 to 2. Zero preserves the linear wake."},
