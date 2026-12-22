@@ -87,8 +87,6 @@ struct CommonPRD {
 };
 
 struct ShadowPRD : CommonPRD {
-
-
     uint32_t lightIdx = UINT_MAX;
     
     float3 origin;
@@ -97,9 +95,9 @@ struct ShadowPRD : CommonPRD {
 
     float fog_dt;
     float fog_tmax;
+    const vec3* fog_extinction = nullptr;
     
     uint8_t depth;
-    uint8_t nonThinTransHit;
 
     float3 ShadowNormal;
 };

@@ -232,6 +232,232 @@ static void sampleEquiAngular( vec3 ray_ori, vec3 ray_dir, float tmin, float tma
     pdf = (x / (x*x + y*y)) / (dTheta * scale);
 };
 
+// Measure x from the start of the clipped interval of length L. For p(x) = C * exp(-sigma * x),
+// requiring the integral over [0, L] to equal 1 gives C = sigma / (1 - exp(-sigma * L)).
+// For small optical depth tau = sigma * L, the Taylor expansion gives
+//   C * L = 1 / (1 - tau/2 + tau^2/6 - ...) = 1 + tau/2 + tau^2/12 + O(tau^4).
+// The quadratic coefficient is (1/2)^2 - 1/6 = 1/12. At zero extinction the PDF is uniform (1/L).
+// Below tau = 1e-4 the omitted tau^4/720 term is negligible in FP32.
+static float boundedExponentialNorm(float sigma, float length) {
+    const float tau=sigma*length;
+    return tau<1.e-4f ? (1.0f+0.5f*tau+tau*tau/12.0f)/length : sigma/-expm1f(-tau);
+}
+
+// Condition the channel choice in homoVolumeLight on the distance falling in [a,b].
+// With C(s,L) = boundedExponentialNorm(s,L), a channel's probability of landing there is
+//   P_k = exp(-sigma_k * a) * C(sigma_k, length) / C(sigma_k, b-a).
+// Thus q_k = w_k * P_k / sum_j(w_j * P_j). A distant interval can favor a lower
+// extinction even when the original w_k favors higher extinction.
+static vec3 restrictedDistanceWeights(const vec3& sigma, float length, float tmin, float tmax) {
+    if (sigma[0] == sigma[1] && sigma[1] == sigma[2]) return vec3(1.0f / 3.0f);
+
+    // Match the full-segment sampler's uniform fallback near zero extinction.
+    const float sum = dot(sigma, vec3(1.0f));
+    vec3 weights = sum > 1.e-6f ? sigma / sum : vec3(1.0f / 3.0f);
+
+    // Factor out exp(-minSigma * tmin) before normalizing. The least attenuated
+    // active channel then has relative transmittance 1 even in very thick fog.
+    float minSigma = FLT_MAX;
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        if (weights[k] > 0.0f) minSigma = fminf(minSigma, sigma[k]);
+    }
+
+    #pragma unroll
+    for (int k = 0; k < 3; ++k) {
+        if (weights[k] <= 0.0f) continue;
+
+        const float relativeTr = expf(-(sigma[k] - minSigma) * tmin);
+        const float fullNorm = boundedExponentialNorm(sigma[k], length);
+        const float clippedNorm = boundedExponentialNorm(sigma[k], tmax - tmin);
+        weights[k] *= relativeTr * (fullNorm / clippedNorm);
+    }
+    return weights / dot(weights, vec3(1.0f));
+}
+
+// Any channel can produce t, so evaluate the whole mixture on [a,b].
+//   pD(t) = sum_k q_k * C(sigma_k, b-a) * exp(-sigma_k * (t-a)).
+// Only the sampling PDF restarts at a. Camera transmittance still uses the full t.
+static float restrictedDistancePDF(const vec3& sigma, const vec3& weights, float tmin, float tmax, float t) {
+    if (t<tmin || t>tmax) return 0.0f;
+    if (sigma[0]==sigma[1] && sigma[1]==sigma[2])
+        return boundedExponentialNorm(sigma[0],tmax-tmin)*expf(-sigma[0]*(t-tmin));
+    float pdf=0;
+    #pragma unroll
+    for (int k=0;k<3;++k)
+        pdf+=weights[k]*boundedExponentialNorm(sigma[k],tmax-tmin)*expf(-sigma[k]*(t-tmin));
+    return pdf;
+}
+
+// Pick channel k using q, then remap its portion of [0,1) to a uniform u.
+// Invert the truncated exponential for s = sigma[k] on [a,b].
+//   t = a - log(1 - u * (1 - exp(-s * (b-a)))) / s.
+// expm1f and log1pf preserve small differences in thin fog. At s = 0, sample uniformly.
+static float sampleRestrictedDistance(const vec3& sigma, const vec3& weights, float tmin, float tmax, float u) {
+    float s = sigma[0];
+    if (sigma[0] != sigma[1] || sigma[1] != sigma[2]) {
+        if (u < weights[0] || (weights[1] == 0 && weights[2] == 0)) {
+            u /= weights[0];
+        } else if (u < weights[0] + weights[1] || weights[2] == 0) {
+            s = sigma[1];
+            u = (u - weights[0]) / weights[1];
+        } else {
+            s = sigma[2];
+            u = (u - (weights[0] + weights[1])) / weights[2];
+        }
+    }
+
+    u = LightSelection::unitSample(u);
+    const float length = tmax - tmin;
+    const float cdf = -expm1f(-s * length);
+    const float dt = cdf > 0.0f ? -log1pf(-u * cdf) / s : u * length;
+    return clamp(tmin + dt, tmin, tmax);
+}
+
+// Heuristic for choosing distance sampling over equiangular sampling. Measure optical
+// depth over W = min(guide width, clipped length) so a long unlit tail has little effect.
+//   x = c * sigma * W,  p = x^2 / (1 + x^2),  alpha = 0.025 + 0.8 * p.
+// The empirical c = 0.65 delays the switch to distance sampling in thin fog.
+// Use c = 1 for spheres viewed from outside. The 2.5% floor and 82.5% ceiling
+// keep both techniques active. These constants affect sampling frequency only.
+static float distanceTechniqueProbability(float sigma, float width, float span, float radius, float toCenter) {
+    const float scale = fminf(width, span);
+    const float x = (radius > 0.0f ? 1.0f : 0.65f) * sigma * scale;
+    float p = 1.0f - 1.0f / (1.0f + x*x);
+    // Near-camera samples still have a long shadow path to a distant sphere.
+    // Cap p at (W / toCenter)^2 to keep sampling near the sphere as the gap grows.
+    if (radius > 0.0f && toCenter > scale) {
+        const float ratio = scale / toCenter;
+        p = fminf(p, ratio * ratio);
+    }
+    return 0.025f + 0.8f * p;
+}
+
+// delta is the distance along the ray to closest approach. Width w sets the
+// spread of the guide. begin and end are atan2(t - delta, w) at lo and hi.
+struct EquiangularInterval {
+    float lo, hi, delta, width;
+    float begin, end;
+
+    // For z = t - delta, d(theta)/dt = w / (w^2 + z^2). Divide by the total
+    // guide mass, which is end - begin for an ordinary equiangular interval.
+    float pdf(float radial, float mass) const {
+        // Scale before squaring to avoid overflow for distant lights.
+        const float scale = fmaxf(width, fabsf(radial));
+        const float x = width / scale, y = radial / scale;
+        return (x / (x*x + y*y)) / (mass * scale);
+    }
+
+    // Draw theta uniformly, then t = delta + w * tan(theta). When distance sampling
+    // supplied t, keep it and evaluate only the competing angular PDF for MIS.
+    float sample(bool draw, float u, float& t) const {
+        if (draw) {
+            // Keep the angular step rounded before adding begin, as in the sphere path.
+            const float s = __fmul_rn(u, end - begin);
+            t = clamp(delta + width * tanf(begin + s), lo, hi);
+        }
+        return pdf(t - delta, end - begin);
+    }
+
+    // A ray at perpendicular distance D < R from the center cuts a chord of half-length
+    // h = sqrt(R^2 - D^2). Use the angular guide outside and a constant density
+    // inside for two-sided emission. An outward-only sphere has zero interior mass.
+    // Normalize all pieces together by left angle + density * (b-a) + right angle.
+    bool sampleSphere(float radius, float chord2, float opticalDepth, bool twoSided,
+                      bool draw, float u, float& t, float& pE) const {
+        const float h = sqrtf(chord2);
+        const float a = clamp(delta - h, lo, hi);
+        const float b = clamp(delta + h, lo, hi);
+        if (b <= a) {
+            pE = sample(draw, u, t);
+            return true;
+        }
+
+        const float edge = atan2f(h, width);
+        const float left = a > lo ? fmaxf(0.0f, -edge - begin) : 0.0f;
+        const float right = b < hi ? fmaxf(0.0f, end - edge) : 0.0f;
+        // Match the exterior tail w/r^2 to the far-field solid angle pi*R^2/r^2.
+        // The same scale maps the interior 4*pi to 4*w/R^2. The empirical divisor
+        // 1 + 0.5*sigma*R reduces interior sampling in thick fog when entering from outside.
+        const float interior = 4.0f / (1.0f + 0.5f * opticalDepth);
+        const float density = twoSided ? interior * (width / radius) / radius : 0.0f;
+        const float middle = density * (b - a);
+        const float mass = left + middle + right;
+        if (!(mass > 0.0f)) {
+            // A fully interior one-sided segment contributes nothing. Keep tiny exterior slivers.
+            if (a == lo && b == hi) return false;
+            pE = sample(draw, u, t);
+            return true;
+        }
+
+        if (draw) {
+            const float s = u * mass;
+            if (s >= left && s < left + middle) {
+                t = clamp(a + (s - left) / density, a, b);
+            } else {
+                const bool front = s < left || (b == hi && middle == 0.0f);
+                const float angle = front ? begin + s : end - (mass - s);
+                t = clamp(delta + width * tanf(angle), lo, hi);
+                // Round outward before and after adding delta to stay outside the chord.
+                const float outer = nextafterf(h, FLT_MAX);
+                t = front ? fminf(t, fmaxf(lo, nextafterf(delta - outer, lo)))
+                          : fmaxf(t, fminf(hi, nextafterf(delta + outer, hi)));
+            }
+        }
+        const float radial = t - delta;
+        pE = radial * radial <= chord2 ? density / mass : pdf(radial, mass);
+        return true;
+    }
+};
+
+// Choose one fog location before sampling the emitter. With probability alpha use
+// the RGB distance proposal, otherwise use the angular guide. Evaluate both at t.
+//   line_pdf = alpha * pD(t) + (1 - alpha) * pE(t)  (one-sample balance MIS).
+// DirectLighting includes this density once in lightPickProb. The phase function
+// is evaluated separately and does not compete with either distance proposal.
+static float sampleVolumeLine(const vec3& sigma, float length, float lo, float hi,
+                              float delta, float D, float radius, bool twoSided,
+                              float u, float& t) {
+    const vec3 weights = restrictedDistanceWeights(sigma, length, lo, hi);
+    // If closest approach lies outside the clipped interval, add the gap to the nearer end.
+    const float offset = fmaxf(0.0f, fmaxf(lo - delta, delta - hi));
+    // The empirical R/2 floor prevents a spike on rays through a sphere's center.
+    const float width = fmaxf(D, 0.5f * radius);
+    // The weighted mean tunes the guide. Transport still uses each RGB extinction.
+    const float extinction = dot(sigma, weights);
+    // Starting inside uses the general technique split and disables chord damping.
+    const float toCenter = delta - lo;
+    const float chord2 = (radius - D) * (radius + D);
+    const float exteriorRadius = toCenter * toCenter < chord2 ? 0.0f : radius;
+    // Use at least one radius for the technique split, capped by the clipped length.
+    const float alpha = distanceTechniqueProbability(extinction, fmaxf(width + offset, radius),
+                                                      hi - lo, exteriorRadius, toCenter);
+    const bool distance = u < alpha;
+    const float xi = LightSelection::unitSample(distance ? u / alpha : (u - alpha) / (1.0f - alpha));
+    // The incoming full-segment draw conditioned on [lo,hi] already follows pD.
+    // On a miss use the remapped xi to draw from pD, preserving the same distribution.
+    if (distance && !(t >= lo && t <= hi))
+        t = sampleRestrictedDistance(sigma, weights, lo, hi, xi);
+
+    const float begin = atan2f(lo - delta, width);
+    const float end = atan2f(hi - delta, width);
+    const EquiangularInterval guide{lo, hi, delta, width, begin, end};
+    float pE;
+    // Use a uniform guide if the angle is undefined or its span is too small for
+    // stable endpoint subtraction. The 1e-3 radian cutoff matches sampleEquiAngular.
+    if (width <= 0.0f || end - begin <= 1.e-3f) {
+        if (!distance) t = clamp(mix(lo, hi, xi), lo, hi);
+        pE = 1.0f / (hi - lo);
+    } else if (D < radius) {
+        if (!guide.sampleSphere(radius, chord2, extinction * exteriorRadius, twoSided, !distance, xi, t, pE))
+            return 0.0f;
+    } else {
+        pE = guide.sample(!distance, xi, t);
+    }
+    const float pD = restrictedDistancePDF(sigma, weights, lo, hi, t);
+    return alpha * pD + (1.0f - alpha) * pE;
+}
+
 namespace detail {
     template <typename T> struct is_void {
         static constexpr bool value = false;
@@ -278,6 +504,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
 
         float line_dt = 0.0f;
         float line_pdf = 1.0f;
+        const auto* fogExtinction = shadowPRD.fog_extinction;
 
         if (shadowPRD.fog_tmax > 0) {
 
@@ -285,10 +512,14 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             float t1 = shadowPRD.fog_tmax;
 
             float3 lightPos;
+            float guideWidth = 0.0f;
 
             if (zeno::LightShape::Point == light.shape) 
             {
-                lightPos = light.point.p; 
+                lightPos = light.point.p;
+                // PointIntensity softens the inverse-square peak. An empirical 0.8*r floor
+                // broadens the sampling guide near the point without changing its falloff.
+                if (light.type == zeno::LightType::Diffuse) guideWidth = 0.8f * light.point.r;
                 lightPos -= params.cam.eye;
 
                 if (zeno::LightType::Spot == light.type) {
@@ -371,7 +602,18 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             }
 
             if (!(t1 > t0)) return;
+#if 0 // Equiangular-only reference for local lights.
             sampleEquiAngular(shadowPRD.origin, ray_dir, t0, t1, shadowPRD.rndf(), lightPos, line_dt, line_pdf);
+            line_dt = clamp(line_dt, t0, t1); // The uniform fallback can round outside the interval.
+#else
+            const float delta = dot(lightPos - shadowPRD.origin, ray_dir);
+            const float D = fmaxf(guideWidth, length(shadowPRD.origin + delta * ray_dir - lightPos));
+            const float radius = light.shape == zeno::LightShape::Sphere && light.type == zeno::LightType::Diffuse
+                ? light.sphere.radius : 0.0f;
+            line_dt = shadowPRD.fog_dt;
+            line_pdf = sampleVolumeLine(*fogExtinction, shadowPRD.fog_tmax, t0, t1,
+                delta, D, radius, (light.config & zeno::LightConfigDoubleside) != 0, shadowPRD.rndf(), line_dt);
+#endif
             if (!(line_pdf > 0.0f) || !isfinite(line_pdf)) return;
 
             shadingP         += ray_dir * line_dt; // wolrd space
@@ -534,7 +776,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
         if (sum(emission)==0) return;
         if (!isfinite(lsr.PDF)) return;
 
-        if (lsr.NoL > _FLT_EPL_ && lsr.PDF > 1e-6f) {
+        if (lsr.NoL > _FLT_EPL_ && lsr.PDF > (fogExtinction ? 0.0f : 1e-6f)) {
 
             shadowPRD.lightIdx = lighIdx;
             shadowPRD.maxDistance = lsr.dist;
@@ -563,11 +805,13 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             auto misWeight = 1.0f;
 
             if constexpr(_MIS_) {
-                if (!light.isDeltaLight() && !lsr.isDelta) {
+                // Homogeneous local-light distance MIS is already in line_pdf.
+                if (fogExtinction == nullptr && !light.isDeltaLight() && !lsr.isDelta) {
                     misWeight = BRDFBasics::PowerHeuristic(lsr.PDF, scatterPDF);
                 }
             }
                 misWeight = misWeight / lsr.PDF;
+                if (fogExtinction && !isfinite(misWeight)) return;
 
                 float3 radianceNoShadow = emission * bxdf_value;
                 radianceNoShadow *= misWeight;

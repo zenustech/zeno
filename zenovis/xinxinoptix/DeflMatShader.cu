@@ -1007,7 +1007,6 @@ extern "C" __global__ void __closesthit__radiance()
     rnd(shadowPRD.seed);rnd(shadowPRD.seed);rnd(shadowPRD.seed);rnd(shadowPRD.seed);
     shadowPRD.depth = prd->depth;
     shadowPRD.attanuation = make_float3(1.0f, 1.0f, 1.0f);
-    shadowPRD.nonThinTransHit = (mats.thin < 0.5f && mats.specTrans > 0) ? 1 : 0;
 
     float3 frontPos, backPos;
     float3 sfrontPos, sbackPos;

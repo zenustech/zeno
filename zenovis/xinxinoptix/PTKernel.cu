@@ -95,7 +95,11 @@ void homoVolumeLight(const RadiancePRD& prd, float _tmax_, float3 ray_origin, fl
     auto weight = (sum > 1e-6f)? sigma_t/sum : vec3(1.f/3.f);
 
     const auto transmittance = exp(-sigma_t * tmax);
-    const auto cdf = 1.0f - transmittance;
+    // CDF at tmax: 1 - exp(-sigma_t * tmax), stable even in thin fog.
+    vec3 cdf;
+    #pragma unroll
+    for (int i=0; i<3; ++i)
+        cdf[i] = -expm1f(-sigma_t[i] * tmax);
 
     auto Xi = rnd(seed);
     int K = (Xi < weight[0]) ? 0 : (Xi < weight[0] + weight[1]) ? 1 : 2;
@@ -103,8 +107,9 @@ void homoVolumeLight(const RadiancePRD& prd, float _tmax_, float3 ray_origin, fl
     const float& sig_K = sigma_t[K];
     const float& cdf_K = cdf[K];
 
-    float sa = 1.0 - rnd(seed) * cdf_K; //Sample of the survival CDF
-    float DT = -logf(sa) / sig_K;
+    float u = rnd(seed);
+    float DT = cdf_K > 0.0f ? -log1pf(-u * cdf_K) / sig_K : u * tmax;
+    DT = fminf(DT, tmax);
 
     let new_orig = ray_origin + (prd.vol.t0) * ray_dir;
     //let new_orig = ray_origin + (prd.vol.t0 + dt) * ray_dir;
@@ -114,6 +119,7 @@ void homoVolumeLight(const RadiancePRD& prd, float _tmax_, float3 ray_origin, fl
     
     shadowPRD.fog_dt = DT;
     shadowPRD.fog_tmax = tmax;
+    shadowPRD.fog_extinction = &sigma_t;
     shadowPRD.ShadowNormal = ray_dir;
     shadowPRD.depth = prd.depth;
     shadowPRD.origin = new_orig;
@@ -134,21 +140,20 @@ void homoVolumeLight(const RadiancePRD& prd, float _tmax_, float3 ray_origin, fl
                 tr[i] = expf(-s);
         }
         vec3 pdf = sigma_t * tr;
-        pdf = pdf / cdf; // bounded pdf
+        #pragma unroll
+        for (int i=0; i<3; ++i)
+            pdf[i] = cdf[i] > 0.0f ? pdf[i] / cdf[i] : 1.0f / tmax;
 
         pbrt::HenyeyGreenstein hg(fog_out.anisotropy);
 
         auto distPDF = dot(pdf, weight);
         auto phase = hg.p(_wo_, _wi_);
 
-        if (DT == dt) { // angle domain  
-            thisPDF = phase;
-        } else { // distance domain
-            thisPDF = distPDF;
-        }
+        thisPDF = phase;
 
-        float3 sigma_s = fog_out.albedo * sigma_t; // cancel sigma_t in pdf
-        if (DT == dt)
+        float3 sigma_s = fog_out.albedo * sigma_t;
+        // DirectLighting already includes the distance PDF for local lights.
+        if (shadowPRD.lightIdx == UINT_MAX)
             return sigma_s * tr * phase / distPDF;
         else
             return sigma_s * tr * phase * 4.0f * M_PIf;

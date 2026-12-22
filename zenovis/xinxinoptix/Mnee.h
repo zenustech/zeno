@@ -419,7 +419,6 @@ static __forceinline__ __device__ bool mnee_path_contribution(
     }
     shadow.origin = lastVertex.p + lightDirection * MNEE_MIN_PROGRESS_DISTANCE;
     shadow.attanuation = make_float3(1.0f);
-    shadow.nonThinTransHit = 0;
     traceOcclusion(params.handle,
                    shadow.origin,
                    lightDirection,
