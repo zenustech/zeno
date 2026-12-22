@@ -748,7 +748,8 @@ extern "C" __global__ void __closesthit__radiance()
     if(mats.specTrans>0.f && mats.metallic<1.f) {
         // Redistribute transmitted energy through the material's diffuse
         // response, so visibility, exposure and indirect lighting still apply.
-        const float air=mats.specTrans*waterGeometry::aeration(attrs,ray_dir,mats.ior);
+        float bubblePath=0.f;
+        const float air=mats.specTrans*waterGeometry::aeration(attrs,ray_dir,mats.ior,bubblePath);
         submergedBubbles=air>0.f;
         clearWater=mats.specTrans==1.f && !submergedBubbles;
         const float crest=mats.thin?0.f:(mats.specTrans-air)*crestLight*(1.f-attrs.waterFoam);
@@ -756,7 +757,18 @@ extern "C" __global__ void __closesthit__radiance()
         if(scattered>0.f) {
             const float diffuse=1.f-mats.specTrans;
             const vec3 water=clamp(vec3(mats.transColor),vec3(0.f),vec3(1.f));
-            const vec3 tint=air*vec3(.36f,.56f,.62f)+crest*water;
+            // Surface froth keeps the authored foam color. Submerged
+            // bubbles return light through a column of the water itself.
+            vec3 bubbles=.72f*water;
+            if(mats.transTintDepth>0.f) {
+                const auto tint=clamp(vec3(mats.transTint),vec3(.0001f),vec3(1.f));
+                auto attenuation=[&](float length) {
+                    const float d=length/mats.transTintDepth;
+                    return vec3(powf(tint.x,d),powf(tint.y,d),powf(tint.z,d));
+                };
+                if(air>0.f)bubbles=bubbles*attenuation(bubblePath);
+            }
+            const vec3 tint=air*bubbles+crest*water;
             mats.basecolor=(diffuse*vec3(mats.basecolor)+tint)/(scattered+diffuse);
             mats.specTrans-=scattered;
         }

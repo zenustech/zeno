@@ -91,14 +91,25 @@ __device__ __forceinline__ Sample sampleGrid(const float4* field,unsigned resolu
 // Geometry and foam still use the full displacement and compression fields.
 struct SlopeFilter {
     float pixelVariance,dx,dz,variance,crest;
+    float rippleLoss;
     float2 direction;
     float2 foamSlope; // Shading only. Never perturb the liquid interface used for ray origins.
     Horizontal horizontal;
+    // Apply the same response to resolved slopes and its square to
+    // unresolved energy. Half strength at 32 rad/m (about 20 cm).
+    __device__ __forceinline__ float rippleResponse(float k2) const {
+#ifdef ZENO_WATER_NO_WAKE
+        return 1.f;
+#else
+        return 1.f-rippleLoss*(k2/(k2+32.f*32.f));
+#endif
+    }
     __device__ __forceinline__ void add(Sample a,float4 moments,Horizontal* d,float gain) {
+        const float response=rippleResponse(moments.y);
         const float w=rsqrtf(1.f+pixelVariance*moments.y);
-        if(d)horizontal.add(*d,w*gain);
-        const float missing=fmaxf(0.f,1.f-w*w);
-        dx+=w*a.dx;dz+=w*a.dz;variance+=missing*moments.x;
+        if(d)horizontal.add(*d,response*w*gain);
+        const float missing=response*response*fmaxf(0.f,1.f-w*w);
+        dx+=response*w*a.dx;dz+=response*w*a.dz;variance+=missing*moments.x;
         direction.x+=missing*moments.z;direction.y+=missing*moments.w;
     }
 };
@@ -809,6 +820,21 @@ __device__ __forceinline__ void addShore(const ShoreField& grid,float x,float z,
     } else if(velocity)velocity->y=velocity->y*gain+aux;
 }
 #ifndef ZENO_WATER_NO_WAKE
+// Sample the smooth, advected layer at the hit before filtering the
+// spectrum. Fine foam pores must not switch wind waves on and off.
+__device__ __forceinline__ float wakeRippleLoss(const FlowField& grid,float x,float z) {
+    const float u=(x-grid.x)*grid.scale,v=(z-grid.z)*grid.scale;
+    if(!(u>=0.f && v>=0.f && u<FlowSize-1 && v<FlowSize-1))return 0.f;
+    const auto* p=grid.cells+int(v)*FlowSize+int(u);
+    auto load=[](float w) {
+        const unsigned q=__float_as_uint(w);
+        return float(q&65535)+3.f*float(q>>16);
+    };
+    const float a=u-int(u),b=v-int(v);
+    const float mass=((1.f-b)*((1.f-a)*load(p[0].w)+a*load(p[1].w))+
+                       b*((1.f-a)*load(p[FlowSize].w)+a*load(p[FlowSize+1].w)))/65535.f;
+    return .86f*mass/(mass+.08f);
+}
 __device__ __forceinline__ void addFlow(const Surface& s,float x,float z,Sample& wave,const Horizontal* d,
                                         float* foam,SlopeFilter* guide,float* air,float3* velocity) {
     const auto& grid=s.flow;
@@ -889,11 +915,14 @@ __device__ __forceinline__ void addFlow(const Surface& s,float x,float z,Sample&
         film=.012f+(film-.012f)*(.39f+.61f*mix);
     }
     if(!foam)return;
-    if(air)*air+=(1.f-*air)*gain*bilerp(c0>>16,c1>>16,c2>>16,c3>>16)/65535.f;
+    const float entrained=gain*bilerp(c0>>16,c1>>16,c2>>16,c3>>16)/65535.f;
+    if(air)*air+=(1.f-*air)*entrained;
     if(film>.001f && area<.012f) {
         float2 slope{};
         const float weight=fminf(1.f,1.5f-125.f*area);
-        const float fresh=fminf(1.f,4.f*film+2.f*(air?*air:0.f));
+        // Thin draining patches open into a network while newly
+        // entrained air keeps the breaking crest densely stippled.
+        const float fresh=wakeRamp(2.3f*film+2.6f*entrained);
         film=foamDetail(s,film,x,z,area,fresh,guide?&slope:nullptr);
         if(guide) {
             guide->foamSlope.x+=weight*film*slope.x;

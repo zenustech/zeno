@@ -85,8 +85,14 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
         origin=zeno_water_device::transformPoint(s.geometryToObject,origin);
         dir=zeno_water_device::transformVector(s.geometryToObject,dir);
     }
-    if(guide)guide->pixelVariance*=dot(dir,dir);
     const float t=optixGetRayTmax();
+    if(guide) {
+        guide->pixelVariance*=dot(dir,dir);
+#ifndef ZENO_WATER_NO_WAKE
+        if(s.flow.cells)guide->rippleLoss=zeno_water_device::wakeRippleLoss(
+            s.flow,fmaf(dir.x,t,origin.x),fmaf(dir.z,t,origin.z));
+#endif
+    }
     const auto phase=make_float2(
         zeno_water_device::wavePhase(origin.x,dir.x,t,s.center[0],s.period)+offset.x/s.period,
         zeno_water_device::wavePhase(origin.z,dir.z,t,s.center[2],s.period)+offset.y/s.period);
@@ -185,7 +191,7 @@ __device__ __forceinline__ float extinction(unsigned word,int shift) {
     const float root=float((word>>shift)&255u)*(2.f/255.f);
     return root*root;
 }
-__device__ inline float aeration(const MatInput& attrs,float3 ray,float ior) {
+__device__ inline float aeration(const MatInput& attrs,float3 ray,float ior,float& bubblePath) {
     const auto* s=surface();
     if(!s || !s->flow.bubbleLayers || attrs.waterFoam>=.98f)return 0.f;
     const auto& f=s->flow;
@@ -203,7 +209,7 @@ __device__ inline float aeration(const MatInput& attrs,float3 ray,float ior) {
     const float reach=count*step;
     const float u=(local.x-f.x)*f.scale,w=(local.z-f.z)*f.scale;
     if(u< -reach*f.scale || w< -reach*f.scale || u>stride+reach*f.scale || w>stride+reach*f.scale)return 0.f;
-    float optical=0.f;
+    float optical=0.f,weightedPath=0.f;
     #pragma unroll 1
     for(int k=0;k<count;++k) {
         const float t=(k+.5f)*step;
@@ -212,10 +218,18 @@ __device__ inline float aeration(const MatInput& attrs,float3 ray,float ior) {
         const auto* q=f.bubbleLayers+(k>>2)*stride*stride+int(b)*stride+int(a);
         const int shift=8*(k&3);
         const float x=a-int(a),z=b-int(b);
-        optical+=(1.f-z)*((1.f-x)*extinction(q[0],shift)+x*extinction(q[1],shift))+
+        const float density=(1.f-z)*((1.f-x)*extinction(q[0],shift)+x*extinction(q[1],shift))+
                        z*((1.f-x)*extinction(q[stride],shift)+x*extinction(q[stride+1],shift));
+        optical+=density;
+        weightedPath+=t*density;
     }
-    return 1.f-expf(-2.25f*f.scattering*optical*step);
+    // Reuse the eight extinction samples. Approximate incoming light
+    // by a vertical path to the layer and use the refracted exit length.
+    if(optical>0.f)bubblePath=weightedPath*(1.f+fmaxf(0.f,-v.y))/optical;
+    // Convert the integrated void fraction to a bounded scattered
+    // fraction. The artist's strength multiplies optical depth.
+    constexpr float extinctionPerMetre=5.5f;
+    return 1.f-expf(-extinctionPerMetre*f.scattering*optical*step);
 }
 // The BSDF sees the relief of the foam fraction only. Keep the actual
 // wave normal for shadow rays, medium transitions and displacement.

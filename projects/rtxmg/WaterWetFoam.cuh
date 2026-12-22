@@ -37,7 +37,12 @@ static __global__ void depositFilm(const Particle* drops,unsigned* bins,FlowFiel
     if(p.life<=0.f || p.y<0.f || p.y>.035f)return;
     const float scale=field.scale*FilmScale;
     const float u=(p.x-field.x)*scale,v=(p.z-field.z)*scale;
-    const float mass=512.f*fminf(6.f,p.weight)*__saturatef(p.life)*__saturatef(1.f-p.y*28.f);
+    // A breaking front contains several layers of wet foam. As the
+    // crest releases its parcels (negative vy counts down to zero), the
+    // draining film lets the underlying bubble cloud show through.
+    const float breaker=__saturatef(-p.vy*2.f);
+    const float thickness=.58f+1.12f*breaker*breaker*(3.f-2.f*breaker);
+    const float mass=512.f*fminf(6.f,p.weight)*thickness*__saturatef(p.life)*__saturatef(1.f-p.y*28.f);
     const float dt=fminf(.023f*scale,.78f*rsqrtf(.01f+p.vx*p.vx+p.vz*p.vz));
     #pragma unroll
     for(int sign=-3;sign<=3;sign+=2) {
@@ -51,7 +56,7 @@ static __global__ void depositFilm(const Particle* drops,unsigned* bins,FlowFiel
         atomicAdd(bins+id+FilmSize+1,__float2uint_rn(mass*a*b));
     }
 }
-static_assert(capacity*2048ull*6<0xffffffffull);
+static_assert(capacity*2048ull*6*2<0xffffffffull);
 
 static __global__ void filterFilm(const unsigned* bins,unsigned char* coverage,float scale) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x,j=blockIdx.y*blockDim.y+threadIdx.y;
