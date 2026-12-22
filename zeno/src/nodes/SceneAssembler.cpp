@@ -1222,6 +1222,11 @@ struct MakeSceneNode_v2 : zeno::INode {
 
         if (has_input("xforms")) {
             auto instances = get_input2<PrimitiveObject>("xforms");
+            if (instances->userData().get2<int>("packedInstanceTransforms", 0)) {
+                auto copy = std::make_shared<PrimitiveObject>(*prim);
+                copy->userData().set2("packedInstanceTransforms", 1);
+                scene_tree->prim_list[obj_name] = std::move(copy);
+            }
             if (instances->size() == 0 && instances->userData().get2<int>("omitEmptyInstances", 0)) {
                 // Empty particle emitters have no prototype at the origin.
                 scene_tree->scene_tree[scene_tree->root_name].meshes.clear();

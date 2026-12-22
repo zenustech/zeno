@@ -635,6 +635,9 @@ struct WaterSpray : INode {
         // airborne drops follow gravity through turns and sudden stops.
         const float duration=std::clamp(.33f*lift,.16f,1.25f);
         Frames frames(count);
+        frames.prim->userData().set2("omitEmptyInstances",1);
+        frames.prim->userData().set2("packedInstanceTransforms",1);
+        size_t active=0;
         for(int i=0;i<count;++i) {
             const unsigned id=unsigned(i)*0x9e3779b9u+s.seed;
             const float age=s.time/duration+random(id+1);
@@ -668,16 +671,19 @@ struct WaterSpray : INode {
             const float height=t*(launch-4.905f*t);
             const float r=random(emit+5);
             const float visibility=std::clamp(10.f*height,0.f,1.f);
+            // Retire the drop when its ballistic flight returns to the launch waterline.
+            if(visibility<=0.f || energy<=0.f)continue;
             const float radius=size*std::max(.002f,visibility*energy*(.16f+.75f*r*r));
             const auto velocity=origin.right*(sign*spread)+origin.forward*drift+vec3f(0.f,launch-9.81f*t,0.f);
             const auto axis=length(velocity)>1.e-6f?normalize(velocity):vec3f(0,1,0);
             const auto tangent=normalize(cross(std::abs(dot(origin.right,axis))<.9f?origin.right:origin.forward,axis));
-            frames.prim->verts[i]=origin.bow+origin.right*side+origin.forward*(drift*t-.36f*origin.width*strip);
-            frames.prim->verts[i][1]=origin.bow[1]+height;
-            frames.right[i]=tangent*radius;
-            frames.up[i]=axis*(radius*(1.f+std::min(1.65f,.42f*length(velocity))));
-            frames.forward[i]=cross(tangent,axis)*radius;
+            frames.prim->verts[active]=origin.bow+origin.right*side+origin.forward*(drift*t-.36f*origin.width*strip);
+            frames.prim->verts[active][1]=origin.bow[1]+height;
+            frames.right[active]=tangent*radius;
+            frames.up[active]=axis*(radius*(1.f+std::min(1.65f,.42f*length(velocity))));
+            frames.forward[active++]=cross(tangent,axis)*radius;
         }
+        frames.prim->resize(active);
         set_output("xforms",std::move(frames.prim));
     }
 };
