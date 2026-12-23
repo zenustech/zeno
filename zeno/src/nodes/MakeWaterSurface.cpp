@@ -42,6 +42,7 @@ struct MakePrecipitation : INode {
             settings["diameter"]=bounded("flakeDiameter",1.f,40.f);
             settings["speed"]=bounded("fallSpeed",.1f,4.f);
             settings["flutter"]=bounded("flutter",0.f,3.f);
+            settings["meltTime"]=bounded("meltTime",0.f,4.f);
         }
         auto field=std::make_shared<PrimitiveObject>();
         field->userData().set2("ResourceType",std::string("Precipitation"));
@@ -65,6 +66,7 @@ ZENDEFNODE(MakePrecipitation,{
      {"float","flakeDiameter","9","Nominal diameter in mm, 1 to 40."},
      {"float","fallSpeed","1.1","Mean descent in metres per second, 0.1 to 4."},
      {"float","flutter","1","Sideways drift and tumbling, 0 to 3."},
+     {"float","meltTime","1.25","Seconds for landed flakes to melt on connected water, 0 to 4. Zero disables settling."},
      {"group-line","Animation"},
      {"bool","animate","1","Use the timeline clock."},
      {"float","time","0","Seconds or timeline offset."},

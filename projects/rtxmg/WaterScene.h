@@ -54,7 +54,7 @@ struct WeatherLight {
     float4 rotation[3];
     float strength;
 };
-struct RainReceiver {
+struct WeatherReceiver {
     const zeno_water_device::Surface* surface;
     std::array<float,12> world;
     float inverse[6]; // world XZ to surface XZ at its rest height

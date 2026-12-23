@@ -22,13 +22,25 @@ struct Receiver {
     const Surface* surface;
     float world[12],inv[6];
 };
-struct Shower {
-    Rain rain;
-    float shutter,opticalDistance;
+struct Receivers {
     Receiver first;
     const Receiver* many;
     unsigned count;
+    __device__ const Receiver& operator[](unsigned i) const { return many?many[i]:first; }
 };
+struct Shower {
+    Rain rain;
+    float shutter,opticalDistance;
+    Receivers water;
+};
+__device__ float2 restXZ(const Receiver& r,float x,float z) {
+    return {x*r.inv[0]+z*r.inv[1]+r.inv[2],x*r.inv[3]+z*r.inv[4]+r.inv[5]};
+}
+__device__ bool contains(const Surface& s,float2 q) {
+    if(isOcean(s))return true;
+    const float u=2.f*(q.x-s.center[0])/s.size[0],v=2.f*(q.y-s.center[2])/s.size[1];
+    return (s.ellipse?u*u+v*v:fmaxf(u*u,v*v))<1.f;
+}
 __device__ float unit(unsigned id) {
     return float(rain::hash(id)>>8)*(1.f/16777216.f);
 }
@@ -185,17 +197,12 @@ __device__ void streak(const Projection& p,float3 a,float3 b,float radius,float 
 
 __device__ float3 contact(const Projection& p,const Shower& shower,float x,float z) {
     float3 hit={x,p.ground,z};
-    const Receiver* receivers=shower.many?shower.many:&shower.first;
     bool found=false;
-    for(unsigned i=0;i<shower.count;++i) {
-        const auto& r=receivers[i];
-        const Surface& s=*r.surface;
-        const float lx=x*r.inv[0]+z*r.inv[1]+r.inv[2],lz=x*r.inv[3]+z*r.inv[4]+r.inv[5];
-        if(!isOcean(s)) {
-            const float u=2.f*(lx-s.center[0])/s.size[0],v=2.f*(lz-s.center[2])/s.size[1];
-            if((s.ellipse?u*u+v*v:fmaxf(u*u,v*v))>=1.f)continue;
-        }
-        const auto point=transformPoint(r.world,displaced(s,lx,lz));
+    for(unsigned i=0;i<shower.water.count;++i) {
+        const auto& r=shower.water[i];
+        const auto q=restXZ(r,x,z);
+        if(!contains(*r.surface,q))continue;
+        const auto point=transformPoint(r.world,displaced(*r.surface,q.x,q.y));
         if(!found || point.y>hit.y)hit=point;
         found=true;
     }
@@ -265,35 +272,36 @@ void check(cudaError_t status) {
     if(status!=cudaSuccess)throw std::runtime_error(std::string("Precipitation: ")+cudaGetErrorString(status));
 }
 } // namespace
-void projectWeather(const Precipitation& f,const std::vector<RainReceiver>& receivers,const CameraInfo& camera,
+void projectWeather(const Precipitation& f,const std::vector<WeatherReceiver>& receivers,const CameraInfo& camera,
                     const WeatherLight& lighting,unsigned width,unsigned height,Pixel* layer,unsigned char*& flakes) {
     Projection p{camera,{f.wind[0],f.wind[1]},f.visibility,f.groundHeight,width,height,layer};
+    Receivers water{};
+    water.count=unsigned(receivers.size());
+    Receiver* many=nullptr;
+    std::vector<Receiver> host;
+    if(water.count>1)host.resize(water.count);
+    for(unsigned i=0;i<water.count;++i) {
+        const auto& src=receivers[i];
+        auto& dst=water.count>1?host[i]:water.first;
+        dst.surface=src.surface;
+        std::memcpy(dst.world,src.world.data(),sizeof(dst.world));
+        std::memcpy(dst.inv,src.inverse,sizeof(dst.inv));
+    }
+    if(water.count>1) {
+        const auto bytes=host.size()*sizeof(Receiver);
+        check(cudaMallocAsync(reinterpret_cast<void**>(&many),bytes,0));
+        check(cudaMemcpyAsync(many,host.data(),bytes,cudaMemcpyHostToDevice,0));
+        water.many=many;
+    }
     if(f.snow) {
         if(!flakes) {
             check(cudaMallocAsync(reinterpret_cast<void**>(&flakes),FlakeSize*FlakeSize*Variants,0));
             bakeSnow<<<dim3(FlakeSize/16,FlakeSize/16,Variants),dim3(16,16)>>>(flakes);
             check(cudaGetLastError());
         }
-        projectSnow(p,f,flakes);
+        projectSnow(p,f,flakes,water);
     } else {
-        Shower shower{f.rainField(),f.shutter,lighting.sky?f.opticalDistance:0.f};
-        shower.count=unsigned(receivers.size());
-        Receiver* many=nullptr;
-        std::vector<Receiver> host;
-        if(shower.count>1)host.resize(shower.count);
-        for(unsigned i=0;i<shower.count;++i) {
-            const auto& src=receivers[i];
-            auto& dst=shower.count>1?host[i]:shower.first;
-            dst.surface=src.surface;
-            std::memcpy(dst.world,src.world.data(),sizeof(dst.world));
-            std::memcpy(dst.inv,src.inverse,sizeof(dst.inv));
-        }
-        if(shower.count>1) {
-            const auto bytes=host.size()*sizeof(Receiver);
-            check(cudaMallocAsync(reinterpret_cast<void**>(&many),bytes,0));
-            check(cudaMemcpyAsync(many,host.data(),bytes,cudaMemcpyHostToDevice,0));
-            shower.many=many;
-        }
+        Shower shower{f.rainField(),f.shutter,lighting.sky?f.opticalDistance:0.f,water};
         projectRain<<<dim3(2*Radius/16,2*Radius/8),dim3(16,8)>>>(p,shower);
         if(shower.opticalDistance>0.f) {
             float4* sky=nullptr;
@@ -302,8 +310,8 @@ void projectWeather(const Precipitation& f,const std::vector<RainReceiver>& rece
             resolveLenses<<<dim3((width+31)/32,(height+7)/8),dim3(32,8)>>>(p,lighting,sky);
             check(cudaFreeAsync(sky,0));
         }
-        if(many)check(cudaFreeAsync(many,0));
     }
+    if(many)check(cudaFreeAsync(many,0));
     check(cudaGetLastError());
 }
 } // namespace zeno::water

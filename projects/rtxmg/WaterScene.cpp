@@ -10,7 +10,7 @@
 #include <stdexcept>
 
 namespace zeno::water {
-void projectWeather(const Precipitation&,const std::vector<RainReceiver>&,const CameraInfo&,const WeatherLight&,
+void projectWeather(const Precipitation&,const std::vector<WeatherReceiver>&,const CameraInfo&,const WeatherLight&,
                     unsigned width,unsigned height,unsigned long long* layer,unsigned char*& flakes);
 void projectWaterLight(const zeno_water_device::Surface*,zeno_water_device::CausticMap,float,uint2*,
                        zeno_water_device::ReflectionField,ushort4*,float*,bool);
@@ -18,11 +18,10 @@ namespace {
 void check(cudaError_t error){if(error)throw std::runtime_error(std::string("Water scene CUDA: ")+cudaGetErrorString(error));}
 using zeno_water_device::CausticMap;
 using zeno_water_device::ReflectionField;
-// Only nearby placements can contribute a visible falling drop. A distant
+// Only nearby placements can contribute a visible falling drop or snowflake. A distant
 // pool should retain the usual offscreen simulation pause.
 template<class Visit>
-void rainPlacements(const Settings& s,const std::array<float,3>& eye,Visit visit) {
-    if(s.rainRate<=0.f)return;
+void nearbyWaterPlacements(const Settings& s,const std::array<float,3>& eye,Visit visit) {
     auto test=[&](const mega::Affine& placement) {
         const auto world=mega::compose(placement,s.objectToGeometry);
         const auto local=mega::point(mega::inverse(world),eye);
@@ -301,8 +300,8 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
             settings.stabilizeRR=false; // Changing this setting never invalidates geometry.
             auto demand=sourceChanged?Demand::Detail:hits.demand(source.slot);
             // A horizon shot may see falling rain without hitting its pool.
-            if(demand==Demand::None && settings.weather.visibility>0.f)
-                rainPlacements(settings,view.eye,[&](const auto&){demand=Demand::Waves;});
+            if(demand==Demand::None && settings.rainRate>0.f && settings.weather.visibility>0.f)
+                nearbyWaterPlacements(settings,view.eye,[&](const auto&){demand=Demand::Waves;});
             source.runtime->update(context,maxSbt,{settings},view,interactive,demand);
             const auto s=source.runtime->statistics();sourceChanged|=source.nativeVersion!=s.revision;
             contentChanged|=source.nativeContentVersion!=s.contentRevision;
@@ -423,7 +422,7 @@ unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
         const std::map<std::string,Precipitation>& standalone,const CameraInfo& camera,const WeatherLight& lighting,
         unsigned width,unsigned height) {
     if(!water && standalone.empty() && !layer)return nullptr;
-    struct Field {Precipitation settings;std::vector<RainReceiver> receivers;};
+    struct Field {Precipitation settings;std::vector<WeatherReceiver> receivers;};
     std::map<std::string,Field> fields;
     // Register one emitter even if its output also appears in the scene tree.
     for(const auto& [key,value]:standalone)fields[value.name].settings=value;
@@ -434,11 +433,11 @@ unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
         if(!s)continue;
         auto& field=fields[f.name];
         if(field.receivers.empty())field.settings=f;
-        if(f.snow || f.visibility<=0.f || f.rate<=0.f)continue;
-        // A nearby published surface owns the impact clock. An offscreen
-        // pool with paused waves must never freeze the airborne field.
-        rainPlacements(*s,{camera.eye.x,camera.eye.y,camera.eye.z},[&](const mega::Affine& world) {
-            if(field.receivers.empty()) {
+        if(f.visibility<=0.f || f.rate<=0.f || (f.snow ? f.meltTime==0.f : s->rainRate<=0.f))continue;
+        // Only rain synchronizes with the published ripple clock. Snow
+        // reads the latest surface without forcing a rebuild or pausing its own clock.
+        nearbyWaterPlacements(*s,{camera.eye.x,camera.eye.y,camera.eye.z},[&](const mega::Affine& world) {
+            if(!f.snow && field.receivers.empty()) {
                 field.settings.time=s->weather.time;
                 field.settings.seed=s->weather.seed;
                 field.settings.loopDuration=s->weather.loopDuration;
@@ -448,7 +447,7 @@ unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
             float det=world[0]*world[10]-world[2]*world[8];
             if(std::abs(det)<1.e-12f)return;
             const float x=world[3]+s->center[1]*world[1],z=world[11]+s->center[1]*world[9];
-            RainReceiver r{source.runtime->launch().surfaces,world,
+            WeatherReceiver r{source.runtime->launch().surfaces,world,
                 {world[10]/det,-world[2]/det,(world[2]*z-world[10]*x)/det,
                  -world[8]/det,world[0]/det,(world[8]*x-world[0]*z)/det}};
             field.receivers.push_back(r);

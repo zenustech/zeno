@@ -100,7 +100,7 @@ struct Precipitation {
     bool snow=false;
     double time=0.;
     float loopDuration=0.f,rate=0.f,diameter=3.25f,visibility=1.f,groundHeight=0.f;
-    float shutter=.00625f,opticalDistance=2.f,speed=1.1f,flutter=1.f;
+    float shutter=.00625f,opticalDistance=2.f,speed=1.1f,flutter=1.f,meltTime=1.25f;
     unsigned seed=42;
     std::array<float,2> wind{};
     zeno_water_device::Rain rainField(double offset=0.) const {
@@ -147,13 +147,14 @@ Precipitation readPrecipitation(const Json& j) {
     p.opticalDistance=j.value("opticalDistance",2.f);
     p.speed=j.value("speed",1.1f);
     p.flutter=j.value("flutter",1.f);
+    p.meltTime=j.value("meltTime",1.25f);
     if(p.name.empty() || (type!="Rain" && !p.snow) ||
        !(std::abs(p.time)<1.e10 && p.loopDuration>=0.f && p.loopDuration<=1.e6f &&
          p.rate>=0.f && p.rate<=100.f && p.visibility>=0.f && p.visibility<=4.f &&
          std::abs(p.wind[0])<=20.f && std::abs(p.wind[1])<=20.f && std::abs(p.groundHeight)<=1.e6f &&
          p.diameter>=1.f && p.diameter<=(p.snow?40.f:5.f) && p.shutter>=1.f/16000.f &&
          p.shutter<=.05f && p.opticalDistance>=0.f && p.opticalDistance<=16.f &&
-         p.speed>=.1f && p.speed<=4.f && p.flutter>=0.f && p.flutter<=3.f))
+         p.speed>=.1f && p.speed<=4.f && p.flutter>=0.f && p.flutter<=3.f && p.meltTime>=0.f && p.meltTime<=4.f))
         throw std::runtime_error("Invalid precipitation field");
     return p;
 }
