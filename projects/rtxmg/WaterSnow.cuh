@@ -1,48 +1,178 @@
-// Included by WaterRain.cu. Bake four six-fold opacity textures just once.
-// At subpixel sizes integrate the silhouette instead of point sampling it.
-constexpr int FlakeSize=128,Variants=4;
+// Included by WaterRain.cu. Bake a shared crystal atlas once, only for snow.
+// Keep sixfold symmetry so that a flake can settle in any equivalent orientation.
+__device__ float crystalCoverage(float edge) {
+    return rain::fade(.5f+edge*(FlakeSize*.35f));
+}
+// Half thickness in units of crystal radius. The growth steps and the
+// dished centre have their own relief, independent of the frost pattern.
+struct CrystalLayer {
+    float coverage,height,frost,rough;
+    __device__ void plate(float edge,float width,float haze) {
+        const float rim=__saturatef(1.f-fabsf(edge-.014f)/.014f);
+        const float step=__saturatef(1.f-fabsf(edge-1.65f*width)/.010f);
+        const float ridge=__saturatef(1.f-edge/(1.32f*width));
+        const float band=.5f+.5f*cosf(edge*155.f);
+        const float h=__saturatef((edge+.003f)*65.f)*
+            (.009f+.007f*ridge+.006f*rim+.003f*step+.0012f*band+.005f*haze);
+        coverage=fmaxf(coverage,crystalCoverage(edge));
+        if(h>height) {
+            height=h;
+            frost=.025f+.24f*haze+.24f*rim+.12f*step+.10f*ridge+.035f*band;
+            rough=.047f+.10f*haze+.084f*ridge+.04f*step;
+        }
+    }
+};
+__device__ float hexEdge(float2 q,float radius) {
+    q=make_float2(fabsf(q.x),fabsf(q.y));
+    return .8660254f*radius-fmaxf(q.y,.8660254f*q.x+.5f*q.y);
+}
 __device__ float branch(float2 p,float2 a,float2 b,float width) {
     const auto d=b-a;
-    return width-length(p-a-d*__saturatef(dot(p-a,d)/dot(d,d)));
+    const float t=__saturatef(dot(p-a,d)/dot(d,d));
+    return width*(1.f-.5f*t)-length(p-a-d*t);
+}
+__device__ CrystalLayer crystalLayer(float2 q,unsigned index) {
+    const auto family=Crystal(index/FlakesPerFamily);
+    const unsigned seed=rain::hash(index);
+    const float a=unit(seed+1),b=unit(seed+2),c=unit(seed+3);
+    const float stem=.022f+.021f*a;
+    // Vary growth across the stem and tips, keeping the six sector boundaries continuous.
+    const float g=unit(seed^unsigned(q.x*39.f)^(unsigned(q.y*39.f)<<8));
+    q.y*=.989f+.022f*g;
+    const float tip=.89f+.06f*b;
+    CrystalLayer ice{};
+    ice.plate(hexEdge(q,.115f+.14f*c),.019f,.58f);
+    float edge=branch(q,{0,0},{tip,0},stem);
+    if(family==Crystal::Hexagon) {
+        const float facet=hexEdge(q,.79f+.14f*c);
+        ice.plate(facet,.024f+.034f*b,.21f+.19f*a);
+        ice.plate(facet-.16f-.21f*b,.014f,.31f);
+        edge=fminf(edge-.016f,facet);
+        const float pit=hexEdge(q-make_float2(.48f+.09f*a,0),.078f+.064f*c);
+        ice.plate(pit,.014f,.28f);
+    } else if(family==Crystal::Sector || family==Crystal::Stellar) {
+        // A sector fills most of the wedge. A stellar plate has long pointed blades.
+        const bool sector=family==Crystal::Sector;
+        const float slope=sector?.45f+.10f*a:.19f+.18f*a;
+        const float end=sector?hexEdge(q,tip):(tip-q.x)*(.67f+.64f*c)-q.y;
+        const float ribs=fabsf(remainderf(q.x-.57735f*q.y,.12f+.05f*c));
+        const float blade=fminf(end,q.x*slope-q.y-.52f*ribs);
+        ice.plate(blade,.019f+.018f*b,.34f+.21f*c);
+        for(int j=1;j<=3;++j) {
+            const float x=.115f+j*(.14f+.036f*c);
+            const float vein=branch(q,{x,0},{x+.22f,.38105f},.014f);
+            edge=fmaxf(edge,fminf(blade,vein-.004f));
+        }
+    } else if(family==Crystal::PlatesOnArms) {
+        const float radius=.14f+.15f*b;
+        ice.plate(hexEdge(q-make_float2(tip-radius,0),radius),.023f,.49f);
+        const float2 collar=make_float2(.26f+.15f*a,0);
+        ice.plate(hexEdge(q-collar,.046f+.12f*c),.014f,.60f);
+        const float len=.09f+.15f*unit(seed+4);
+        edge=fmaxf(edge,branch(q,collar,collar+len*make_float2(.5f,.8660254f),.021f));
+    } else {
+        const bool fern=family==Crystal::Fern;
+        const int count=(fern?7:3)+int(3.f*c);
+        const float2 axis=make_float2(.5f,.8660254f);
+        for(int j=0;j<count;++j) {
+            const float t=(j+.25f+.37f*unit(seed+4+j))/count;
+            const float2 root=make_float2(.16f+.68f*t,0);
+            const float len=(.15f+.23f*sinf(3.14159f*t))*(.68f+.38f*unit(seed+16+j));
+            const float width=fern?.014f+.009f*b:stem*(.67f+.45f*unit(seed+28+j));
+            edge=fmaxf(edge,branch(q,root,root+len*axis,width));
+            // Stagger the finer growth at the same 60-degree angle as the parent.
+            for(int k=0;k<(fern?3:2);++k) {
+                const float h=unit(seed+48+4*j+k);
+                const auto bud=root+(.19f+.26f*k+.1f*h)*len*axis;
+                const float reach=len*(.09f+.31f*h);
+                edge=fmaxf(edge,branch(q,bud,bud+make_float2(reach,0),.010f));
+            }
+            const float cap=.01f+.043f*unit(seed+112+j);
+            ice.plate(hexEdge(q-root-len*axis,cap),.009f,.56f);
+        }
+    }
+    // Grain stays in the folded crystal coordinates, independent of frame and camera.
+    const float frost=unit(seed^unsigned(q.x*64.f)^(unsigned(q.y*64.f)<<8));
+    // A prism rises above the plate along each branch. Shallow grooves
+    // on either side of its spine catch light as the crystal turns.
+    const float shoulder=__saturatef(1.f-fabsf(edge-.011f)/.010f);
+    const float spine=__saturatef(edge*25.f);
+    const float h=__saturatef((edge+.003f)*70.f)*(.014f+.026f*spine+.004f*shoulder);
+    ice.coverage=fmaxf(ice.coverage,crystalCoverage(edge));
+    if(h>ice.height) {
+        ice.height=h;
+        ice.frost=.22f+.27f*shoulder+.15f*spine;
+        ice.rough=.085f+.05f*spine+.06f*shoulder;
+    }
+    ice.frost*=.78f+.38f*frost+.18f*g;
+    ice.rough*=.84f+.32f*g;
+    return ice;
 }
 __global__ void bakeSnow(unsigned char* atlas) {
     const int x=blockIdx.x*16+threadIdx.x,y=blockIdx.y*16+threadIdx.y,i=blockIdx.z;
     const float2 p=make_float2(x+.5f,y+.5f)*(2.f/FlakeSize)-make_float2(1.f);
-    const float r=length(p);
     constexpr float sector=1.04719755f;
     const float a=fabsf(remainderf(atan2f(p.y,p.x),sector));
-    const float2 q=r*make_float2(cosf(a),sinf(a));
-    const float w=.026f+.006f*i;
-    float edge=fmaxf(.15f+.023f*i-q.x,branch(q,{0,0},{.93f,0},w));
-    for(int j=0;j<3+i;++j) {
-        const float f=(j+.3f)/(3+i);
-        const float s=.19f+.64f*f,len=.12f+.17f*sinf(f*3.14159265f);
-        edge=fmaxf(edge,branch(q,{s,0},{s+.50f*len,.866f*len},w*(1.f-.4f*f)));
-    }
-    atlas[(i*FlakeSize+y)*FlakeSize+x]=(unsigned char)(255.f*rain::fade(.5f+edge*(FlakeSize*.35f)));
+    const float2 q=length(p)*make_float2(cosf(a),sinf(a));
+    const auto layer=crystalLayer(q,i);
+    auto* image=atlas+i*FlakeStride;
+    const int j=y*FlakeSize+x;
+    image[j]=__float2uint_rn(255.f*layer.coverage);
+    image[MapSize+j]=__float2uint_rn((255.f/MaxRelief)*layer.height);
+    image[2*MapSize+j]=__float2uint_rn(255.f*layer.frost);
+    image[3*MapSize+j]=__float2uint_rn(255.f*layer.rough);
+    const float opacity=layer.coverage*(.20f+.84f*layer.frost);
+
+    // Also integrate a 8x8 footprint for small crystals. Thin branches would
+    // otherwise flicker as they cross a pixel during a fall or melt.
+    __shared__ float tile[16][16];
+    tile[threadIdx.y][threadIdx.x]=opacity;
+    __syncthreads();
+    if((x&7) || (y&7))return;
+    float sum=0.f;
+    for(int j=0;j<8;++j)for(int k=0;k<8;++k)sum+=tile[threadIdx.y+j][threadIdx.x+k];
+    image[4*MapSize+y/8*SmallFlake+x/8]=__float2uint_rn((255.f/64.f)*sum);
 }
 __device__ float alphaSnow(const unsigned char* image,float2 uv,float size) {
+    if(size>=112.f)return flakeSample<FlakeSize>(image,uv);
     const float2 q=2.f*uv-make_float2(1.f);
     const float coarse=.67f*rain::fade(1.25f-1.28f*dot(q,q));
     if(size<3.f)return coarse;
-    const float2 p=uv*float(FlakeSize-1);
-    const int x=min(FlakeSize-2,max(0,int(p.x))),y=min(FlakeSize-2,max(0,int(p.y)));
-    const unsigned char* b=image+y*FlakeSize+x;
-    const float a=(1.f-p.x+x)*b[0]+(p.x-x)*b[1];
-    const float c=(1.f-p.x+x)*b[FlakeSize]+(p.x-x)*b[FlakeSize+1];
-    const float tex=(a+(c-a)*(p.y-y))*(1.f/255.f);
-    return coarse+(tex-coarse)*rain::fade((size-3.f)*.10f);
+    const float small=flakeSample<SmallFlake>(image+4*MapSize,uv);
+    if(size<=32.f)return coarse+(small-coarse)*rain::fade((size-3.f)*.10f);
+    const float fine=flakeSample<FlakeSize>(image,uv);
+    return small+(fine-small)*rain::fade((size-32.f)/80.f);
+}
+// Integrate the filtered environment once per field. Limit the HDR core
+// already represented by the key, retaining the colour of the sky fill.
+__global__ void snowFill(float4* map,float limit) {
+    float3 sum=make_float3(0.f);
+    float weight=0.f;
+    for(int i=threadIdx.x;i<LensWidth*LensHeight;i+=32) {
+        const float w=sinf((float(i/LensWidth)+.5f)*(3.14159265f/LensHeight));
+        sum+=w*clamp(make_float3(map[i]),0.f,limit);
+        weight+=w;
+    }
+    for(int d=16;d;d/=2) {
+        sum.x+=__shfl_down_sync(~0u,sum.x,d);
+        sum.y+=__shfl_down_sync(~0u,sum.y,d);
+        sum.z+=__shfl_down_sync(~0u,sum.z,d);
+        weight+=__shfl_down_sync(~0u,weight,d);
+    }
+    if(!threadIdx.x)map[LensWidth*LensHeight]=make_float4(sum/weight,0.f);
 }
 struct Snow {
     float size,flutter,time,fall,melt;
     float2 drift;
     unsigned seed;
+    IceLight lighting;
     const unsigned char* atlas;
 };
 __device__ float cross2(float2 a,float2 b) {return a.x*b.y-a.y*b.x;}
 __device__ void flakeTriangle(const Projection& p,const unsigned char* image,float size,
                               float3 a,float3 b,float3 c,bool upper,unsigned light,float weight,
-                              int lane,int step) {
+                              const IceLight& lighting,const IceFrame& frame,
+                              int lane,int step,int row,int rows) {
     const auto x=dlssProject(p.camera,a,p.width,p.height);
     const auto y=dlssProject(p.camera,b,p.width,p.height);
     const auto z=dlssProject(p.camera,c,p.width,p.height);
@@ -54,14 +184,27 @@ __device__ void flakeTriangle(const Projection& p,const unsigned char* image,flo
     const int j0=max(0,int(floorf(fminf(x.y,fminf(y.y,z.y)))));
     const int j1=min(int(p.height)-1,int(floorf(fmaxf(x.y,fmaxf(y.y,z.y)))));
     const float za=1.f/dot(a,p.camera.front),zb=1.f/dot(b,p.camera.front),zc=1.f/dot(c,p.camera.front);
-    for(int j=j0;j<=j1;++j)for(int i=i0+lane;i<=i1;i+=step) {
+    for(int j=j0+row;j<=j1;j+=rows)for(int i=i0+lane;i<=i1;i+=step) {
         const float2 delta=make_float2(i+.5f,j+.5f)-x;
         const float v=cross2(delta,f)/det,w=cross2(e,delta)/det,u=1.f-v-w;
         if(fminf(u,fminf(v,w))<0.f)continue;
         const float depth=1.f/(u*za+v*zb+w*zc);
         float2 uv=make_float2(v*zb,w*zc)*depth;
         if(upper)uv=make_float2(1.f)-uv;
-        publish(p,i,j,depth,Snowflake,light,weight*alphaSnow(image,uv,size));
+        float alpha=alphaSnow(image,uv,size);
+        if(alpha<=0.f)continue;
+        if(lighting.active()) {
+            unsigned rgb=light;
+            if(size>=8.f) {
+                const auto ice=crystalDetail(image,uv,size);
+                IceExit exit{};
+                if(size>65.f)exit=sheetExit(frame,ice,image,uv,size,lighting.source.key);
+                rgb=shadeIce(lighting,frame,ice,size,alpha,exit);
+            }
+            publish(p,i,j,depth,LitDrop,rgb,weight*alpha);
+        } else {
+            publish(p,i,j,depth,Snowflake,light,weight*alpha);
+        }
     }
 }
 __device__ float2 snowDrift(float phase,float flutter) {
@@ -125,11 +268,6 @@ __device__ bool settle(const Projection& p,const Receivers& water,const Snow& sn
 
 constexpr float SnowCell=.5f;
 constexpr int SnowRadius=36;
-struct Flake {
-    float3 center,u,v;
-    float size,weight;
-    unsigned texture,light;
-};
 __device__ Flake projectFlake(const Projection& p,const Snow& snow,float lanes,const Receivers& water) {
     const CameraInfo& c=p.camera;
     const int ix=int(blockIdx.x*blockDim.x+threadIdx.x)-SnowRadius+int(floorf((c.eye.x-snow.drift.x)/SnowCell));
@@ -165,48 +303,77 @@ __device__ Flake projectFlake(const Projection& p,const Snow& snow,float lanes,c
     const float pad=2.f*radius/pixel;
     if(point.x < -pad || point.x>p.width+pad || point.y < -pad || point.y>p.height+pad)return {};
     float spin=tau*unit(id+9)+flutter*(.68f*sinf(phase)+.22f*cosf(2.f*phase));
-    float tilt=1.16f*sinf(phase+tau*unit(id+10))*fminf(1.f,flutter)*rain::fade(size*.25f);
-    float3 right=c.right,up=c.up,front=c.front;
+    // A falling plate tumbles about an axis in the horizontal plane.
+    // Keep its orientation independent of the viewer, including on landing.
+    float tilt=1.44f*sinf(phase+tau*unit(id+10))*fminf(1.f,flutter);
+    float3 right={1,0,0},up={0,0,-1},front={0,1,0};
     if(onWater && landing.age>-.10f) {
-        // Rotate an orthonormal frame onto the tangent plane just before
-        // contact. Interpolating the two edges independently can collapse
-        // the crystal into a line when their handedness differs.
         const float flat=rain::fade(1.f+10.f*landing.age);
-        const auto n=dot(landing.normal,c.front)<0.f?-landing.normal:landing.normal;
-        front=normalize(lerp(c.front,n,flat));
-        const auto bend=(c.front+front)/(1.f+dot(c.front,front));
-        right-=bend*dot(right,front);
-        up-=bend*dot(up,front);
-        // Lock the resting texture to world space using the nearest of
-        // the six equivalent orientations of the crystal.
-        const auto tangent=cross(n,fabsf(n.z)<.95f?make_float3(0,0,1):make_float3(1,0,0));
-        const float angle=atan2f(dot(tangent,up),dot(tangent,right));
-        spin+=flat*remainderf(angle,tau/6.f);
+        front=normalize(lerp(front,landing.normal,flat));
+        const auto bend=(make_float3(0,1,0)+front)/(1.f+front.y);
+        right-=bend*front.x;
+        up+=bend*front.z;
         tilt*=1.f-flat;
     }
     const float3 axis=right*cosf(spin)+up*sinf(spin);
     const float3 other=up*cosf(spin)-right*sinf(spin);
-    const float3 u=radius*axis,v=radius*(other*cosf(tilt)+front*sinf(tilt));
+    float3 u=radius*axis,v=radius*(other*cosf(tilt)+front*sinf(tilt));
+    // Unresolved flakes use a round, filtered footprint. Turn the plane
+    // towards the viewer without changing the resolved frame.
+    if(size<6.f) {
+        const float3 sight=normalize(-center);
+        const float3 n=normalize(cross(u,v));
+        const float3 target=dot(n,sight)<0.f?-sight:sight;
+        const float3 face=normalize(lerp(n,target,rain::fade((6.f-size)*.25f)));
+        const float3 bend=(n+face)/(1.f+dot(n,face));
+        u-=bend*dot(u,face);
+        v-=bend*dot(v,face);
+    }
     const float weight=p.strength*rain::fade((z-.12f)*5.f)*rain::fade((256.f-dist2)/125.f)*
         rain::fade((.5f-fabsf(y)/period)*8.f)*visibility*
         (size*size/(size*size+2.56f));
     if(weight<.002f)return {};
     return {center,u,v,size,weight,id%Variants,unsigned(185.f+67.f*cosf(tilt))};
 }
-__device__ void rasterFlake(const Projection& p,const Snow& snow,const Flake& f,int lane,int step) {
-    const auto* image=snow.atlas+f.texture*FlakeSize*FlakeSize;
+__device__ void rasterFlake(const Projection& p,const Snow& snow,const Flake& f,int lane,int step,int row=0,int rows=1) {
+    const auto* image=snow.atlas+f.texture*FlakeStride;
     const auto a=f.center-f.u-f.v,b=f.center+f.u-f.v,c=f.center-f.u+f.v,d=f.center+f.u+f.v;
-    flakeTriangle(p,image,f.size,a,b,c,false,f.light,f.weight,lane,step);
-    flakeTriangle(p,image,f.size,d,c,b,true,f.light,f.weight,lane,step);
+    IceFrame frame{normalize(f.u),normalize(f.v),{},normalize(-f.center)};
+    frame.n=cross(frame.u,frame.v);
+    if(dot(frame.eye,frame.n)<0.f)frame.n=-frame.n;
+    unsigned light=f.light;
+    if(f.size<8.f && snow.lighting.active()) {
+        float alpha=1.f;
+        light=shadeIce(snow.lighting,frame,{},0.f,alpha);
+    }
+    flakeTriangle(p,image,f.size,a,b,c,false,light,f.weight,snow.lighting,frame,lane,step,row,rows);
+    flakeTriangle(p,image,f.size,d,c,b,true,light,f.weight,snow.lighting,frame,lane,step,row,rows);
 }
-__global__ void snowfall(Projection p,Snow snow,float lanes,Receivers water) {
+// A single nearby crystal can occupy most of the viewport. Distribute its
+// scanlines across warps. Overflow uses the ordinary path without dropping flakes.
+__global__ void shadeCloseSnow(Projection p,Snow snow,const CloseSnow* close,bool solid=false) {
+    const unsigned count=min(close->count,CloseSnow::Capacity);
+    if(!count)return;
+    const unsigned warp=(blockIdx.x*blockDim.x+threadIdx.x)/32;
+    const unsigned warps=gridDim.x*blockDim.x/32;
+    const unsigned i=warp%count;
+    if(solid && solidSize(close->flakes[i],p)>=SolidPixels)return;
+    rasterFlake(p,snow,close->flakes[i],threadIdx.x&31,32,warp/count,1+(warps-1-i)/count);
+}
+__global__ void snowfall(Projection p,Snow snow,float lanes,Receivers water,CloseSnow* close) {
     const auto f=projectFlake(p,snow,lanes,water);
-    // A landed flake can cover thousands of pixels for many frames.
-    // Give large crystals a warp and keep tiny ones in independent lanes.
     constexpr float threshold=8.f;
+    bool sharedWork=f.size>=threshold;
+    if(f.size>=32.f) {
+        const unsigned slot=atomicAdd(&close->count,1u);
+        if(slot<CloseSnow::Capacity) {
+            close->flakes[slot]=f;
+            sharedWork=false;
+        }
+    }
     if(f.weight>0.f && f.size<threshold)rasterFlake(p,snow,f,0,1);
     const int lane=int(threadIdx.x+threadIdx.y*blockDim.x)&31;
-    for(unsigned mask=__ballot_sync(~0u,f.size>=threshold);mask;mask&=mask-1) {
+    for(unsigned mask=__ballot_sync(~0u,sharedWork);mask;mask&=mask-1) {
         const int i=__ffs(mask)-1;
         const Flake shared={fromLane(f.center,i),fromLane(f.u,i),fromLane(f.v,i),
             __shfl_sync(~0u,f.size,i),__shfl_sync(~0u,f.weight,i),
@@ -214,8 +381,10 @@ __global__ void snowfall(Projection p,Snow snow,float lanes,Receivers water) {
         rasterFlake(p,snow,shared,lane,32);
     }
 }
-void projectSnow(Projection p,const Precipitation& f,const unsigned char* atlas,const Receivers& water) {
+void projectSnow(Projection p,const Precipitation& f,const unsigned char* atlas,const Receivers& water,
+                 const IceLight& lighting,CloseSnow* close,bool solid=false) {
     Snow s{};
+    s.lighting=lighting;
     s.atlas=atlas;s.seed=f.seed;s.fall=f.speed;s.size=.001f*f.diameter;s.flutter=f.flutter;s.melt=f.meltTime;
     const float lanes=f.rate*.25f;
     auto launch=[&](double time,float mix) {
@@ -224,7 +393,7 @@ void projectSnow(Projection p,const Precipitation& f,const unsigned char* atlas,
         s.drift=p.wind*s.time;
         auto view=p;
         view.strength*=mix;
-        snowfall<<<dim3(2*SnowRadius/8,2*SnowRadius/8,unsigned(std::ceil(lanes))),dim3(8,8)>>>(view,s,lanes,water);
+        snowfall<<<dim3(2*SnowRadius/8,2*SnowRadius/8,unsigned(std::ceil(lanes))),dim3(8,8)>>>(view,s,lanes,water,close);
     };
     // Blend across a short seam instead of quantizing the wind or forcing
     // flakes through the whole 16 m volume within a short animation loop.
@@ -239,4 +408,5 @@ void projectSnow(Projection p,const Precipitation& f,const unsigned char* atlas,
     }
     launch(t,1.f-blend);
     launch(t-f.loopDuration,blend);
+    shadeCloseSnow<<<128,256>>>(p,s,close,solid);
 }

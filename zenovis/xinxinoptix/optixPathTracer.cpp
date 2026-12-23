@@ -3142,11 +3142,27 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     if(!debugView && !state.params.physical_camera_panorama_camera &&
        state.params.cam.pitch==0.f && state.params.cam.yaw==0.f) {
         const auto& p=state.params;
-        const zeno::water::WeatherLight lighting{
+        zeno::water::WeatherLight lighting{
             p.usingHdrSky && p.skynx && p.skyny ? p.sky_texture : 0,
             {p.sky_rotation[0],p.sky_rotation[1],p.sky_rotation[2]},p.sky_strength};
+        // Split the dominant source from the environment fill for ice crystals.
+        // The HDR highlight is stored in texture space, distant lights in world space.
+        const auto key=p.waveLight;
+        const bool fromSky=p.lightSelection.pmf(LightSelection::Group::Distant)==0.f;
+        if(key.w>0.f) {
+            auto rotate=[&](const float4& r){return r.x*key.x+r.y*key.y+r.z*key.z;};
+            const auto& inv=p.sky_onitator;
+            lighting.key=fromSky?make_float3(rotate(inv[0]),rotate(inv[1]),rotate(inv[2])):make_float3(key);
+            lighting.irradiance=p.waveIrradiance*key.w;
+            lighting.radius=p.waveRadius;
+        }
+        if(lighting.sky) {
+            const auto e=lighting.irradiance;
+            const float peak=fromSky?.2722287f*e.x+.6740818f*e.y+.0536895f*e.z:0.f;
+            lighting.ambient=std::max(0.f,p.envavg*p.sky_strength-peak)*.07957747f;
+        }
         state.params.water.precipitation=defaultScene.precipitation.project(defaultScene.water.get(),
-            defaultScene.weatherFields,p.cam,lighting,p.width,p.height);
+            defaultScene.weatherFields,p.cam,lighting,p.width,p.height,OptixUtil::context);
     }
     if(waterChanged || megaSurfaceChanged) {
         state.params.subframe_index=0;state.params.history_samples=0;

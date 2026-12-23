@@ -11,7 +11,8 @@
 
 namespace zeno::water {
 void projectWeather(const Precipitation&,const std::vector<WeatherReceiver>&,const CameraInfo&,const WeatherLight&,
-                    unsigned width,unsigned height,unsigned long long* layer,unsigned char*& flakes);
+                    unsigned width,unsigned height,unsigned long long* layer,unsigned char*& flakes,
+                    OptixDeviceContext,std::shared_ptr<SnowMesh>*);
 void projectWaterLight(const zeno_water_device::Surface*,zeno_water_device::CausticMap,float,uint2*,
                        zeno_water_device::ReflectionField,ushort4*,float*,bool);
 namespace {
@@ -413,6 +414,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
     p.stats=total;return changed;
 }
 void PrecipitationRuntime::clear() {
+    meshes.reset();
     if(layer)cudaFreeAsync(layer,0);
     if(flakes)cudaFreeAsync(flakes,0);
     layer=nullptr;flakes=nullptr;pixels=0;
@@ -420,7 +422,7 @@ void PrecipitationRuntime::clear() {
 PrecipitationRuntime::~PrecipitationRuntime(){clear();}
 unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
         const std::map<std::string,Precipitation>& standalone,const CameraInfo& camera,const WeatherLight& lighting,
-        unsigned width,unsigned height) {
+        unsigned width,unsigned height,OptixDeviceContext context) {
     if(!water && standalone.empty() && !layer)return nullptr;
     struct Field {Precipitation settings;std::vector<WeatherReceiver> receivers;};
     std::map<std::string,Field> fields;
@@ -468,10 +470,10 @@ unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
             active=true;
         }
         snow|=f.settings.snow;
-        projectWeather(f.settings,f.receivers,camera,lighting,width,height,layer,flakes);
+        projectWeather(f.settings,f.receivers,camera,lighting,width,height,layer,flakes,context,&meshes);
     }
     if(!active)clear();
-    else if(!snow && flakes){check(cudaFreeAsync(flakes,0));flakes=nullptr;}
+    else if(!snow && flakes){meshes.reset();check(cudaFreeAsync(flakes,0));flakes=nullptr;}
     return layer;
 }
 

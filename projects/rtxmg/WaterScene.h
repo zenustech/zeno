@@ -53,13 +53,17 @@ struct WeatherLight {
     cudaTextureObject_t sky;
     float4 rotation[3];
     float strength;
+    float3 key{},irradiance{};
+    float radius=0,ambient=0;
 };
 struct WeatherReceiver {
     const zeno_water_device::Surface* surface;
     std::array<float,12> world;
     float inverse[6]; // world XZ to surface XZ at its rest height
 };
+struct SnowMesh;
 class PrecipitationRuntime {
+    std::shared_ptr<SnowMesh> meshes;
     unsigned long long* layer=nullptr;
     unsigned char* flakes=nullptr;
     size_t pixels=0;
@@ -69,12 +73,14 @@ public:
     PrecipitationRuntime& operator=(const PrecipitationRuntime&)=delete;
     PrecipitationRuntime(PrecipitationRuntime&& b) noexcept { *this=std::move(b); }
     PrecipitationRuntime& operator=(PrecipitationRuntime&& b) noexcept {
+        meshes.swap(b.meshes);
         std::swap(layer,b.layer);std::swap(flakes,b.flakes);std::swap(pixels,b.pixels);
         return *this;
     }
     ~PrecipitationRuntime();
     unsigned long long* project(const SceneRuntime* water,const std::map<std::string,Precipitation>& standalone,
-                                const CameraInfo&,const WeatherLight&,unsigned width,unsigned height);
+                                const CameraInfo&,const WeatherLight&,unsigned width,unsigned height,
+                                OptixDeviceContext context=nullptr);
     void clear();
 };
 } // namespace zeno::water

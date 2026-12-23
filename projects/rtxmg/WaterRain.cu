@@ -5,19 +5,14 @@
 #include "../../zenovis/xinxinoptix/RenderCamera.h"
 #include <cstring>
 #include <stdexcept>
+#include "SnowIce.cuh"
+#include "SnowMesh.cuh"
 
 namespace zeno::water {
+using namespace snow;
 namespace {
 using namespace zeno_water_device;
-using Pixel=unsigned long long;
 constexpr int Radius=80; // rain cells, 16 metres
-struct Projection {
-    CameraInfo camera;
-    float2 wind;
-    float strength,ground;
-    unsigned width,height;
-    Pixel* layer;
-};
 struct Receiver {
     const Surface* surface;
     float world[12],inv[6];
@@ -44,13 +39,6 @@ __device__ bool contains(const Surface& s,float2 q) {
 __device__ float unit(unsigned id) {
     return float(rain::hash(id)>>8)*(1.f/16777216.f);
 }
-__device__ void publish(const Projection& p,int x,int y,float depth,WeatherKind kind,unsigned data,float weight) {
-    unsigned alpha=__float2uint_rn(255.f*__saturatef(weight));
-    if(!alpha)return;
-    const Pixel z=__half_as_ushort(__float2half_rn(depth));
-    atomicMin(p.layer+y*p.width+x,(z<<48)|(Pixel(kind)<<40)|(Pixel(data)<<8)|alpha);
-}
-
 __device__ float3 projectionRay(const Projection& p,int x,int y) {
     const auto& c=p.camera;
     return normalize(c.front*c.focal_length+
@@ -61,7 +49,6 @@ __device__ float3 projectionRay(const Projection& p,int x,int y) {
 // A close spherical drop covers tens of degrees of the environment per
 // pixel. Integrate a small lat-long map to avoid undersampling the HDR sky.
 // Built only for fields with near optics, outside the path tracer.
-constexpr int LensWidth=96,LensHeight=48;
 __global__ void filterSky(cudaTextureObject_t texture,float strength,float4* map) {
     const int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     float4 sum=make_float4(0.f);
@@ -70,17 +57,6 @@ __global__ void filterSky(cudaTextureObject_t texture,float strength,float4* map
         sum+=tex2D<float4>(texture,u,v);
     }
     map[y*LensWidth+x]=sum*(strength/64.f);
-}
-__device__ float3 lensSky(const WeatherLight& light,const float4* map,float3 d) {
-    const auto& m=light.rotation;
-    const float3 w=make_float3(dot(make_float3(m[0]),d),dot(make_float3(m[1]),d),dot(make_float3(m[2]),d));
-    const float u=1.25f+atan2f(w.z,w.x)*.15915494309f;
-    const float v=.5f+asinf(fmaxf(-1.f,fminf(1.f,w.y)))*.31830988618f;
-    const float x=u*LensWidth-.5f,y=fmaxf(0.f,fminf(LensHeight-1.f,v*LensHeight-.5f));
-    const int i=int(x)%LensWidth,j=min(int(y),LensHeight-2),k=(i+1)%LensWidth;
-    const float fx=x-int(x),fy=y-j;
-    const float4* row=map+j*LensWidth;
-    return make_float3(lerp(lerp(row[i],row[k],fx),lerp(row[i+LensWidth],row[k+LensWidth],fx),fy));
 }
 __device__ float3 lensSample(const WeatherLight& light,const float4* map,float3 d,float3 offset) {
     // Snell at both interfaces, unpolarized Fresnel at incidence. Fold
@@ -121,8 +97,7 @@ __global__ void resolveLenses(Projection p,WeatherLight light,const float4* map)
         const float2 uv=lerp(a,b,(i+.5f)*.25f);
         rgb+=lensSample(light,map,ray,right*uv.x+up*uv.y);
     }
-    const uchar4 t=packReflection(.25f*rgb);
-    const unsigned color=t.x|(unsigned(t.y)<<8)|(unsigned(t.z)<<16)|(unsigned(t.w)<<24);
+    const unsigned color=weatherRGB(.25f*rgb);
     drop=(drop&0xffff0000000000ffull)|(Pixel(LitDrop)<<40)|(Pixel(color)<<8);
 }
 
@@ -273,7 +248,8 @@ void check(cudaError_t status) {
 }
 } // namespace
 void projectWeather(const Precipitation& f,const std::vector<WeatherReceiver>& receivers,const CameraInfo& camera,
-                    const WeatherLight& lighting,unsigned width,unsigned height,Pixel* layer,unsigned char*& flakes) {
+                    const WeatherLight& lighting,unsigned width,unsigned height,Pixel* layer,unsigned char*& flakes,
+                    OptixDeviceContext context=nullptr,std::shared_ptr<SnowMesh>* meshes=nullptr) {
     Projection p{camera,{f.wind[0],f.wind[1]},f.visibility,f.groundHeight,width,height,layer};
     Receivers water{};
     water.count=unsigned(receivers.size());
@@ -293,24 +269,40 @@ void projectWeather(const Precipitation& f,const std::vector<WeatherReceiver>& r
         check(cudaMemcpyAsync(many,host.data(),bytes,cudaMemcpyHostToDevice,0));
         water.many=many;
     }
+    float4* sky=nullptr;
+    if(lighting.sky && (f.snow || f.opticalDistance>0.f)) {
+        check(cudaMallocAsync(reinterpret_cast<void**>(&sky),(LensWidth*LensHeight+1)*sizeof(float4),0));
+        filterSky<<<dim3(LensWidth/16,LensHeight/8),dim3(16,8)>>>(lighting.sky,lighting.strength,sky);
+    }
     if(f.snow) {
+        if(sky)snowFill<<<1,32>>>(sky,6.f*lighting.ambient);
         if(!flakes) {
-            check(cudaMallocAsync(reinterpret_cast<void**>(&flakes),FlakeSize*FlakeSize*Variants,0));
+            check(cudaMallocAsync(reinterpret_cast<void**>(&flakes),FlakeStride*Variants+sizeof(CloseSnow),0));
             bakeSnow<<<dim3(FlakeSize/16,FlakeSize/16,Variants),dim3(16,16)>>>(flakes);
             check(cudaGetLastError());
         }
-        projectSnow(p,f,flakes,water);
+        auto* close=reinterpret_cast<CloseSnow*>(flakes+FlakeStride*Variants);
+        check(cudaMemsetAsync(&close->count,0,sizeof(close->count)));
+        const IceLight ice{lighting,sky};
+        // Only a macro shot can resolve side walls. Reject fields whose
+        // largest possible flake at the near cutoff is still too small.
+        const float pixels=f.diameter*.00144f*height*camera.focal_length/(NearFocus*camera.height);
+        const bool solid=context && meshes && ice.active() && pixels>=SolidPixels;
+        projectSnow(p,f,flakes,water,ice,close,solid);
+        if(solid) {
+            if(!*meshes) {
+                auto cache=std::make_shared<SnowMesh>();
+                cache->init(context,flakes);
+                *meshes=std::move(cache);
+            }
+            (*meshes)->trace({p,ice,flakes,close});
+        }
     } else {
         Shower shower{f.rainField(),f.shutter,lighting.sky?f.opticalDistance:0.f,water};
         projectRain<<<dim3(2*Radius/16,2*Radius/8),dim3(16,8)>>>(p,shower);
-        if(shower.opticalDistance>0.f) {
-            float4* sky=nullptr;
-            check(cudaMallocAsync(reinterpret_cast<void**>(&sky),LensWidth*LensHeight*sizeof(float4),0));
-            filterSky<<<dim3(LensWidth/16,LensHeight/8),dim3(16,8)>>>(lighting.sky,lighting.strength,sky);
-            resolveLenses<<<dim3((width+31)/32,(height+7)/8),dim3(32,8)>>>(p,lighting,sky);
-            check(cudaFreeAsync(sky,0));
-        }
+        if(sky)resolveLenses<<<dim3((width+31)/32,(height+7)/8),dim3(32,8)>>>(p,lighting,sky);
     }
+    if(sky)check(cudaFreeAsync(sky,0));
     if(many)check(cudaFreeAsync(many,0));
     check(cudaGetLastError());
 }
