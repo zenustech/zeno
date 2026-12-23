@@ -1854,6 +1854,7 @@ static unsigned waterFeatures()
     for (const auto& [key, water] : defaultScene.waterSettings) {
         if (!water.infinite || !water.shore.file.empty()) features &= ~OptixUtil::ShaderFeatureOpenOcean;
         if (water.infinite && water.crestDepth>0.f) features |= OptixUtil::ShaderFeatureWaterCrest;
+        if (water.rainRate>0.f) features |= OptixUtil::ShaderFeatureWaterRain;
         if (water.choppiness > 0.f) features |= OptixUtil::ShaderFeatureHorizontalWater;
         if (!water.wakes.empty()) features |= OptixUtil::ShaderFeatureWaterWake;
     }
@@ -2220,6 +2221,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             macros.emplace_back("--define-macro=ZENO_WATER_HEIGHT_ONLY=1");
         if (variant.kind == MegaGeometryKind::Water && !(key.second & OptixUtil::ShaderFeatureWaterWake))
             macros.emplace_back("--define-macro=ZENO_WATER_NO_WAKE=1");
+        if (variant.kind == MegaGeometryKind::Water && !(key.second & OptixUtil::ShaderFeatureWaterRain))
+            macros.emplace_back("--define-macro=ZENO_WATER_NO_RAIN=1");
         if (variant.kind == MegaGeometryKind::Water && (key.second & OptixUtil::ShaderFeatureWaterCrest))
             macros.emplace_back("--define-macro=ZENO_WATER_CREST=1");
         if (variant.kind == MegaGeometryKind::Water && (key.second & OptixUtil::ShaderFeatureWaterCaustics))
@@ -3136,6 +3139,15 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
 #endif
     }
     state.params.water=defaultScene.water?defaultScene.water->launch():zeno_water_device::SceneLaunch{};
+    if(!debugView && !state.params.physical_camera_panorama_camera &&
+       state.params.cam.pitch==0.f && state.params.cam.yaw==0.f) {
+        const auto& p=state.params;
+        const zeno::water::WeatherLight lighting{
+            p.usingHdrSky && p.skynx && p.skyny ? p.sky_texture : 0,
+            {p.sky_rotation[0],p.sky_rotation[1],p.sky_rotation[2]},p.sky_strength};
+        state.params.water.precipitation=defaultScene.precipitation.project(defaultScene.water.get(),
+            defaultScene.weatherFields,p.cam,lighting,p.width,p.height);
+    }
     if(waterChanged || megaSurfaceChanged) {
         state.params.subframe_index=0;state.params.history_samples=0;
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
@@ -3607,13 +3619,14 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
                 dlss_output_buffer_o->resize(targetWidth,targetHeight);
             auto* pixels=dlss_output_buffer_o->map();
             state.denoiserDisplay->display(reinterpret_cast<float3*>(state.denoised_buffer.handle),
-                pixels,targetWidth,targetHeight,exposure,state.params.physical_camera_aces,state.params.frame_time);
+                pixels,targetWidth,targetHeight,exposure,state.params.physical_camera_aces,state.params.frame_time,
+                1u,state.params.water.precipitation,w,h);
             dlss_output_buffer_o->unmap();
             state.dlssOutputActive=true;
         } else {
             state.denoiserDisplay->display(reinterpret_cast<float3*>(state.denoised_buffer.handle),
                 result_buffer_data,w,h,exposure,state.params.physical_camera_aces,
-                state.params.frame_time,up2x?2u:1u);
+                state.params.frame_time,up2x?2u:1u,state.params.water.precipitation,w,h);
             // Native RR writes this buffer on stream 0 after the ray fence.
             // Queue its pinned copy before the next pose's CLAS/GAS work.
             // finishHostReadback still waits for the complete display image.
@@ -4094,6 +4107,7 @@ void optixDestroy() {
         state.pathSamplingResources.reset();state.params.pathSampling={};
         decltype(state.viewport_pick){}.swap(state.viewport_pick);
         defaultScene.megaSurfaces.reset();defaultScene.megaSurfaceSettings.clear();defaultScene.megaSurfaceNames.clear();defaultScene.megaSurfaceMaterials.clear();defaultScene.megaSurfacePlacements.clear();defaultScene.megaSurfaceUnloadPending.clear();
+        defaultScene.precipitation.clear();defaultScene.weatherFields.clear();defaultScene.weatherUnloadPending.clear();
         defaultScene.water.reset();defaultScene.waterSettings.clear();defaultScene.waterMaterialNames.clear();defaultScene.waterUnloadPending.clear();
         defaultScene.waterObjectNames.clear();defaultScene.waterPlacements.clear();defaultScene.waterVisible=false;
         defaultScene.clusterPlacements.clear();defaultScene.clusterObjectName.clear();defaultScene.clearScenePublications();

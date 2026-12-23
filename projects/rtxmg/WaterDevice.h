@@ -1,5 +1,6 @@
 #pragma once
 #include "WaterWake.h"
+#include "WaterRain.h"
 
 namespace zeno_water_device {
 constexpr unsigned GridSegments = 8;
@@ -74,6 +75,7 @@ struct Surface {
     unsigned long long bubbleTexture;
     float bubblePhase;
     float crestDepth;
+    Rain rain;
 };
 // Maps are in the water's rest plane. Each texel stores four depths at
 // the same flat-interface entry point, so oblique rays interpolate in phase.
@@ -127,7 +129,11 @@ struct SceneLaunch {
     unsigned long long sunMask, reflectionMask;
     // Native single-sample RR can reuse the display target until conversion.
     uchar4* reflectionLayer;
+    // Positive half depth, kind, 32 bits of shading data, shutter coverage.
+    // The projection kernels atomically publish the nearest complete record.
+    unsigned long long* precipitation;
 };
+enum WeatherKind : unsigned { Glint, WaterLens, Snowflake, LitDrop };
 #if defined(__CUDACC__)
 // RGBE keeps the analytic lighting in scene-linear units, before exposure.
 // Reserve zero for misses. One pixel fits the existing display scratch slot.
@@ -144,6 +150,22 @@ __device__ __forceinline__ uchar4 packReflection(float3 rgb) {
 __device__ __forceinline__ float3 unpackReflection(uchar4 p) {
     const float scale=__uint_as_float(unsigned(p.w)<<23)*(1.f/127.f);
     return {p.x*scale,p.y*scale,p.z*scale};
+}
+__device__ __forceinline__ float3 applyPrecipitation(float3 color,unsigned long long drop) {
+    if(drop==~0ull)return color;
+    const float a=float(drop&255u)*(1.f/255.f);
+    const unsigned kind=unsigned(drop>>40)&255u;
+    float3 tint;
+    if(kind==LitDrop) {
+        tint=unpackReflection({(unsigned char)(drop>>8),(unsigned char)(drop>>16),
+                               (unsigned char)(drop>>24),(unsigned char)(drop>>32)});
+    } else {
+        const float light=float((drop>>8)&255u)*(1.f/255.f);
+        const float y=fmaxf(0.f,.25f*color.x+.65f*color.y+.10f*color.z);
+        const float l=light*(.55f*y+(kind==Snowflake?2.6f:1.6f)*sqrtf(y));
+        tint={.93f*l,.98f*l,l};
+    }
+    return {color.x+a*(tint.x-color.x),color.y+a*(tint.y-color.y),color.z+a*(tint.z-color.z)};
 }
 #endif
 }

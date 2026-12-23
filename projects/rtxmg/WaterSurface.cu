@@ -28,7 +28,9 @@
 
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
-    if(wakeChop!=b.wakeChop || crestDepth!=b.crestDepth ||
+    if(rainRate!=b.rainRate || rainDropSize!=b.rainDropSize || (rainRate>0.f &&
+       (weather.time!=b.weather.time || weather.seed!=b.weather.seed || weather.loopDuration!=b.weather.loopDuration)) ||
+       wakeChop!=b.wakeChop || crestDepth!=b.crestDepth ||
        !(shore==b.shore) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
        bubbleScattering!=b.bubbleScattering || bubbleFeedback!=b.bubbleFeedback ||
        (!wakes.empty() && !(conditions==b.conditions)) ||
@@ -111,7 +113,7 @@ std::array<float,4> wakeBounds(const Settings& s,const zeno_water_device::Wake& 
     return {x.first,z.first,x.second,z.second};
 }
 bool sameTopology(const Settings& a,const Settings& b) {
-    if(!(a.shore==b.shore))return false;
+    if(!(a.shore==b.shore) || a.rainExtent()!=b.rainExtent() || a.rainRate!=b.rainRate)return false;
     // The ocean selector uses the spectrum's slope and curvature. Advancing
     // wave time alone still allows both kinds of water to reuse the cut.
     if(a.wakes.size()!=b.wakes.size())return false;
@@ -551,6 +553,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
        std::equal(settings.begin(),settings.end(),p.banks[p.active].settings.begin(),p.banks[p.active].settings.end(),
         [](Settings requested,const Settings& active) {
             requested.time=active.time;
+            requested.weather.time=active.weather.time;
             return requested==active;
         })) {
         if(demand==Demand::None)return changed;
@@ -617,7 +620,17 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         std::copy(view.right.begin(),view.right.end(),t.right);std::copy(view.up.begin(),view.up.end(),t.up);std::copy(view.front.begin(),view.front.end(),t.front);t.tanX=view.tanX;t.tanY=view.tanY;
         t.choppiness=p.spectra[i]->strength(s.choppiness);
         t.projection=view.projection;t.amplitude=s.rmsHeight()+.125f*s.wakeAmplitude();t.edgePixels=s.edgePixels;t.ellipse=s.ellipse;t.capacity=s.maxClusters;t.offset=offset;t.hashOffset=hashCapacity;
+        t.amplitude+=s.rainExtent();
         if(s.infinite) {
+            if(s.rainRate>0.f) {
+                // A separate band keeps the tiny impact radius from driving
+                // tessellation of the long waves, even on a still ocean.
+                auto& rain=t.wakes[t.wakeCount++];
+                const auto field=s.rainField();
+                const float v=field.slopeVariance,k2=field.waveNumber2;
+                rain.variance=make_float3(v/k2,v,v*k2);
+                rain.bounds=make_float4(-FLT_MAX,-FLT_MAX,FLT_MAX,FLT_MAX);
+            }
             t.center[0]=domains[i].x;t.center[2]=domains[i].z;
             t.size[0]=t.size[1]=domains[i].width;t.ellipse=0;
             t.oceanFadeEnd=domains[i].fadeEnd;
@@ -714,6 +727,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         }
         auto& d=b.uploadSurfaces.data[i];d={};d.field=ptr<const float4>(b.fields[i]->p);d.ocean=domains[i];
         d.crestDepth=s.crestDepth;
+        d.rain=s.rainField();
         std::copy(s.center.begin(),s.center.end(),d.center);std::copy(s.size.begin(),s.size.end(),d.size);
         d.foamThreshold=s.foamThreshold;d.foamLifetime=lifetime;
         if((horizontal && s.foamThreshold<1.f) || !s.shore.file.empty() ||
@@ -971,6 +985,10 @@ void Runtime::clearMotion() {
     auto& p=*impl;if(p.motionActive<0 && !p.haveMotionCopy)return;
     check(cudaStreamSynchronize(0));p.motionFields.clear();p.motionSurfaces.release(0);
     p.motionCount=0;p.motionActive=-1;p.haveMotionCopy=false;p.motionRevision=~uint64_t(0);
+}
+const Settings* Runtime::activeSettings() const {
+    const auto& p=*impl;
+    return p.active<0 || p.banks[p.active].settings.empty()?nullptr:&p.banks[p.active].settings.front();
 }
 zeno_water_device::Launch Runtime::launch() const {
     if(impl->active<0)return {};const auto& b=impl->banks[impl->active];

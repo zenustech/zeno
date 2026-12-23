@@ -45,7 +45,9 @@ __device__ bool contains(const Surface& s,float x,float z) {
     return s.ellipse?u*u+v*v<=1.f:fmaxf(fabsf(u),fabsf(v))<=1.f;
 }
 
-__global__ void query(Surface s,const float4* rates,const Probe* probes,Contact* contacts,unsigned n,bool rest) {
+constexpr float rainStep=.0005f;
+__global__ void query(Surface s,const float4* rates,const Probe* probes,Contact* contacts,unsigned n,bool rest,
+                      Rain before,Rain after) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n)return;
     const auto target=probes[i];
@@ -83,10 +85,21 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
     if(s.shore.cells && lateral && !rest) {
         d={};wave=sample(s,x,z,&d);
     }
-    Surface rate=s;rate.field=rates;
+    Surface rate=s;rate.field=rates;rate.rain={};
     Horizontal speed{};
     const auto vy=sample<true>(rate,x,z,lateral?&speed:nullptr);
     float3 v=make_float3(speed.x,vy.height,speed.z);
+    if(s.rain.density>0.f) {
+        // The FFT rates contain only wind waves. Differentiate the same
+        // disturbance at fixed rest coordinates, including at the loop seam.
+        rate.rain=before;
+        auto a=sampleRain<true>(rate,x,z);
+        rate.rain=after;
+        auto b=sampleRain<true>(rate,x,z);
+        Sample dv{(b.height-a.height)/(2.f*rainStep),0.f,0.f};
+        applyBoundary(s,x,z,dv,nullptr);
+        v.y+=dv.height;
+    }
     addInteraction(s,x,z,wave,&d,nullptr,nullptr,&v);
     d.slopes(wave.dx,wave.dz);
     const float inv=rsqrtf(1.f+wave.dx*wave.dx+wave.dz*wave.dz);
@@ -155,6 +168,7 @@ struct QueryField::Impl {
         std::copy(s.center.begin(),s.center.end(),surface.center);
         std::copy(s.size.begin(),s.size.end(),surface.size);
         surface.field=field.data;surface.period=s.period;surface.amplitude=s.rmsHeight();
+        surface.rain=s.rainField();
         surface.choppiness=fft::strength(variance,s.choppiness);surface.boundaryWidth=s.boundaryWidth;
         surface.resolution=s.resolution;surface.cascades=s.cascades;surface.ellipse=s.ellipse;
         surface.ocean.width=s.infinite?1.f:0.f;
@@ -181,7 +195,8 @@ struct QueryField::Impl {
             source.grid=wakes[i].update(s,source.wake,wakeHeights[i].data,stream);
         }
         check(cudaMemcpyAsync(input.data,probes,n*sizeof(Probe),cudaMemcpyHostToDevice,stream));
-        query<<<(n+127)/128,128,0,stream>>>(surface,rates,input.data,output.data,n,rest);
+        query<<<(n+127)/128,128,0,stream>>>(surface,rates,input.data,output.data,n,rest,
+                                           s.rainField(-rainStep),s.rainField(rainStep));
         check(cudaGetLastError());
         check(cudaMemcpyAsync(results,output.data,n*sizeof(Contact),cudaMemcpyDeviceToHost,stream));
         check(cudaStreamSynchronize(stream));

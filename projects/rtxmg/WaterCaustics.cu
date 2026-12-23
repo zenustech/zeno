@@ -70,6 +70,8 @@ __device__ __forceinline__ float4 opticalWave(const Surface& s,float2 q,float va
         }
         u*=CascadeRatio;v*=CascadeRatio;
     }
+    const auto rain=sampleRain(s,q.x,q.y,variance);
+    wave.height+=rain.height;wave.dx+=rain.dx;wave.dz+=rain.dz;
     float rim=1.f;
     applyBoundary(s,q.x,q.y,wave,chop?&d:nullptr,Reflect?&rim:nullptr);
     if constexpr(Reflect) {

@@ -7,6 +7,74 @@
 #include <algorithm>
 
 namespace zeno {
+struct MakePrecipitation : INode {
+    void apply() override {
+        auto bounded=[&](const char* name,float low,float high) {
+            const auto v=get_input2<float>(name);
+            if(!(v>=low && v<=high))throw std::runtime_error(std::string("Invalid precipitation ")+name);
+            return v;
+        };
+        const auto kind=get_input2<std::string>("type");
+        if(kind!="Rain" && kind!="Snow")throw std::runtime_error("Expected Rain or Snow");
+        const auto name=get_input2<std::string>("objectName");
+        if(name.empty())throw std::runtime_error("Precipitation requires a field name");
+        const auto wind=get_input2<vec2f>("wind");
+        if(!(std::abs(wind[0])<=20.f && std::abs(wind[1])<=20.f))
+            throw std::runtime_error("Invalid precipitation wind");
+        double time=bounded("time",-1.e8f,1.e8f);
+        if(get_input2<bool>("animate")) {
+            const auto* state=getGlobalState();
+            time+=double(state->frameid)*state->frame_time+state->frame_time_elapsed;
+        }
+        const float loop=bounded("loopDuration",0.f,1.e6f);
+        if(loop>0.f && loop<1.f)throw std::runtime_error("Precipitation loop must be at least one second");
+        nlohmann::json settings{
+            {"name",name},{"type",kind},{"time",time},{"loopDuration",loop},
+            {"rate",bounded("rate",0.f,100.f)},{"wind",{wind[0],wind[1]}},
+            {"visibility",bounded("visibility",0.f,4.f)},{"seed",get_input2<int>("seed")},
+            {"groundHeight",bounded("groundHeight",-1.e6f,1.e6f)}
+        };
+        if(kind=="Rain") {
+            settings["diameter"]=bounded("dropDiameter",1.f,5.f);
+            settings["shutter"]=bounded("shutter",1.f/16000.f,.05f);
+            settings["opticalDistance"]=bounded("opticalDistance",0.f,16.f);
+        } else {
+            settings["diameter"]=bounded("flakeDiameter",1.f,40.f);
+            settings["speed"]=bounded("fallSpeed",.1f,4.f);
+            settings["flutter"]=bounded("flutter",0.f,3.f);
+        }
+        auto field=std::make_shared<PrimitiveObject>();
+        field->userData().set2("ResourceType",std::string("Precipitation"));
+        field->userData().set2("ObjectName",name);
+        field->userData().set2("precipitationSettings",settings.dump());
+        set_output("precipitation",std::move(field));
+    }
+};
+ZENDEFNODE(MakePrecipitation,{
+    {{"string","objectName","Weather","Use a unique name for each independent field. Share this output across pools."},
+     {"enum Rain Snow","type","Rain"},
+     {"float","rate","24","Rain impacts per square metre per second or relative snowfall density, 0 to 100."},
+     {"float","visibility","1","Airborne opacity multiplier from 0 to 4. Zero leaves only rain ripples."},
+     {"vec2f","wind","0.54,0.43","Horizontal air velocity in world X and Z, metres per second."},
+     {"float","groundHeight","0","Reference elevation in metres outside connected water surfaces."},
+     {"group-line","Rain"},
+     {"float","dropDiameter","3.25","Nominal drop diameter in mm, 1 to 5."},
+     {"float","shutter","0.00625","Exposure in seconds. Try 0.00025 for a macro shot."},
+     {"float","opticalDistance","2","Distance in metres for environment reflection and refraction. Zero disables optics."},
+     {"group-line","Snow"},
+     {"float","flakeDiameter","9","Nominal diameter in mm, 1 to 40."},
+     {"float","fallSpeed","1.1","Mean descent in metres per second, 0.1 to 4."},
+     {"float","flutter","1","Sideways drift and tumbling, 0 to 3."},
+     {"group-line","Animation"},
+     {"bool","animate","1","Use the timeline clock."},
+     {"float","time","0","Seconds or timeline offset."},
+     {"float","loopDuration","25","Loop length in seconds. Zero runs continuously."},
+     {"int","seed","42","Random locations and sizes."}},
+    {"precipitation"},{},{"primitive"},
+});
+
+
+
 struct MakeWaterSurface : INode {
     void apply() override {
         const auto center=get_input2<vec3f>("center");
@@ -78,6 +146,13 @@ struct MakeWaterSurface : INode {
                 throw std::runtime_error(std::string("Water ")+name+" is out of range");
             return v;
         };
+        if(has_input("precipitation")) {
+            const auto field=get_input<PrimitiveObject>("precipitation");
+            const auto& data=field->userData();
+            if(data.get2<std::string>("ResourceType","")!="Precipitation")
+                throw std::runtime_error("Connect MakePrecipitation to the precipitation input");
+            settings["precipitation"]=nlohmann::json::parse(data.get2<std::string>("precipitationSettings"));
+        }
         const float salinity=parameter("salinity",35.f,0.f,40.f);
         const float persistence=parameter("foamPersistence",1.f,.1f,4.f);
         const float lifetime=parameter("bubbleLifetime",1.f,.1f,4.f);
@@ -152,6 +227,7 @@ ZENDEFNODE(MakeWaterSurface,{
      {"float","boundaryWidth","0.1","Fade displacement near the edge of a finite surface over this many metres."},
 
      {"group-line","Animation"},
+     {"prim","precipitation","","Optional shared MakePrecipitation field. Rain also generates surface impacts."},
      {"bool","animate","0","Add timeline time to the time offset."},
      {"float","time","0","Simulation time in seconds, or a time offset during playback."},
      {"float","loopDuration","0","Loop length in seconds. Zero uses continuous wave motion."},

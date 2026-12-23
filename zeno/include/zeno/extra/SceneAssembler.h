@@ -606,7 +606,7 @@ static std::shared_ptr <SceneObject> get_scene_tree_from_list2(std::shared_ptr <
             scene_tree->from_json(Json::parse(ud.get2<std::string>("json")),
                                   dynamic_cast<const PrimitiveObject*>(list_obj->arr[i].get()));
         }
-        else if (resource_type == "Mesh" || resource_type == "WaterSurface" || resource_type == "ClusterAsset" ||
+        else if (resource_type == "Mesh" || resource_type == "WaterSurface" || resource_type == "Precipitation" || resource_type == "ClusterAsset" ||
                  resource_type == "MegaGeometrySurface") {
             auto prim = std::static_pointer_cast<PrimitiveObject>(list_obj->arr[i]);
             // Prefixing a scene must not rename the source descriptor retained

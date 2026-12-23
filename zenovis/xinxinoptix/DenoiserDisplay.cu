@@ -4,9 +4,11 @@
 #include <cuda/helpers.h>
 #include <cuda/random.h>
 #include <sutil/vec_math.h>
+#include "WaterDevice.h"
 
 extern "C" __global__ void denoiserDisplay(const float3 *color, uchar4 *pixels, unsigned w, unsigned h,
-                                           float exposure, int aces, unsigned frameTime, unsigned sourceScale)
+                                           float exposure, int aces, unsigned frameTime, unsigned sourceScale,
+                                           const unsigned long long *rain, unsigned rainWidth, unsigned rainHeight)
 {
     const unsigned x = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned y = blockIdx.y * blockDim.y + threadIdx.y;
@@ -14,7 +16,15 @@ extern "C" __global__ void denoiserDisplay(const float3 *color, uchar4 *pixels, 
         return;
     const unsigned i = y * w + x;
     // OptiX's optional 2x output is sampled back to viewport resolution.
-    float3 c = color[(y * sourceScale) * (w * sourceScale) + x * sourceScale] * exposure;
+    float3 c = color[(y * sourceScale) * (w * sourceScale) + x * sourceScale];
+    // Keep streaks out of both denoiser history and the stationary ocean
+    // mean, which can reuse the linear display buffer across many frames.
+    if (rain) {
+        const unsigned index = rainWidth == w && rainHeight == h ? i :
+            (y * rainHeight / h) * rainWidth + x * rainWidth / w;
+        c = zeno_water_device::applyPrecipitation(c, rain[index]);
+    }
+    c *= exposure;
     if (aces)
         c = ACESFitted(c);
     const float2 uv = {x + .5f, y + .5f};

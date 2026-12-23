@@ -519,6 +519,16 @@ extern "C" __global__ void __raygen__rg()
 #endif
 
 #if !SHARC_UPDATE_PASS
+        // One ray owns the pixel. Cull before following reflection or
+        // refraction paths, so a drop never shows through a nearer object.
+        if(params.water.precipitation && i==launchSamples) {
+            auto& drop=params.water.precipitation[image_index];
+            if(drop!=~0ull) {
+                if(prd._tmax_<1.e16f && dot(ray_origin+ray_direction*prd._tmax_,cam.front)
+                        <denoiserFloat(unsigned(drop>>48)))
+                    drop=~0ull;
+            }
+        }
         if ( params.click_dirty && params.click_coord.x==idx.x && params.click_coord.y==idx.y )
         {
             float3 click_pos {0,0,0};
@@ -697,6 +707,10 @@ extern "C" __global__ void __raygen__rg()
 
     const auto tmp = 1.0f / launchSamples;
     auto& accum_color    = result; accum_color *= tmp;
+#if !DENOISE
+    if(params.water.precipitation)
+        accum_color=zeno_water_device::applyPrecipitation(accum_color,params.water.precipitation[image_index]);
+#endif
 #if __AOV__
     auto& accum_color_d  = aov[1]; accum_color_d *= tmp;
     auto& accum_color_s  = aov[2]; accum_color_s *= tmp;

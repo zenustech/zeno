@@ -68,7 +68,8 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
         const auto local=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,position):position;
         const float x=local.x+offset.x,z=local.z+offset.y;
         float shore=1.f;
-        auto wave=zeno_water_device::sample(s,x,z,d,&shore);
+        auto wave=zeno_water_device::sample(s,x,z,d,&shore,guide?guide->pixelVariance:0.f,
+                                            guide?&guide->variance:nullptr);
         if(foam && d) {
             const auto phase=make_float2((x-s.center[0])/s.period,(z-s.center[2])/s.period);
             *foam=zeno_water_device::foamMask(s,*d,phase,shore,wave);
@@ -97,6 +98,14 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
         zeno_water_device::wavePhase(origin.x,dir.x,t,s.center[0],s.period)+offset.x/s.period,
         zeno_water_device::wavePhase(origin.z,dir.z,t,s.center[2],s.period)+offset.y/s.period);
     auto wave=zeno_water_device::sampleWaves(s,phase.x,phase.y,guide,d);
+#ifndef ZENO_WATER_NO_RAIN
+    if(s.rain.density>0.f) {
+        const auto r=zeno_water_device::sampleRain(s,fmaf(dir.x,t,origin.x)+offset.x,fmaf(dir.z,t,origin.z)+offset.y,
+                                                    guide?guide->pixelVariance:0.f,guide?&guide->variance:nullptr);
+        wave.height+=r.height;wave.dx+=r.dx;wave.dz+=r.dz;
+        if(guide){guide->dx+=r.dx;guide->dz+=r.dz;}
+    }
+#endif
     if(foam && d)*foam=zeno_water_device::foamMask(s,*d,phase,1.f,wave,guide);
     if(s.wakeCount || hasShore(s) || (foam && *foam>0.f))
         zeno_water_device::addInteraction(s,fmaf(dir.x,t,origin.x)+offset.x,fmaf(dir.z,t,origin.z)+offset.y,wave,d,foam,guide,nullptr,bubbles);
@@ -158,7 +167,7 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float3
     const auto* s=surface();
     // U follows +X and V follows +Z on the undisplaced surface.
     zeno_water_device::SlopeFilter filtered{};
-    if(variance && s && isOcean(*s) && footprint>0.f)
+    if(variance && s && footprint>0.f && (isOcean(*s) || s->rain.density>0.f))
         filtered.pixelVariance=footprint*footprint/12.f;
     zeno_water_device::Horizontal d{};
     float2 rest[3];
@@ -166,8 +175,10 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float3
     auto wave=s?waves(*s,attrs.objPos,attrs.worldToObject,offset,lateral?&d:nullptr,
                        filtered.pixelVariance>0.f?&filtered:nullptr,&attrs.waterFoam,&attrs.waterBubbles):zeno_water_device::Sample{};
     if(filtered.pixelVariance>0.f) {
-        wave.dx=filtered.dx;wave.dz=filtered.dz;
-        if(lateral)d=filtered.horizontal;
+        if(isOcean(*s)) {
+            wave.dx=filtered.dx;wave.dz=filtered.dz;
+            if(lateral)d=filtered.horizontal;
+        }
         *variance=make_float3(filtered.variance,filtered.direction.x,filtered.direction.y);
         if(foamSlope)*foamSlope=filtered.foamSlope;
     }

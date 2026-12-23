@@ -125,6 +125,8 @@ struct WaveField {
             }
         }
         d.zx=d.xz;
+        const auto rain=sampleRain(s,q.x,q.y,variance);
+        wave.height+=rain.height;wave.dx+=rain.dx;wave.dz+=rain.dz;
         applyBoundary(s,q.x,q.y,wave,chop?&d:nullptr);
         if(hasShore(s) || s.wakeCount || s.flow.cells)
             addInteraction(s,q.x,q.y,wave,&d);
@@ -215,7 +217,7 @@ __device__ __forceinline__ float sunlight(const WaterOptics& opts,const MatInput
     if(dot(dir,key)<opts.cosAngle || ior<=1.f || roughness>=.5f)return 1.f;
     const auto* s=waterGeometry::surface();
     if(!s)return 1.f;
-    if((s->amplitude==0.f || !s->field) && !hasShore(*s) && !s->wakeCount && !s->flow.cells)return 1.f;
+    if((s->amplitude==0.f || !s->field) && !s->rain.density && !hasShore(*s) && !s->wakeCount && !s->flow.cells)return 1.f;
     auto from=::transformPoint(optixGetWorldRayOrigin(),attrs.worldToObject);
     auto light=::transformVector(dir,attrs.worldToObject);
     if(s->transformed) {

@@ -181,6 +181,16 @@ public:
     bool clusterUnloadPending = false;
     std::string clusterObjectName;
     std::vector<m3r4c> clusterPlacements;
+    std::map<std::string,zeno::water::Precipitation> weatherFields;
+    std::set<std::string> weatherUnloadPending;
+    zeno::water::PrecipitationRuntime precipitation;
+    void preloadPrecipitation(const std::string& key,const Json& json) {
+        auto field=zeno::water::readPrecipitation(json);
+        static std::mutex registration;
+        const std::lock_guard<std::mutex> lock(registration);
+        weatherFields[key]=std::move(field);
+        weatherUnloadPending.erase(key);
+    }
     std::map<std::string,zeno::water::Settings> waterSettings;
     std::map<std::string,std::string> waterMaterialNames;
     std::map<unsigned,zeno::water::CausticSource> waterProjections;
@@ -227,6 +237,9 @@ public:
     void finalizeWaterRegistration() {
         // Descriptor keys can change on a new graph frame while the named GPU
         // resource survives. Retire publications only after resolving all keys.
+        for(const auto& key:weatherUnloadPending)weatherFields.erase(key);
+        weatherUnloadPending.clear();
+        if(weatherFields.empty() && waterSettings.empty())precipitation.clear();
         for(const auto& key:waterUnloadPending){waterSettings.erase(key);waterMaterialNames.erase(key);waterObjectNames.erase(key);placementsDirty=true;}
         waterUnloadPending.clear();
         std::vector<std::string> removed;
@@ -1272,6 +1285,7 @@ public:
         const zeno::AlternativeAttributes &alternatives={});
 
     void unload_object(std::string const &key) {
+        if(weatherFields.count(key))weatherUnloadPending.insert(key);
         if(waterSettings.count(key))waterUnloadPending.insert(key);
         if(megaSurfaceSettings.count(key))megaSurfaceUnloadPending.insert(key);
         if(clusterAssetKey==key) {

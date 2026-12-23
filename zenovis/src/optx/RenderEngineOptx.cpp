@@ -397,6 +397,10 @@ struct GraphicsManager {
                     if(material.empty())material=ud.get2<std::string>("Material_0","");
                     defaultScene.preloadMegaSurface(key,Json::parse(ud.get2<std::string>("megaSurfaceSettings")),material,ud.get2<std::string>("ObjectName",key));return;
                 }
+                if(prim_in0->userData().get2<std::string>("ResourceType","")=="Precipitation") {
+                    defaultScene.preloadPrecipitation(key,Json::parse(prim_in0->userData().get2<std::string>("precipitationSettings")));
+                    return;
+                }
                 if(prim_in0->userData().get2<std::string>("ResourceType","")=="WaterSurface") {
                     const auto& ud=prim_in0->userData();
                     auto material=ud.get2<std::string>("mtlid","");
@@ -2371,9 +2375,10 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
             }
         }
         if(changes.mask&(1u<<SceneChanges::Water)) {
-            if(changes.counts[SceneChanges::Water]!=defaultScene.waterSettings.size())return false;
+            if(changes.counts[SceneChanges::Water]!=defaultScene.waterSettings.size()+defaultScene.weatherFields.size())return false;
             for(const auto& change:changes.changed)if(change.kind==SceneChanges::Water) {
                 const auto& ud=change.object->userData();
+                if(ud.get2<std::string>("ResourceType","")=="Precipitation")continue;
                 auto material=ud.get2<std::string>("mtlid","");
                 if(material.empty())material=ud.get2<std::string>("Material_0","");
                 const auto name=ud.get2<std::string>("ObjectName",GraphicsManager::stable_object_key(change.key));

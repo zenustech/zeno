@@ -1,7 +1,9 @@
 #pragma once
 #include "WaterSurface.h"
+#include <map>
 
 struct SurfaceMotionHit;
+struct CameraInfo;
 
 namespace zeno::water {
 struct CausticSource {
@@ -36,6 +38,7 @@ public:
     ~SceneRuntime();
     bool update(OptixDeviceContext context,uint32_t maxSbt,const std::vector<SceneSurface>& surfaces,View view,bool interactive);
     void rendered(cudaStream_t stream,bool auxiliary=false);
+    friend class PrecipitationRuntime;
     void resolveMotion(const SurfaceMotionInput&);
     bool hasChoppyOcean() const;
     void stabilizeOcean(const SurfaceMotionHit* hits,const float2* motion,const float4* raw,
@@ -45,5 +48,33 @@ public:
     zeno_water_device::SceneLaunch launch() const;
     const std::vector<PublishedSurface>& publications() const;
     Statistics statistics() const;
+};
+struct WeatherLight {
+    cudaTextureObject_t sky;
+    float4 rotation[3];
+    float strength;
+};
+struct RainReceiver {
+    const zeno_water_device::Surface* surface;
+    std::array<float,12> world;
+    float inverse[6]; // world XZ to surface XZ at its rest height
+};
+class PrecipitationRuntime {
+    unsigned long long* layer=nullptr;
+    unsigned char* flakes=nullptr;
+    size_t pixels=0;
+public:
+    PrecipitationRuntime()=default;
+    PrecipitationRuntime(const PrecipitationRuntime&)=delete;
+    PrecipitationRuntime& operator=(const PrecipitationRuntime&)=delete;
+    PrecipitationRuntime(PrecipitationRuntime&& b) noexcept { *this=std::move(b); }
+    PrecipitationRuntime& operator=(PrecipitationRuntime&& b) noexcept {
+        std::swap(layer,b.layer);std::swap(flakes,b.flakes);std::swap(pixels,b.pixels);
+        return *this;
+    }
+    ~PrecipitationRuntime();
+    unsigned long long* project(const SceneRuntime* water,const std::map<std::string,Precipitation>& standalone,
+                                const CameraInfo&,const WeatherLight&,unsigned width,unsigned height);
+    void clear();
 };
 } // namespace zeno::water

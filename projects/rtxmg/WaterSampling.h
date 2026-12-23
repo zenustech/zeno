@@ -30,6 +30,30 @@ __device__ __forceinline__ float3 transformNormal(const float* inverse,float3 n)
         inverse[1]*n.x+inverse[5]*n.y+inverse[9]*n.z,inverse[2]*n.x+inverse[6]*n.y+inverse[10]*n.z);
 }
 struct Sample { float height, dx, dz; };
+// Filter the small impact waves before they become subpixel. Transfer the
+// lost slope power to roughness even when the cell search is skipped.
+template<bool HeightOnly=false>
+__device__ __forceinline__ Sample sampleRain(const Surface& s,float x,float z,float variance=0.f,
+                                             float* unresolved=nullptr) {
+#ifndef ZENO_WATER_NO_RAIN
+    if(s.rain.density>0.f) {
+        const auto& field=s.rain;
+        const float u=field.x[0]*x+field.x[1]*z+field.x[2];
+        z=field.z[0]*x+field.z[1]*z+field.z[2];
+        x=u;
+        const float spacing=fmaxf(fabsf(x),fabsf(z))*1.192092896e-7f;
+        const float area=fmaxf(variance,spacing*spacing);
+        const float gain=__expf(-.5f*s.rain.waveNumber2*area);
+        if(unresolved)*unresolved+=s.rain.slopeVariance*(1.f-gain*gain);
+        if(gain>.001f) {
+            const auto r=rain::sample<HeightOnly>(s.rain,x,z);
+            return {gain*r.x,gain*(field.x[0]*r.y+field.z[0]*r.z),
+                           gain*(field.x[1]*r.y+field.z[1]*r.z)};
+        }
+    }
+#endif
+    return {};
+}
 // Lateral displacement and its Jacobian with respect to the rest plane.
 // The mixed derivatives agree until the shoreline envelope is applied.
 struct Horizontal {
@@ -190,8 +214,11 @@ __device__ __forceinline__ void applyBoundary(const Surface& s,float x,float z,S
     }
 }
 template<bool PositionOnly=false>
-__device__ __forceinline__ Sample sample(const Surface& s,float x,float z,Horizontal* lateral=nullptr,float* shore=nullptr) {
+__device__ __forceinline__ Sample sample(const Surface& s,float x,float z,Horizontal* lateral=nullptr,float* shore=nullptr,
+                                        float variance=0.f,float* unresolved=nullptr) {
     Sample out=sampleWaves<PositionOnly>(s,(x-s.center[0])/s.period,(z-s.center[2])/s.period,nullptr,lateral);
+    const auto r=sampleRain<PositionOnly>(s,x,z,variance,unresolved);
+    out.height+=r.height;out.dx+=r.dx;out.dz+=r.dz;
     applyBoundary(s,x,z,out,lateral,shore);
     return out;
 }

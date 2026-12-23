@@ -10,7 +10,7 @@ struct TessellationInput {
     float oceanFadeEnd, choppiness;
     struct WakeRegion { float4 bounds; float3 variance; };
     unsigned wakeCount;
-    WakeRegion wakes[zeno_water_device::MaxWakes+2]; // Optional surf and persistent wake regions.
+    WakeRegion wakes[zeno_water_device::MaxWakes+3]; // Rain, surf and persistent wake regions.
     float3 variance[zeno_water_device::MaxCascades]; // height, slope, curvature
     unsigned int ellipse,capacity,offset,hashOffset,hashSize;
     float objectToWorld[12];

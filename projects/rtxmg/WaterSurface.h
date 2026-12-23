@@ -52,6 +52,7 @@ public:
     void clearMotion();
     OptixTraversableHandle handle() const;
     zeno_water_device::Launch launch() const;
+    const Settings* activeSettings() const;
     Statistics statistics() const;
 };
 }

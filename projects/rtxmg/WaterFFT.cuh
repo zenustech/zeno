@@ -9,6 +9,7 @@ inline void validateField(const Settings& s) {
     for(float v:s.size)if(!std::isfinite(v)||v<=0)throw std::runtime_error("Water dimensions must be positive");
     for(float v:s.wind)if(!std::isfinite(v))throw std::runtime_error("Water wind direction must be finite");
     if(!std::isfinite(s.time)||!std::isfinite(s.loopDuration)||s.loopDuration<0||!std::isfinite(s.amplitude)||s.amplitude<0||s.amplitude>100||
+       !(s.rainRate>=0.f && s.rainRate<=100.f && s.rainDropSize>=1.f && s.rainDropSize<=5.f)||
        !std::isfinite(s.choppiness)||s.choppiness<0.f||s.choppiness>2.f||
        !std::isfinite(s.foamThreshold)||s.foamThreshold<0.f||s.foamThreshold>1.f||
        !std::isfinite(s.foamLifetime)||s.foamLifetime<0.f||

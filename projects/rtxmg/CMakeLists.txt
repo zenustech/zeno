@@ -128,7 +128,7 @@ if(TARGET zeno)
   target_link_libraries(zeno PRIVATE zeno_water_queries)
 endif()
 
-add_library(zeno_water_surface STATIC WaterSurface.cu WaterScene.cpp WaterReconstruction.cu WaterCaustics.cu)
+add_library(zeno_water_surface STATIC WaterSurface.cu WaterScene.cpp WaterReconstruction.cu WaterCaustics.cu WaterRain.cu)
 target_compile_features(zeno_water_surface PUBLIC cxx_std_17)
 target_include_directories(zeno_water_surface PRIVATE "${ZENO_CLUSTER_ROOT}/zenovis/xinxinoptix/SDK")
 set_target_properties(zeno_water_surface PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON

@@ -1,5 +1,6 @@
 #pragma once
 #include "WaterWake.h"
+#include "WaterRain.h"
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -92,6 +93,71 @@ struct WakeConditions {
     }
 };
 
+// A named world-space field is shared by all connected water surfaces.
+// Its phase, size distribution and wind are independent of the wave spectrum.
+struct Precipitation {
+    std::string name;
+    bool snow=false;
+    double time=0.;
+    float loopDuration=0.f,rate=0.f,diameter=3.25f,visibility=1.f,groundHeight=0.f;
+    float shutter=.00625f,opticalDistance=2.f,speed=1.1f,flutter=1.f;
+    unsigned seed=42;
+    std::array<float,2> wind{};
+    zeno_water_device::Rain rainField(double offset=0.) const {
+        using zeno_water_device::Rain;
+        if(snow || rate<=0.f)return {};
+        // Fit whole events to the animation loop. Keep the epoch separate
+        // from the sub-cycle phase, including for negative time offsets.
+        const double count=loopDuration>0.f?std::fmax(1.,std::round(double(loopDuration)/Rain::lifetime)):0.;
+        double t=time+offset;
+        if(count>0.) {
+            t=std::fmod(t,loopDuration);
+            if(t<0.)t+=loopDuration;
+        }
+        const double cycles=count>0.?t*count/loopDuration:t/Rain::lifetime;
+        const double epoch=std::floor(cycles);
+        const unsigned id=unsigned(int64_t(std::fmod(epoch,4294967296.)));
+        const float scale=diameter/3.f;
+        // Fits to integrals of |grad h|^2 and |grad h|^2 / h^2 (ratio
+        // of integrals) over impact area, age and the drop size distribution.
+        const float variance=2.17e-5f*rate*std::pow(scale,3.2f);
+        const float k2=47950.f*std::pow(scale,-.55f);
+        const auto advance=[count](unsigned i){return count>0. && double(i)+1.>=count?0u:i+1u;};
+        return {rate*Rain::cell*Rain::cell*Rain::lifetime,diameter,
+                float(cycles-epoch),variance,k2,seed,id,advance(id),advance(advance(id)),
+                count>0.?float(loopDuration/count):Rain::lifetime};
+    }
+};
+
+template<class Json>
+Precipitation readPrecipitation(const Json& j) {
+    Precipitation p;
+    p.name=j.at("name").template get<std::string>();
+    const auto type=j.at("type").template get<std::string>();
+    p.snow=type=="Snow";
+    p.time=j.value("time",0.);
+    p.seed=unsigned(j.value("seed",42));
+    p.loopDuration=j.value("loopDuration",0.f);
+    p.rate=j.value("rate",0.f);
+    p.wind=j.at("wind").template get<std::array<float,2>>();
+    p.diameter=j.value("diameter",3.25f);
+    p.visibility=j.value("visibility",1.f);
+    p.groundHeight=j.value("groundHeight",0.f);
+    p.shutter=j.value("shutter",.00625f);
+    p.opticalDistance=j.value("opticalDistance",2.f);
+    p.speed=j.value("speed",1.1f);
+    p.flutter=j.value("flutter",1.f);
+    if(p.name.empty() || (type!="Rain" && !p.snow) ||
+       !(std::abs(p.time)<1.e10 && p.loopDuration>=0.f && p.loopDuration<=1.e6f &&
+         p.rate>=0.f && p.rate<=100.f && p.visibility>=0.f && p.visibility<=4.f &&
+         std::abs(p.wind[0])<=20.f && std::abs(p.wind[1])<=20.f && std::abs(p.groundHeight)<=1.e6f &&
+         p.diameter>=1.f && p.diameter<=(p.snow?40.f:5.f) && p.shutter>=1.f/16000.f &&
+         p.shutter<=.05f && p.opticalDistance>=0.f && p.opticalDistance<=16.f &&
+         p.speed>=.1f && p.speed<=4.f && p.flutter>=0.f && p.flutter<=3.f))
+        throw std::runtime_error("Invalid precipitation field");
+    return p;
+}
+
 struct Settings {
     std::array<float,3> center{0,0,0};
     std::array<float,2> size{10,10}, wind{1,0};
@@ -109,7 +175,24 @@ struct Settings {
         for(const auto& w:wakes)total+=w.amplitude;
         return total;
     }
-    float extentScale() const { return rmsHeight()+wakeAmplitude()+(shore.file.empty()?0.f:shore.height); }
+    Precipitation weather;
+    float rainRate=0.f, rainDropSize=3.f;
+    // Eight times the extent scale bounds the short-lived central rebound.
+    float rainExtent() const { return rainRate>0.f?.0004f*rainDropSize:0.f; }
+    float extentScale() const { return rmsHeight()+wakeAmplitude()+rainExtent()+(shore.file.empty()?0.f:shore.height); }
+    zeno_water_device::Rain rainField(double offset=0.) const {
+        auto r=weather.rainField(offset);
+        if(r.density>0.f) {
+            // Map rest-plane coordinates to the same world XZ cells as the airborne drops.
+            for(int j=0;j<2;++j) {
+                const float* a=poolToWorld.data()+j*8;
+                auto row=[&](int i){return a[0]*objectToGeometry[i]+a[1]*objectToGeometry[4+i]+a[2]*objectToGeometry[8+i];};
+                auto w=j?r.z:r.x;
+                w[0]=row(0);w[1]=row(2);w[2]=row(1)*center[1]+row(3)+a[3];
+            }
+        }
+        return r;
+    }
     void wrapTime() {
         if(loopDuration>0.f) {
             time=std::fmod(time,loopDuration);
@@ -202,6 +285,13 @@ Settings readSettings(const Json& json) {
     s.wakeChop=json.value("wakeChop",0.f);
     if(!(s.wakeChop>=0.f && s.wakeChop<=2.f))throw std::runtime_error("Invalid wake chop");
     s.crestDepth=json.value("crestDepth",0.f);
+    if(json.contains("precipitation")) {
+        s.weather=readPrecipitation(json.at("precipitation"));
+        if(!s.weather.snow) {
+            s.rainRate=s.weather.rate;
+            s.rainDropSize=s.weather.diameter;
+        }
+    }
     if(!(s.crestDepth>=0.f && s.crestDepth<=10.f))throw std::runtime_error("Invalid water crest depth");
     s.localFlip=json.value("localFlip",false);
     if(!(s.bubbleScattering>=0.f && s.bubbleScattering<=4.f && s.splashScale>=0.f && s.splashScale<=4.f))

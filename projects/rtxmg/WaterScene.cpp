@@ -1,6 +1,7 @@
 #include "WaterScene.h"
 #include "WaterReconstruction.h"
 #include "ScenePlacements.h"
+#include "../../zenovis/xinxinoptix/RenderCamera.h"
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -9,18 +10,35 @@
 #include <stdexcept>
 
 namespace zeno::water {
+void projectWeather(const Precipitation&,const std::vector<RainReceiver>&,const CameraInfo&,const WeatherLight&,
+                    unsigned width,unsigned height,unsigned long long* layer,unsigned char*& flakes);
 void projectWaterLight(const zeno_water_device::Surface*,zeno_water_device::CausticMap,float,uint2*,
                        zeno_water_device::ReflectionField,ushort4*,float*,bool);
 namespace {
 void check(cudaError_t error){if(error)throw std::runtime_error(std::string("Water scene CUDA: ")+cudaGetErrorString(error));}
 using zeno_water_device::CausticMap;
 using zeno_water_device::ReflectionField;
+// Only nearby placements can contribute a visible falling drop. A distant
+// pool should retain the usual offscreen simulation pause.
+template<class Visit>
+void rainPlacements(const Settings& s,const std::array<float,3>& eye,Visit visit) {
+    if(s.rainRate<=0.f)return;
+    auto test=[&](const mega::Affine& placement) {
+        const auto world=mega::compose(placement,s.objectToGeometry);
+        const auto local=mega::point(mega::inverse(world),eye);
+        const float x=local[0]-s.center[0],z=local[2]-s.center[2];
+        if(!s.infinite && (std::abs(x)>s.size[0]*.5f+16.f || std::abs(z)>s.size[1]*.5f+16.f))return;
+        if(std::abs(local[1]-s.center[1])<24.f)visit(world);
+    };
+    if(s.instanceTransforms.empty())test(s.poolToWorld);
+    else for(const auto& placement:s.instanceTransforms)test(placement);
+}
 ReflectionField reflectionField(const SceneSurface& input,const View& view) {
     const auto& s=input.settings;
     const auto& o=input.caustics;
     if(!input.visible || !s.instanceTransforms.empty() || o.reflectStrength<=0.f ||
        o.reflectDistance<=0.f || o.reflectSpacing<=0.f || o.ior<=1.f || o.roughness>=.5f ||
-       (s.amplitude==0.f && s.shore.file.empty() && s.wakes.empty()))return {};
+       (s.amplitude==0.f && s.rainRate==0.f && s.shore.file.empty() && s.wakes.empty()))return {};
     const auto inv=mega::inverse(mega::compose(s.poolToWorld,s.objectToGeometry));
     ReflectionField f{};
     auto row=[&](int i){return float4{inv[4*i],inv[4*i+1],inv[4*i+2],inv[4*i+3]-s.center[i]};};
@@ -128,7 +146,7 @@ CausticMap projection(const SceneSurface& input,const View& view) {
     const auto& optics=input.caustics;
     const auto& s=input.settings;
     if(!input.visible || optics.fadeDepth<=0.f || optics.ior<=1.f || !s.instanceTransforms.empty() ||
-       (s.amplitude==0.f && s.shore.file.empty() && s.wakes.empty()))return {};
+       (s.amplitude==0.f && s.rainRate==0.f && s.shore.file.empty() && s.wakes.empty()))return {};
     const auto inv=mega::inverse(mega::compose(s.poolToWorld,s.objectToGeometry));
     auto rotate=[&](int i){return inv[i]*optics.sun.x+inv[i+1]*optics.sun.y+inv[i+2]*optics.sun.z;};
     float3 sun{rotate(0),rotate(4),rotate(8)};
@@ -157,6 +175,7 @@ CausticMap projection(const SceneSurface& input,const View& view) {
 }
 struct SceneRuntime::Impl {
     struct Source {
+        Precipitation weather;
         std::unique_ptr<Runtime> runtime;
         unsigned slot=0;
         bool visible=false;
@@ -272,6 +291,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
     for(const auto& input:surfaces) {
         auto inserted=p.sources.try_emplace(input.key);auto& source=inserted.first->second;
         if(inserted.second){source.slot=p.allocateSlot();source.version=++p.nextVersion;changed=true;}
+        source.weather=input.settings.weather;
         bool sourceChanged=source.visible!=input.visible,contentChanged=sourceChanged;source.visible=input.visible;
         if(input.visible) {
             if(!source.runtime)source.runtime=std::make_unique<Runtime>();
@@ -279,8 +299,11 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
             if(settings.infinite && settings.choppiness>0.f)p.choppyOceans|=1ull<<source.slot;
             if(settings.infinite && settings.stabilizeRR)p.stabilizedOceans|=1ull<<source.slot;
             settings.stabilizeRR=false; // Changing this setting never invalidates geometry.
-            source.runtime->update(context,maxSbt,{settings},view,interactive,
-                                   sourceChanged?Demand::Detail:hits.demand(source.slot));
+            auto demand=sourceChanged?Demand::Detail:hits.demand(source.slot);
+            // A horizon shot may see falling rain without hitting its pool.
+            if(demand==Demand::None && settings.weather.visibility>0.f)
+                rainPlacements(settings,view.eye,[&](const auto&){demand=Demand::Waves;});
+            source.runtime->update(context,maxSbt,{settings},view,interactive,demand);
             const auto s=source.runtime->statistics();sourceChanged|=source.nativeVersion!=s.revision;
             contentChanged|=source.nativeContentVersion!=s.contentRevision;
             source.nativeContentVersion=s.contentRevision;
@@ -390,6 +413,69 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
     total.submitMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();
     p.stats=total;return changed;
 }
+void PrecipitationRuntime::clear() {
+    if(layer)cudaFreeAsync(layer,0);
+    if(flakes)cudaFreeAsync(flakes,0);
+    layer=nullptr;flakes=nullptr;pixels=0;
+}
+PrecipitationRuntime::~PrecipitationRuntime(){clear();}
+unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
+        const std::map<std::string,Precipitation>& standalone,const CameraInfo& camera,const WeatherLight& lighting,
+        unsigned width,unsigned height) {
+    if(!water && standalone.empty() && !layer)return nullptr;
+    struct Field {Precipitation settings;std::vector<RainReceiver> receivers;};
+    std::map<std::string,Field> fields;
+    // Register one emitter even if its output also appears in the scene tree.
+    for(const auto& [key,value]:standalone)fields[value.name].settings=value;
+    if(water)for(const auto& [key,source]:water->impl->sources) {
+        const auto& f=source.weather;
+        if(!source.visible || f.name.empty() || !source.runtime || !source.runtime->handle())continue;
+        const auto* s=source.runtime->activeSettings();
+        if(!s)continue;
+        auto& field=fields[f.name];
+        if(field.receivers.empty())field.settings=f;
+        if(f.snow || f.visibility<=0.f || f.rate<=0.f)continue;
+        // A nearby published surface owns the impact clock. An offscreen
+        // pool with paused waves must never freeze the airborne field.
+        rainPlacements(*s,{camera.eye.x,camera.eye.y,camera.eye.z},[&](const mega::Affine& world) {
+            if(field.receivers.empty()) {
+                field.settings.time=s->weather.time;
+                field.settings.seed=s->weather.seed;
+                field.settings.loopDuration=s->weather.loopDuration;
+                field.settings.diameter=s->rainDropSize;
+                field.settings.rate=s->rainRate;
+            }
+            float det=world[0]*world[10]-world[2]*world[8];
+            if(std::abs(det)<1.e-12f)return;
+            const float x=world[3]+s->center[1]*world[1],z=world[11]+s->center[1]*world[9];
+            RainReceiver r{source.runtime->launch().surfaces,world,
+                {world[10]/det,-world[2]/det,(world[2]*z-world[10]*x)/det,
+                 -world[8]/det,world[0]/det,(world[8]*x-world[0]*z)/det}};
+            field.receivers.push_back(r);
+        });
+    }
+    bool active=false,snow=false;
+    for(const auto& [key,f]:fields) {
+        if(f.settings.rate<=0.f || f.settings.visibility<=0.f || !width || !height)continue;
+        if(!active) {
+            size_t n=size_t(width)*height;
+            if(pixels!=n) {
+                if(layer)check(cudaFreeAsync(layer,0));
+                layer=nullptr;pixels=0;
+                check(cudaMallocAsync(reinterpret_cast<void**>(&layer),n*sizeof(*layer),0));
+                pixels=n;
+            }
+            check(cudaMemsetAsync(layer,0xff,n*sizeof(*layer),0));
+            active=true;
+        }
+        snow|=f.settings.snow;
+        projectWeather(f.settings,f.receivers,camera,lighting,width,height,layer,flakes);
+    }
+    if(!active)clear();
+    else if(!snow && flakes){check(cudaFreeAsync(flakes,0));flakes=nullptr;}
+    return layer;
+}
+
 void SceneRuntime::rendered(cudaStream_t stream,bool auxiliary) {
     if(!auxiliary && impl->collecting) {
         check(cudaMemcpyAsync(impl->hostHits,impl->deviceHits,sizeof(Impl::HitMask),cudaMemcpyDeviceToHost,stream));
@@ -400,7 +486,7 @@ void SceneRuntime::rendered(cudaStream_t stream,bool auxiliary) {
     for(auto& [_,source]:impl->sources)if(source.visible && source.runtime)source.runtime->rendered(stream,auxiliary);
 }
 zeno_water_device::SceneLaunch SceneRuntime::launch() const {
-    return {impl->deviceDirectory,unsigned(impl->directory.size()),impl->collecting?impl->deviceHits:nullptr,impl->sunMask,impl->reflectionMask,nullptr};
+    return {impl->deviceDirectory,unsigned(impl->directory.size()),impl->collecting?impl->deviceHits:nullptr,impl->sunMask,impl->reflectionMask,nullptr,nullptr};
 }
 void SceneRuntime::resolveMotion(const SurfaceMotionInput& input) {
     std::array<Runtime*, zeno_water_device::MaxSceneSurfaces> sources;

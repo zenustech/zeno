@@ -356,6 +356,7 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@PathSamplingLaunch.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@PathSampling.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterWake.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterRain.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterDevice.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@MegaSurfaceDevice.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@MegaSurfaceSampling.h
