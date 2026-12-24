@@ -82,20 +82,21 @@ __global__ void prepareLenses(RainLaunch launch,RainWork* work) {
     if(pixels<=MeshRadius)return;
     const auto& f=batch.drops[unsigned(slot)];
     if(f.weight<=0.f)return;
-    const auto m=motion(2000.f*f.radius,f.seed,f.untilImpact,fminf(f.untilImpact,f.shutter));
+    const auto m=motion(2000.f*f.radius,f.seed,f.untilImpact,f.duration());
     // Different pixels along a streak see different parts of the oscillation.
     // Keep time resolution independent of the projected length of the streak.
     const auto& p=launch.projection;
-    const float z=.5f*dot(f.a+f.b,p.camera.front);
+    const auto mid=.5f*(f.start+f.end());
+    const float z=dot(mid,p.camera.front);
     const float resolved=f.radius/pixelFootprint(p,z);
     const float blend=rain::fade((resolved-MeshRadius)/10.f)*
-        rain::fade((f.opticalDistance-length(.5f*(f.a+f.b)))*4.f)*probeBlend(batch,pixels);
+        rain::fade((f.opticalDistance-length(mid))*4.f)*probeBlend(batch,pixels);
     if(blend<=0.f)return;
     const unsigned limit=k==0?512:(k==1?256:160);
     const unsigned offset=k==0?0:512*512+(k==1?0:256*256+(k-2)*160*160);
     const unsigned phases=m.phaseSpan<.10f?1u:min(12u,1u+unsigned(ceilf(m.phaseSpan*8.f)));
     const unsigned side=min(unsigned(sqrtf(float(limit*limit/phases))),unsigned(ceilf(pixels*4.5f)));
-    const auto center=normalize(f.a+f.b);
+    const auto center=normalize(mid);
     const auto x=normalize(cross(center,launch.projection.camera.up));
     tile={launch.atlas+offset,side,phases,pixels,blend,x,cross(center,x)};
 }

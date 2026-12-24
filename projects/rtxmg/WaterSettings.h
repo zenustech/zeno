@@ -162,7 +162,7 @@ Precipitation readPrecipitation(const Json& j) {
        !(std::abs(p.time)<1.e10 && p.loopDuration>=0.f && p.loopDuration<=1.e6f &&
          p.rate>=0.f && p.rate<=100.f && p.visibility>=0.f && p.visibility<=4.f &&
          std::abs(p.wind[0])<=20.f && std::abs(p.wind[1])<=20.f && std::abs(p.groundHeight)<=1.e6f &&
-         p.diameter>=1.f && p.diameter<=(p.snow?40.f:5.f) && p.shutter>=(p.snow?0.f:1.f/16000.f) &&
+         p.diameter>=1.f && p.diameter<=(p.snow?40.f:5.f) && p.shutter>=0.f &&
          p.shutter<=.05f && p.opticalDistance>=0.f && p.opticalDistance<=16.f &&
          p.speed>=.1f && p.speed<=4.f && p.flutter>=0.f && p.flutter<=3.f &&
          p.flakeDiversity>=0.f && p.flakeDiversity<=1.f && p.clumping>=0.f && p.clumping<=1.f &&

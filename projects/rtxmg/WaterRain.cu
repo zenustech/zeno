@@ -47,7 +47,7 @@ __device__ void streak(const Projection& p,float3 a,float3 b,float radius,float 
     const auto center=normalize(a+b);
     const auto side=cross(vel,center);
     const float3 across=dot(side,side)>1.e-18f?normalize(side):c.right;
-    const float fraction=__saturatef(motion.duration/shower.shutter);
+    const float fraction=motion.duration>=shower.shutter?1.f:motion.duration/shower.shutter;
     const float horizontal=center.x*center.x+center.z*center.z;
     const float az=atan2f(center.z,center.x);
     const float resolved=rain::fade((radius/pixel-.22f)*.68f);
@@ -222,28 +222,30 @@ __device__ float3 contact(const Projection& p,const Shower& shower,float x,float
 }
 
 template<bool Upcoming>
-__device__ bool drop(const Projection& p,const Shower& shower,int ix,int iz,unsigned lane,
-                     float3& a,float3& b,float& radius,float& weight,float& seed,float& untilImpact) {
+__device__ bool drop(const Projection& p,const Shower& shower,int ix,int iz,unsigned lane,Raindrop& f) {
     rain::Event e;
     if(!rain::event<Upcoming>(shower.rain,ix,iz,lane,e))return false;
     const float shutter=shower.optics.shutter;
     const float remaining=-e.age*shower.rain.cycleSeconds;
-    if(remaining<-.5f*shutter)return false;
+    const float t0=remaining+.5f*shutter;
+    if(t0<=0.f)return false;
     const float x=Rain::cell*(ix+e.x),z=Rain::cell*(iz+e.z);
     const float dx=x-p.camera.eye.x,dz=z-p.camera.eye.z;
     const float distance2=dx*dx+dz*dz;
     if(distance2>=256.f)return false;
     const float speed=9.65f-10.3f*__expf(-.6f*e.diameter);
-    const float t0=remaining+.5f*shutter,t1=fmaxf(remaining-.5f*shutter,0.f);
+    // An instantaneous exposure sees the entire drop until contact.
+    const float coverage=t0>=shutter?1.f:t0/shutter;
     const float w=e.weight*rain::fade((256.f-distance2)/156.f)*rain::fade((1.f+e.age)*5.f)*
-                  __saturatef((t0-t1)/shutter);
+                  coverage;
     // End the sweep at the displaced, published impact of this exact event.
     const float3 base=contact(p,shower,x,z)-p.camera.eye;
     const float drift=1.25f-.075f*e.diameter;
     const float3 velocity={-p.wind.x*drift,speed,-p.wind.y*drift};
-    untilImpact=t0;
-    seed=unit(__float_as_uint(e.x)^__float_as_uint(e.z));
-    a=base+t0*velocity;b=base+t1*velocity;radius=e.diameter*.0005f;weight=w;
+    const auto a=base+t0*velocity;
+    const float radius=e.diameter*.0005f;
+    f={a,velocity,radius,w,unit(__float_as_uint(e.x)^__float_as_uint(e.z)),t0,shutter,shower.optics.opticalDistance};
+    const auto b=f.end();
     const float za=dot(a,p.camera.front),zb=dot(b,p.camera.front);
     if(fminf(za,zb)<=.065f)return false;
     const auto start=dlssProject(p.camera,a,p.width,p.height),end=dlssProject(p.camera,b,p.width,p.height);
@@ -259,25 +261,26 @@ __device__ float3 fromLane(float3 a,int i) {
 }
 template<bool Upcoming>
 __device__ void renderDrops(const Projection& p,const Shower& shower,int ix,int iz,unsigned lane) {
-    float3 a{},b{};
-    float radius=0.f,weight=0.f,seed=0.f,untilImpact=0.f;
-    const bool visible=drop<Upcoming>(p,shower,ix,iz,lane,a,b,radius,weight,seed,untilImpact);
+    Raindrop f{};
+    const bool visible=drop<Upcoming>(p,shower,ix,iz,lane,f);
     bool inlineWork=visible;
     if(visible) {
         auto& batch=*shower.batch;
         const auto i=atomicAdd(&batch.counts.count,1u);
         if(i<RainBatch::capacity) {
-            batch.drops[i]={a,b,radius,weight*p.strength,seed,untilImpact,shower.optics.shutter,shower.optics.opticalDistance};
+            f.weight*=p.strength;
+            batch.drops[i]=f;
             inlineWork=false;
             const auto& c=p.camera;
             // Schedule by screen area. Defocus reduces detail, but the
             // coverage of a nearby drop can still span the whole frame.
-            const float pixel=rain_optics::pixelSize(p,.5f*dot(a+b,c.front));
-            if(radius>.65f*pixel) {
+            const auto mid=.5f*(f.start+f.end());
+            const float pixel=rain_optics::pixelSize(p,dot(mid,c.front));
+            if(f.radius>.65f*pixel) {
                 batch.nearby[atomicAdd(&batch.counts.nearCount,1u)]=i;
-                if(radius>8.f*pixel && length(.5f*(a+b))<shower.optics.opticalDistance) {
+                if(f.radius>8.f*pixel && length(mid)<shower.optics.opticalDistance) {
                     // Insert by projected radius, independent of which warp arrives first.
-                    auto v=(static_cast<unsigned long long>(__float_as_uint(radius/pixel))<<32)|i;
+                    auto v=(static_cast<unsigned long long>(__float_as_uint(f.radius/pixel))<<32)|i;
                     for(auto& slot:batch.counts.largest) {
                         const auto previous=atomicMax(&slot,v);
                         if(!previous)break;
@@ -290,10 +293,10 @@ __device__ void renderDrops(const Projection& p,const Shower& shower,int ix,int 
     // A burst beyond the bounded lighting queue still gets sky illumination.
     for(unsigned mask=__ballot_sync(~0u,inlineWork);mask;mask&=mask-1) {
         const int i=__ffs(mask)-1;
-        const float r=__shfl_sync(~0u,radius,i);
-        const float id=__shfl_sync(~0u,seed,i),remaining=__shfl_sync(~0u,untilImpact,i);
+        const float r=__shfl_sync(~0u,f.radius,i);
+        const float id=__shfl_sync(~0u,f.seed,i),remaining=__shfl_sync(~0u,f.untilImpact,i);
         const auto motion=rain_optics::motion(2000.f*r,id,remaining,fminf(remaining,shower.optics.shutter));
-        streak(p,fromLane(a,i),fromLane(b,i),r,__shfl_sync(~0u,weight,i),id,motion,shower.optics,
+        streak(p,fromLane(f.start,i),fromLane(f.end(),i),r,__shfl_sync(~0u,f.weight,i),id,motion,shower.optics,
                (threadIdx.y*blockDim.x+threadIdx.x)&31,32);
     }
 }
@@ -302,7 +305,7 @@ __global__ void projectRain(Projection p,Shower shower) {
     const int iz=__float2int_rd(p.camera.eye.z/Rain::cell)+int(blockIdx.y*blockDim.y+threadIdx.y)-Radius;
     for(unsigned lane=0;lane<shower.rain.density;++lane) {
         renderDrops<true>(p,shower,ix,iz,lane);
-        renderDrops<false>(p,shower,ix,iz,lane);
+        if(shower.optics.shutter>0.f)renderDrops<false>(p,shower,ix,iz,lane);
     }
 }
 
@@ -322,7 +325,7 @@ __global__ void illuminate(Projection p,const RainWorkspace* w) {
         const unsigned i=Near?batch.nearby[index]:index;
         const auto& f=batch.drops[i];
         if(f.weight<=0.f)continue;
-        const float pixel=rain_optics::pixelSize(p,.5f*dot(f.a+f.b,p.camera.front));
+        const float pixel=rain_optics::pixelSize(p,.5f*dot(f.start+f.end(),p.camera.front));
         if(!Near && f.radius>.65f*pixel)continue;
         // The largest drops are handled separately. A close lens may
         // cover more pixels than all the other nearby drops together.
@@ -336,11 +339,11 @@ __global__ void illuminate(Projection p,const RainWorkspace* w) {
         if(large)continue;
         const auto& lighting=batch.lighting[i];
         const auto shower=rain_optics::exposureFor(*w,f,lighting);
-        const auto motion=rain_optics::motion(2000.f*f.radius,f.seed,f.untilImpact,fminf(f.untilImpact,f.shutter));
+        const auto motion=rain_optics::motion(2000.f*f.radius,f.seed,f.untilImpact,f.duration());
         const unsigned first=(Near?32*(warp/count):0)+(threadIdx.x&31);
         const unsigned lanes=Near?32*(1+(warps-1-warp%count)/count):32;
         const auto energy=lighting.lamps[0].energy;
-        streak(p,f.a,f.b,f.radius,f.weight,f.seed,motion,shower,first,lanes,
+        streak(p,f.start,f.end(),f.radius,f.weight,f.seed,motion,shower,first,lanes,
                dot(energy,energy)>0.f?&lighting:nullptr);
     }
 }
@@ -381,7 +384,7 @@ struct MovingLens {
         const float2 delta=-scale*make_float2(dot(tile.x,vp),dot(tile.y,vp));
         // Integrate in atlas texels, including the bright rim of small lenses.
         const float distance=length(delta);
-        const int count=clamp(int(ceilf((end-begin)*distance)),2,96);
+        const int count=drop.shutter==0.f?1:clamp(int(ceilf((end-begin)*distance)),2,96);
         // Alternate cross-track subpixel positions to integrate the thin
         // rim of a moving lens without adding a second set of atlas reads.
         const float width=rain::fade((count-3.f)/8.f)*tile.side/(2.f*MaxExtent*tile.pixels);
@@ -405,7 +408,7 @@ struct MovingLens {
             }
             const float w=rain_optics::shutterMean(t*fraction,step*fraction);
             sum+=value*w;
-            depth+=w*(value.w*dot(lerp(drop.a,drop.b,t),ray)+(z-2.f*value.w)*drop.radius);
+            depth+=w*(value.w*dot(lerp(drop.start,drop.end(),t),ray)+(z-2.f*value.w)*drop.radius);
         }
         if(sum.w==0.f)return {};
         return {make_float3(sum)/sum.w,depth*dot(ray,front)/sum.w,gain*sum.w*step};
@@ -422,16 +425,16 @@ __global__ void exposeLenses(Projection p,const RainWorkspace* w,const rain_opti
     if(f.weight<=0.f)return;
     const auto& lighting=w->batch.lighting[i];
     const auto e=rain_optics::lensExposure(*w,f,lighting,k,__uint_as_float(unsigned(slot>>32)));
-    const auto m=rain_optics::motion(2000.f*f.radius,f.seed,f.untilImpact,fminf(f.untilImpact,f.shutter));
+    const auto m=rain_optics::motion(2000.f*f.radius,f.seed,f.untilImpact,f.duration());
     const auto energy=lighting.lamps[0].energy;
     const auto* local=dot(energy,energy)>0.f?&lighting:nullptr;
     const unsigned first=blockIdx.x*blockDim.x+threadIdx.x,lanes=gridDim.x*blockDim.x;
     if(work && work->tiles[k].blend>0.f) {
         const auto& tile=work->tiles[k];
         const MovingLens lens{tile,f,tile.blend,p.camera.front};
-        streak(p,f.a,f.b,f.radius,f.weight,f.seed,m,e,first,lanes,local,&lens);
+        streak(p,f.start,f.end(),f.radius,f.weight,f.seed,m,e,first,lanes,local,&lens);
     } else {
-        streak(p,f.a,f.b,f.radius,f.weight,f.seed,m,e,first,lanes,local);
+        streak(p,f.start,f.end(),f.radius,f.weight,f.seed,m,e,first,lanes,local);
     }
 }
 

@@ -118,14 +118,13 @@ __device__ __noinline__ void run(){
         if(!entry)return;
         const auto& f=batch.drops[unsigned(entry)];
         const unsigned texel=(i-RainBatch::capacity)%RainBatch::texels;
-        batch.maps[k][texel]=params.handle?scene(.5f*(f.a+f.b),texel):make_float4(0.f);
+        batch.maps[k][texel]=params.handle?scene(.5f*(f.start+f.end()),texel):make_float4(0.f);
         return;
     }
     if(i>=batch.counts.count)return;
     auto& drop=batch.drops[i];
-    const float3 pos=.5f*(drop.a+drop.b);
-    const float3 v=drop.a-drop.b;
-    if(dot(v,v)>0.f&&sheltered(pos,normalize(v))){drop.weight=0.f;return;}
+    const float3 pos=.5f*(drop.start+drop.end());
+    if(sheltered(pos,normalize(drop.upstream))){drop.weight=0.f;return;}
     RainLighting lit{};
     lit.keyVisibility=make_float3(1.f);
     // The sky key is specified in texture space. The distant light is

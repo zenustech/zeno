@@ -32,7 +32,7 @@ struct MakePrecipitation : INode {
             {"name",name},{"type",kind},{"time",time},{"loopDuration",loop},
             {"rate",bounded("rate",0.f,100.f)},{"wind",{wind[0],wind[1]}},
             {"visibility",bounded("visibility",0.f,4.f)},{"seed",get_input2<int>("seed")},
-            {"shutter",bounded("shutter",kind=="Snow"?0.f:1.f/16000.f,.05f)},
+            {"shutter",bounded("shutter",0.f,.05f)},
             {"groundHeight",bounded("groundHeight",-1.e6f,1.e6f)}
         };
         if(kind=="Rain") {
@@ -63,7 +63,7 @@ ZENDEFNODE(MakePrecipitation,{
      {"float","visibility","1","Airborne opacity multiplier from 0 to 4. Zero leaves only rain ripples."},
      {"vec2f","wind","0.54,0.43","Horizontal air velocity in world X and Z, metres per second."},
      {"float","groundHeight","0","Reference elevation in metres outside connected water surfaces."},
-     {"float","shutter","0.00625","Exposure in seconds, up to 0.05. Use 0 for sharp snow or 0.00025 for macro shots."},
+     {"float","shutter","0.00625","Exposure in seconds, up to 0.05. Set to 0 to disable motion blur for rain or snow."},
      {"group-line","Rain"},
      {"float","dropDiameter","3.25","Nominal drop diameter in mm, 1 to 5."},
      {"float","opticalDistance","2","Distance in metres for environment reflection and refraction. Zero disables optics."},

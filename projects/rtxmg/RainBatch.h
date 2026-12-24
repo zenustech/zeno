@@ -2,8 +2,16 @@
 
 namespace zeno_water_device {
 struct Raindrop {
-    float3 a,b; // camera-relative endpoints of the exposure
+    // Keep the upstream velocity for shelter rays even at zero exposure.
+    float3 start,upstream;
     float radius,weight,seed,untilImpact,shutter,opticalDistance;
+#if defined(__CUDACC__)
+    __device__ float duration() const {return fminf(untilImpact,shutter);}
+    __device__ float3 end() const {
+        const float t=duration();
+        return {start.x-t*upstream.x,start.y-t*upstream.y,start.z-t*upstream.z};
+    }
+#endif
 };
 struct RainLamp {
     float3 direction,energy;

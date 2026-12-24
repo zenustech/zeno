@@ -122,7 +122,7 @@ struct DropLens {
         const float u=(j%tile.side+.5f)*texel-MaxExtent;
         const float v=((j/tile.side)%tile.side+.5f)*texel-MaxExtent;
         const float3 offset=u*tile.x+v*tile.y;
-        const auto center=lerp(f.a,f.b,t);
+        const auto center=lerp(f.start,f.end(),t);
         const float3 ray=normalize(center+offset*f.radius);
         const auto origin=frame.local(offset*scale-2.f*ray);
         float3 normal;
@@ -155,7 +155,7 @@ extern "C" __global__ void __raygen__rain() {
             const auto& f=w.batch.drops[i];
             const auto& lighting=w.batch.lighting[i];
             const auto e=lensExposure(w,f,lighting,k,tile.pixels);
-            const auto m=motion(2000.f*f.radius,f.seed,f.untilImpact,fminf(f.untilImpact,f.shutter));
+            const auto m=motion(2000.f*f.radius,f.seed,f.untilImpact,f.duration());
             const DropLens lens{e.light,lighting,f,m,tile.pixels};
             for(;j<count;j+=optixGetLaunchDimensions().x)lens.draw(tile,j);
         }

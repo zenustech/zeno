@@ -321,7 +321,7 @@ __device__ float3 radiance(const Light& light,const Body& body,const Footprint& 
     const float sigma=.021f*rain::fade(sweep*.4f)+.45f*rsqrtf(pixels*pixels+.64f);
     float3 sky=make_float3(0.f);
     float glint=0.f,weight=0.f;
-    const int samples=broad>.3f && pixels>4.f?10:6;
+    const int samples=motion.duration==0.f?1:(broad>.3f && pixels>4.f?10:6);
     const float span=(leave-enter)*fraction/samples;
     #pragma unroll 1
     for(int i=0;i<samples;++i) {
