@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include "WaterSampling.h"
 #include "../../zenovis/xinxinoptix/RenderCamera.h"
+#include <cstddef>
 #include <cstring>
 #include <stdexcept>
 #include "SnowIce.cuh"
@@ -489,7 +490,7 @@ void projectWeather(const Precipitation& f,const std::vector<WeatherReceiver>& r
             check(cudaGetLastError());
         }
         auto* close=reinterpret_cast<CloseSnow*>(flakes+FlakeStride*Variants);
-        check(cudaMemsetAsync(&close->count,0,sizeof(close->count)));
+        check(cudaMemsetAsync(close,0,offsetof(CloseSnow,flakes)));
         const IceLight ice{lighting,sky};
         // Only a macro shot can resolve side walls. Reject fields whose
         // largest possible flake at the near cutoff is still too small.

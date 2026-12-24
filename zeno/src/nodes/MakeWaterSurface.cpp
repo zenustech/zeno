@@ -32,16 +32,21 @@ struct MakePrecipitation : INode {
             {"name",name},{"type",kind},{"time",time},{"loopDuration",loop},
             {"rate",bounded("rate",0.f,100.f)},{"wind",{wind[0],wind[1]}},
             {"visibility",bounded("visibility",0.f,4.f)},{"seed",get_input2<int>("seed")},
+            {"shutter",bounded("shutter",kind=="Snow"?0.f:1.f/16000.f,.05f)},
             {"groundHeight",bounded("groundHeight",-1.e6f,1.e6f)}
         };
         if(kind=="Rain") {
             settings["diameter"]=bounded("dropDiameter",1.f,5.f);
-            settings["shutter"]=bounded("shutter",1.f/16000.f,.05f);
             settings["opticalDistance"]=bounded("opticalDistance",0.f,16.f);
         } else {
             settings["diameter"]=bounded("flakeDiameter",1.f,40.f);
+            settings["flakeDiversity"]=bounded("flakeDiversity",0.f,1.f);
             settings["speed"]=bounded("fallSpeed",.1f,4.f);
             settings["flutter"]=bounded("flutter",0.f,3.f);
+            settings["clumping"]=bounded("clumping",0.f,1.f);
+            const int limit=get_input2<int>("clumpMaxSize");
+            if(limit<1 || limit>7)throw std::runtime_error("Snow clumpMaxSize must be between 1 and 7");
+            settings["clumpMaxSize"]=limit;
             settings["meltTime"]=bounded("meltTime",0.f,4.f);
         }
         auto field=std::make_shared<PrimitiveObject>();
@@ -58,14 +63,17 @@ ZENDEFNODE(MakePrecipitation,{
      {"float","visibility","1","Airborne opacity multiplier from 0 to 4. Zero leaves only rain ripples."},
      {"vec2f","wind","0.54,0.43","Horizontal air velocity in world X and Z, metres per second."},
      {"float","groundHeight","0","Reference elevation in metres outside connected water surfaces."},
+     {"float","shutter","0.00625","Exposure in seconds, up to 0.05. Use 0 for sharp snow or 0.00025 for macro shots."},
      {"group-line","Rain"},
      {"float","dropDiameter","3.25","Nominal drop diameter in mm, 1 to 5."},
-     {"float","shutter","0.00625","Exposure in seconds. Try 0.00025 for a macro shot."},
      {"float","opticalDistance","2","Distance in metres for environment reflection and refraction. Zero disables optics."},
      {"group-line","Snow"},
      {"float","flakeDiameter","9","Nominal diameter in mm, 1 to 40."},
+     {"float","flakeDiversity","1","Flake shape variety from 0 (one shape chosen by seed) to 1 (all 48 shapes)."},
      {"float","fallSpeed","1.1","Mean descent in metres per second, 0.1 to 4."},
      {"float","flutter","1","Sideways drift and tumbling, 0 to 3."},
+     {"float","clumping","0.68","Chance that a flake forms a clump, from 0 (never) to 1 (always) when clumpMaxSize is at least 2."},
+     {"int","clumpMaxSize","6","Maximum flakes per clump, including the first (1 to 7). Set 1 to disable clumping. Sizes vary randomly from 2 to the limit."},
      {"float","meltTime","1.25","Seconds for landed flakes to melt on connected water, 0 to 4. Zero disables settling."},
      {"group-line","Animation"},
      {"bool","animate","1","Use the timeline clock."},

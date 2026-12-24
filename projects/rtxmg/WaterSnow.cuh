@@ -162,51 +162,41 @@ __global__ void snowFill(float4* map,float limit) {
     if(!threadIdx.x)map[LensWidth*LensHeight]=make_float4(sum/weight,0.f);
 }
 struct Snow {
-    float size,flutter,time,fall,melt;
+    float size,flutter,time,fall,melt,shutter,clumping;
     float2 drift;
-    unsigned seed;
+    unsigned seed,shapeCount,clumpMaxSize;
     IceLight lighting;
     const unsigned char* atlas;
 };
-__device__ float cross2(float2 a,float2 b) {return a.x*b.y-a.y*b.x;}
-__device__ void flakeTriangle(const Projection& p,const unsigned char* image,float size,
-                              float3 a,float3 b,float3 c,bool upper,unsigned light,float weight,
-                              const IceLight& lighting,const IceFrame& frame,
-                              int lane,int step,int row,int rows) {
-    const auto x=dlssProject(p.camera,a,p.width,p.height);
-    const auto y=dlssProject(p.camera,b,p.width,p.height);
-    const auto z=dlssProject(p.camera,c,p.width,p.height);
-    const auto e=y-x,f=z-x;
-    const float det=cross2(e,f);
-    if(fabsf(det)<.0001f)return;
-    const int i0=max(0,int(floorf(fminf(x.x,fminf(y.x,z.x)))));
-    const int i1=min(int(p.width)-1,int(floorf(fmaxf(x.x,fmaxf(y.x,z.x)))));
-    const int j0=max(0,int(floorf(fminf(x.y,fminf(y.y,z.y)))));
-    const int j1=min(int(p.height)-1,int(floorf(fmaxf(x.y,fmaxf(y.y,z.y)))));
-    const float za=1.f/dot(a,p.camera.front),zb=1.f/dot(b,p.camera.front),zc=1.f/dot(c,p.camera.front);
-    for(int j=j0+row;j<=j1;j+=rows)for(int i=i0+lane;i<=i1;i+=step) {
-        const float2 delta=make_float2(i+.5f,j+.5f)-x;
-        const float v=cross2(delta,f)/det,w=cross2(e,delta)/det,u=1.f-v-w;
-        if(fminf(u,fminf(v,w))<0.f)continue;
-        const float depth=1.f/(u*za+v*zb+w*zc);
-        float2 uv=make_float2(v*zb,w*zc)*depth;
-        if(upper)uv=make_float2(1.f)-uv;
-        float alpha=alphaSnow(image,uv,size);
-        if(alpha<=0.f)continue;
-        if(lighting.active()) {
-            unsigned rgb=light;
-            if(size>=8.f) {
-                const auto ice=crystalDetail(image,uv,size);
-                IceExit exit{};
-                if(size>65.f)exit=sheetExit(frame,ice,image,uv,size,lighting.source.key);
-                rgb=shadeIce(lighting,frame,ice,size,alpha,exit);
-            }
-            publish(p,i,j,depth,LitDrop,rgb,weight*alpha);
-        } else {
-            publish(p,i,j,depth,Snowflake,light,weight*alpha);
-        }
-    }
+// Interleave the six crystal families starting at a seed-selected variant.
+// Keep any shape already in the selection and redistribute only the others.
+__device__ unsigned snowShape(const Snow& snow,unsigned key) {
+    const unsigned original=key%Variants;
+    if(snow.shapeCount==Variants)return original;
+    constexpr unsigned families=unsigned(Crystal::Count);
+    const unsigned first=snow.seed%Variants;
+    const unsigned offset=(original+Variants-first)%Variants;
+    const unsigned rank=(offset%FlakesPerFamily)*families+offset/FlakesPerFamily;
+    if(rank<snow.shapeCount)return original;
+    const unsigned k=__umulhi(key,snow.shapeCount);
+    return (first+(k%families)*FlakesPerFamily+k/families)%Variants;
 }
+// One companion per arm at most. The parent counts toward the size limit.
+__device__ unsigned snowCompanions(const Snow& snow,unsigned seed) {
+    if(snow.clumpMaxSize<=1 || unit(seed+11)>=snow.clumping)return 0;
+    return 1u+unsigned(unit(seed+12)*(snow.clumpMaxSize-1));
+}
+// Intersect the exposure interval with one axis of a moving crystal.
+__device__ void clipExposure(float uv,float delta,float& begin,float& end) {
+    if(fabsf(delta)<1.e-8f) {
+        if(uv<0.f || uv>1.f)end=begin;
+        return;
+    }
+    const float a=-uv/delta,b=(1.f-uv)/delta;
+    begin=fmaxf(begin,fminf(a,b));
+    end=fminf(end,fmaxf(a,b));
+}
+
 __device__ float2 snowDrift(float phase,float flutter) {
     return flutter*make_float2(.105f*sinf(phase)+.023f*sinf(2.f*phase),
                                .088f*cosf(phase)+.024f*sinf(3.f*phase));
@@ -268,12 +258,15 @@ __device__ bool settle(const Projection& p,const Receivers& water,const Snow& sn
 
 constexpr float SnowCell=.5f;
 constexpr int SnowRadius=36;
-__device__ Flake projectFlake(const Projection& p,const Snow& snow,float lanes,const Receivers& water) {
+__device__ Flake projectFlake(const Projection& p,const Snow& snow,float lanes,const Receivers& water,
+                              unsigned& seed,float& airborne,unsigned& companions) {
     const CameraInfo& c=p.camera;
     const int ix=int(blockIdx.x*blockDim.x+threadIdx.x)-SnowRadius+int(floorf((c.eye.x-snow.drift.x)/SnowCell));
     const int iz=int(blockIdx.y*blockDim.y+threadIdx.y)-SnowRadius+int(floorf((c.eye.z-snow.drift.y)/SnowCell));
     const unsigned id=rain::hash(unsigned(ix)*0x27d4eb2du^unsigned(iz)*0x9e3779b9u^
                                  blockIdx.z*0x85ebca6bu^snow.seed);
+    seed=id;
+    airborne=1.f;
     if(unit(id+1)>=lanes-blockIdx.z)return {};
     const float speed=snow.fall*(.76f+.48f*unit(id+2));
     // Recycle well above and below the camera, with a fade at both ends.
@@ -300,7 +293,17 @@ __device__ Flake projectFlake(const Projection& p,const Snow& snow,float lanes,c
     const float size=diameter/pixel;
     const float radius=.5f*sqrtf(diameter*diameter+2.56f*pixel*pixel);
     const auto point=dlssProject(c,center,p.width,p.height);
-    const float pad=2.f*radius/pixel;
+    // Differentiate snowDrift at mid-exposure. Stop on contact, before
+    // moving the landed crystal along with its receiving surface.
+    const auto velocity=p.wind+(tau*hz*flutter)*make_float2(
+        .105f*cosf(phase)+.046f*cosf(2.f*phase),-.088f*sinf(phase)+.072f*cosf(3.f*phase));
+    const float exposure=onWater?fminf(snow.shutter,fmaxf(0.f,-2.f*landing.age)):snow.shutter;
+    float3 travel=make_float3(velocity.x,-speed,velocity.y)*exposure;
+    // Keep both endpoints in front of the projection plane at extreme winds.
+    const float dz=fabsf(dot(c.front,travel));
+    if(dz>.8f*z)travel*=.8f*z/dz;
+    companions=snowCompanions(snow,id);
+    const float pad=((companions?3.f:2.f)*radius+length(travel))/pixel;
     if(point.x < -pad || point.x>p.width+pad || point.y < -pad || point.y>p.height+pad)return {};
     float spin=tau*unit(id+9)+flutter*(.68f*sinf(phase)+.22f*cosf(2.f*phase));
     // A falling plate tumbles about an axis in the horizontal plane.
@@ -313,18 +316,20 @@ __device__ Flake projectFlake(const Projection& p,const Snow& snow,float lanes,c
         const auto bend=(make_float3(0,1,0)+front)/(1.f+front.y);
         right-=bend*front.x;
         up+=bend*front.z;
-        tilt*=1.f-flat;
+        airborne=1.f-flat;
+        tilt*=airborne;
     }
     const float3 axis=right*cosf(spin)+up*sinf(spin);
     const float3 other=up*cosf(spin)-right*sinf(spin);
     float3 u=radius*axis,v=radius*(other*cosf(tilt)+front*sinf(tilt));
     // Unresolved flakes use a round, filtered footprint. Turn the plane
     // towards the viewer without changing the resolved frame.
-    if(size<6.f) {
+    const float facingSize=companions?6.f+12.f*airborne:6.f;
+    if(size<facingSize) {
         const float3 sight=normalize(-center);
         const float3 n=normalize(cross(u,v));
         const float3 target=dot(n,sight)<0.f?-sight:sight;
-        const float3 face=normalize(lerp(n,target,rain::fade((6.f-size)*.25f)));
+        const float3 face=normalize(lerp(n,target,rain::fade((facingSize-size)/(facingSize-2.f))));
         const float3 bend=(n+face)/(1.f+dot(n,face));
         u-=bend*dot(u,face);
         v-=bend*dot(v,face);
@@ -333,12 +338,53 @@ __device__ Flake projectFlake(const Projection& p,const Snow& snow,float lanes,c
         rain::fade((.5f-fabsf(y)/period)*8.f)*visibility*
         (size*size/(size*size+2.56f));
     if(weight<.002f)return {};
-    return {center,u,v,size,weight,id%Variants,unsigned(185.f+67.f*cosf(tilt))};
+    return {center,u,v,travel,size,weight,snowShape(snow,id),unsigned(185.f+67.f*cosf(tilt))};
 }
+
+// Grow a stable aggregate in the primary crystal's local frame. Attach
+// smaller crystals to separate arms, with different habits and inclinations.
+// The contact point on each arm survives tumbling and flattening on water.
+__device__ Flake attachedCrystal(const Snow& snow,const Flake& f,unsigned seed,unsigned index,float airborne) {
+    const unsigned id=seed+16+index*6;
+    const float scale=.53f+.46f*unit(id);
+    const float size=scale*f.size;
+    const float filter=rsqrtf(f.size*f.size+2.56f);
+    const float radius=sqrtf(size*size+2.56f)*filter;
+    const float angle=1.04719755f*float((seed%6u+5u*index)%6u);
+    const float3 arm=cosf(angle)*f.u+sinf(angle)*f.v;
+    const float3 side=cosf(angle)*f.v-sinf(angle)*f.u;
+    const float3 normal=cross(f.u,f.v)*rsqrtf(dot(f.u,f.u));
+    const float tilt=(unit(id+2)-.5f)*2.28f*airborne;
+    const float3 tangent=cosf(tilt)*side+sinf(tilt)*normal;
+    const float spin=unit(id+3)*1.04719755f;
+    const float3 u=radius*(cosf(spin)*arm+sinf(spin)*tangent);
+    const float3 v=radius*(cosf(spin)*tangent-sinf(spin)*arm);
+    const float3 center=f.center+arm*((.58f+.28f*unit(id+4))*f.size*filter);
+    const float weight=f.weight*(scale*scale)/(radius*radius);
+    return {center,u,v,f.travel,size,weight,snowShape(snow,rain::hash(id+5)),f.light};
+}
+
 __device__ void rasterFlake(const Projection& p,const Snow& snow,const Flake& f,int lane,int step,int row=0,int rows=1) {
     const auto* image=snow.atlas+f.texture*FlakeStride;
-    const auto a=f.center-f.u-f.v,b=f.center+f.u-f.v,c=f.center-f.u+f.v,d=f.center+f.u+f.v;
-    IceFrame frame{normalize(f.u),normalize(f.v),{},normalize(-f.center)};
+    const auto& c=p.camera;
+    // The projection of a translated plate lies within the convex hull
+    // of its endpoint bounds. Restrict diagonal streaks to a strip per row.
+    const auto open=dlssProject(c,f.center-.5f*f.travel,p.width,p.height);
+    const auto shut=dlssProject(c,f.center+.5f*f.travel,p.width,p.height);
+    float2 extent=make_float2(0.f);
+    for(int k=0;k<8;++k) {
+        const auto pt=f.center+((k&1)?f.u:-f.u)+((k&2)?f.v:-f.v)+((k&4)?.5f:-.5f)*f.travel;
+        const auto d=dlssProject(c,pt,p.width,p.height)-((k&4)?shut:open);
+        extent=fmaxf(extent,make_float2(fabsf(d.x),fabsf(d.y)));
+    }
+    const auto lo=fminf(open,shut)-extent,hi=fmaxf(open,shut)+extent;
+    const bool diagonal=fabsf(shut.y-open.y)>2.f*extent.y && fabsf(shut.x-open.x)>2.f*extent.x;
+    const float slope=diagonal?(shut.x-open.x)/(shut.y-open.y):0.f;
+    const float margin=extent.x+fabsf(slope)*extent.y;
+    const int i0=max(0,int(lo.x)),i1=min(int(p.width)-1,int(hi.x));
+    const int j0=max(0,int(lo.y)),j1=min(int(p.height)-1,int(hi.y));
+    const float inv=rsqrtf(dot(f.u,f.u));
+    IceFrame frame{f.u*inv,f.v*inv,{},normalize(-f.center)};
     frame.n=cross(frame.u,frame.v);
     if(dot(frame.eye,frame.n)<0.f)frame.n=-frame.n;
     unsigned light=f.light;
@@ -346,8 +392,51 @@ __device__ void rasterFlake(const Projection& p,const Snow& snow,const Flake& f,
         float alpha=1.f;
         light=shadeIce(snow.lighting,frame,{},0.f,alpha);
     }
-    flakeTriangle(p,image,f.size,a,b,c,false,light,f.weight,snow.lighting,frame,lane,step,row,rows);
-    flakeTriangle(p,image,f.size,d,c,b,true,light,f.weight,snow.lighting,frame,lane,step,row,rows);
+    // The two original triangles share a plane. For a fixed pixel, both
+    // depth and UV on that plane are affine in shutter time. Integrate the
+    // entire footprint once so the diagonal cannot bisect a moving streak.
+    const auto dx=c.right*(c.width/(p.width*c.focal_length));
+    const auto dy=c.up*(c.height/(p.height*c.focal_length));
+    const auto origin=c.front+dx*(.5f+p.width*(c.horizontal_shift-.5f))+
+                              dy*(.5f+p.height*(c.vertical_shift-.5f));
+    const float plane=dot(frame.n,f.center),motion=dot(frame.n,f.travel);
+    for(int j=j0+row;j<=j1;j+=rows) {
+        const float x=open.x+(j+.5f-open.y)*slope;
+        const int left=diagonal?max(i0,int(floorf(x-margin))):i0;
+        const int right=diagonal?min(i1,int(floorf(x+margin))):i1;
+        for(int i=left+lane;i<=right;i+=step) {
+            const auto ray=origin+i*dx+j*dy;
+            const float denom=dot(frame.n,ray);
+            if(fabsf(denom)<1.e-7f)continue;
+            const float depth=plane/denom,dz=motion/denom;
+            const auto hit=ray*depth-f.center,velocity=ray*dz-f.travel;
+            const auto uv=make_float2(.5f)+(.5f*inv)*make_float2(dot(hit,frame.u),dot(hit,frame.v));
+            const auto duv=(.5f*inv)*make_float2(dot(velocity,frame.u),dot(velocity,frame.v));
+            float begin=-.5f,end=.5f;
+            clipExposure(uv.x,duv.x,begin,end);
+            clipExposure(uv.y,duv.y,begin,end);
+            if(begin>=end)continue;
+            const float mid=(begin+end)*.5f;
+            const float z=depth+dz*mid;
+            if(!(z>0.f))continue;
+            const int taps=min(16,1+int((end-begin)*length(duv)*fmaxf(4.f,f.size)));
+            const float dt=(end-begin)/taps;
+            float alpha=0.f;
+            for(int k=0;k<taps;++k)
+                alpha+=alphaSnow(image,uv+duv*(begin+(k+.5f)*dt),f.size);
+            alpha*=dt;
+            if(alpha<=0.f)continue;
+            unsigned rgb=light;
+            if(snow.lighting.active() && f.size>=8.f) {
+                const auto q=uv+mid*duv;
+                const auto ice=crystalDetail(image,q,f.size);
+                IceExit exit{};
+                if(f.size>65.f)exit=sheetExit(frame,ice,image,q,f.size,snow.lighting.source.key);
+                rgb=shadeIce(snow.lighting,frame,ice,f.size,alpha,exit);
+            }
+            publishSnow(p,i,j,z,snow.lighting.active()?LitDrop:Snowflake,rgb,f.weight*alpha);
+        }
+    }
 }
 // A single nearby crystal can occupy most of the viewport. Distribute its
 // scanlines across warps. Overflow uses the ordinary path without dropping flakes.
@@ -360,31 +449,68 @@ __global__ void shadeCloseSnow(Projection p,Snow snow,const CloseSnow* close,boo
     if(solid && solidSize(close->flakes[i],p)>=SolidPixels)return;
     rasterFlake(p,snow,close->flakes[i],threadIdx.x&31,32,warp/count,1+(warps-1-i)/count);
 }
-__global__ void snowfall(Projection p,Snow snow,float lanes,Receivers water,CloseSnow* close) {
-    const auto f=projectFlake(p,snow,lanes,water);
-    constexpr float threshold=8.f;
-    bool sharedWork=f.size>=threshold;
+__device__ void submitFlake(const Projection& p,const Snow& snow,const Flake& f,CloseSnow* close) {
     if(f.size>=32.f) {
         const unsigned slot=atomicAdd(&close->count,1u);
         if(slot<CloseSnow::Capacity) {
             close->flakes[slot]=f;
-            sharedWork=false;
+            return;
         }
     }
-    if(f.weight>0.f && f.size<threshold)rasterFlake(p,snow,f,0,1);
-    const int lane=int(threadIdx.x+threadIdx.y*blockDim.x)&31;
-    for(unsigned mask=__ballot_sync(~0u,sharedWork);mask;mask&=mask-1) {
-        const int i=__ffs(mask)-1;
-        const Flake shared={fromLane(f.center,i),fromLane(f.u,i),fromLane(f.v,i),
-            __shfl_sync(~0u,f.size,i),__shfl_sync(~0u,f.weight,i),
-            __shfl_sync(~0u,f.texture,i),__shfl_sync(~0u,f.light,i)};
-        rasterFlake(p,snow,shared,lane,32);
+    // Decouple sparse field generation from shading. When both queues fill,
+    // immediately shade the overflow so no crystal is lost.
+    const unsigned slot=atomicAdd(&close->smallCount,1u);
+    if(slot<CloseSnow::SmallCapacity)close->small[slot]=f;
+    else rasterFlake(p,snow,f,0,1);
+}
+__global__ void shadeSmallSnow(Projection p,Snow snow,const CloseSnow* close) {
+    // Distribute scanlines across all available warps. A few long streaks
+    // must not serialize the tail of a sparse field on a single warp.
+    const unsigned count=min(close->smallCount,CloseSnow::SmallCapacity);
+    if(!count)return;
+    const unsigned warp=(blockIdx.x*blockDim.x+threadIdx.x)/32;
+    const unsigned warps=gridDim.x*blockDim.x/32;
+    const unsigned i=warp%count;
+    const unsigned n=1+(warps-1-i)/count;
+    const unsigned lane=threadIdx.x&31;
+    const unsigned k=warp/count;
+    rasterFlake(p,snow,close->small[i],lane&15,16,2*k+(lane>>4),2*n);
+}
+__global__ void snowfall(Projection p,Snow snow,float lanes,Receivers water,CloseSnow* close) {
+    unsigned seed,count;
+    float airborne;
+    const auto f=projectFlake(p,snow,lanes,water,seed,airborne,count);
+    if(f.weight<=0.f)return;
+    if(!count) {
+        submitFlake(p,snow,f,close);
+        return;
+    }
+    const float detail=rain::fade((f.size-6.f)/12.f);
+    // For small clusters only their combined silhouette is visible.
+    // Grow it by the occupied fraction of the arms, gradually resolving
+    // individual branches and tips as the cluster approaches the camera.
+    auto core=f;
+    const float scale=1.f+(1.f-detail)*(.19f+.078f*count+.18f*unit(seed+13));
+    core.u*=scale;core.v*=scale;
+    core.weight*=1.f+.32f*(1.f-detail);
+    // Match the aggregate shading to its unresolved subcrystals. The
+    // width above controls coverage, size here controls optical detail.
+    core.size*=.44f+.56f*detail;
+    submitFlake(p,snow,core,close);
+    if(detail==0.f)return;
+    for(unsigned i=0;i<count;++i) {
+        auto member=attachedCrystal(snow,f,seed,i,airborne);
+        member.weight*=detail;
+        submitFlake(p,snow,member,close);
     }
 }
 void projectSnow(Projection p,const Precipitation& f,const unsigned char* atlas,const Receivers& water,
                  const IceLight& lighting,CloseSnow* close,bool solid=false) {
     Snow s{};
     s.lighting=lighting;
+    s.shutter=f.shutter;s.clumping=f.clumping;
+    s.shapeCount=std::max(1u,unsigned(f.flakeDiversity*Variants+.5f));
+    s.clumpMaxSize=unsigned(f.clumpMaxSize);
     s.atlas=atlas;s.seed=f.seed;s.fall=f.speed;s.size=.001f*f.diameter;s.flutter=f.flutter;s.melt=f.meltTime;
     const float lanes=f.rate*.25f;
     auto launch=[&](double time,float mix) {
@@ -408,5 +534,9 @@ void projectSnow(Projection p,const Precipitation& f,const unsigned char* atlas,
     }
     launch(t,1.f-blend);
     launch(t-f.loopDuration,blend);
+    // At least one warp for each possible entry, even with a full queue.
+    constexpr unsigned warpsPerBlock=4;
+    constexpr unsigned blocks=(CloseSnow::SmallCapacity+warpsPerBlock-1)/warpsPerBlock;
+    shadeSmallSnow<<<blocks,32*warpsPerBlock>>>(p,s,close);
     shadeCloseSnow<<<128,256>>>(p,s,close,solid);
 }

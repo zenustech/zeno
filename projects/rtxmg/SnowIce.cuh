@@ -15,11 +15,36 @@ struct Projection {
     unsigned width,height;
     Pixel* layer;
 };
-__device__ void publish(const Projection& p,int x,int y,float depth,WeatherKind kind,unsigned data,float weight) {
+__device__ Pixel weatherRecord(float depth,WeatherKind kind,unsigned data,float weight) {
     unsigned alpha=__float2uint_rn(255.f*__saturatef(weight));
-    if(!alpha)return;
+    if(!alpha)return ~0ull;
     const Pixel z=__half_as_ushort(__float2half_rn(depth));
-    atomicMin(p.layer+y*p.width+x,(z<<48)|(Pixel(kind)<<40)|(Pixel(data)<<8)|alpha);
+    return (z<<48)|(Pixel(kind)<<40)|(Pixel(data)<<8)|alpha;
+}
+__device__ void publish(const Projection& p,int x,int y,float depth,WeatherKind kind,unsigned data,float weight) {
+    const Pixel value=weatherRecord(depth,kind,data,weight);
+    if(value!=~0ull)atomicMin(p.layer+y*p.width+x,value);
+}
+
+// A faint shutter fringe must not punch holes in an overlapping crystal.
+// Within a narrow depth bin rank by coverage, then by the original record.
+// Keep the exact half depth for scene occlusion and use a total order so
+// the result does not depend on which warp arrives first.
+__device__ bool preferSnow(Pixel a,Pixel b) {
+    if((a>>52)!=(b>>52))return a<b;
+    if((a&255)!=(b&255))return (a&255)>(b&255);
+    return a<b;
+}
+__device__ void publishSnow(const Projection& p,int x,int y,float depth,WeatherKind kind,unsigned data,float weight) {
+    const Pixel value=weatherRecord(depth,kind,data,weight);
+    if(value==~0ull)return;
+    auto* cell=p.layer+y*p.width+x;
+    Pixel expected=~0ull;
+    do {
+        const auto prev=atomicCAS(cell,expected,value);
+        if(prev==expected)return;
+        expected=prev;
+    } while(preferSnow(value,expected));
 }
 
 constexpr int LensWidth=96,LensHeight=48;
@@ -202,13 +227,16 @@ __device__ float3 iceRadiance(const IceLight& light,const IceFrame& frame,IceDet
 
 struct Flake {
     float3 center,u,v;
+    float3 travel; // Camera-relative displacement over the shutter interval.
     float size,weight;
     unsigned texture,light;
 };
 struct CloseSnow {
     static constexpr unsigned Capacity=256;
-    unsigned count;
+    static constexpr unsigned SmallCapacity=16384; // 1 MiB, shared across fields.
+    unsigned count,smallCount;
     Flake flakes[Capacity];
+    Flake small[SmallCapacity];
 };
 
 __device__ unsigned shadeIce(const IceLight& light,const IceFrame& frame,IceDetail ice,

@@ -48,12 +48,12 @@ struct CrystalRay {
 __device__ float3 world(const IceFrame& basis,float3 v) {
     return v.x*basis.u+v.y*basis.v+v.z*basis.n;
 }
-__device__ void traceIce(const SnowLaunch& view,const Flake& f,float3 ray,
+__device__ void traceIce(const SnowLaunch& view,const Flake& f,float3 center,float3 ray,
                          float3& sum,float& weight,float& depth) {
     const auto& light=view.light;
     const float inv=rsqrtf(dot(f.u,f.u));
     IceFrame basis{f.u*inv,f.v*inv,cross(f.u,f.v)*(inv*inv),-ray};
-    const auto eye=local(basis,-f.center)*inv;
+    const auto eye=local(basis,-center)*inv;
     const auto dir=local(basis,ray);
     const float taper=rain::fade((solidSize(f,view.p)-SolidPixels)/60.f);
     CrystalRay crystal{view.crystals[f.texture],1.f/(.18f+.5f*taper)};
@@ -100,21 +100,48 @@ extern "C" __global__ void __raygen__snow() {
     const auto& p=view.p;
     const auto& c=p.camera;
     const auto& f=view.close->flakes[rect.index];
+    const auto open=dlssProject(c,f.center-.5f*f.travel,p.width,p.height);
+    const auto shut=dlssProject(c,f.center+.5f*f.travel,p.width,p.height);
+    const float sweep=length(shut-open);
     const unsigned stride=256*(1+(optixGetLaunchDimensions().x/256-1-slot)/count);
     for(unsigned i=256*(group/count)+index%256;i<rect.width*rect.height;i+=stride) {
         const unsigned x=rect.x+i%rect.width,y=rect.y+i/rect.width;
         float3 sum=make_float3(0.f);
         float weight=0.f,depth=32.f;
-        // Snow is composited after reconstruction. Use a fixed rotated grid
-        // to cover tiny facets independently of the main camera jitter.
-        for(int sample=0;sample<4;++sample) {
-            const float sx=x+(.125f+.25f*sample);
-            const float sy=y+(.125f+.25f*((2*sample+1+sample/2)%4));
+        // Clip long exposures to the times the pixel can see the crystal.
+        // The bounding sphere includes the facet relief and the pixel corners.
+        float begin=-.5f,end=.5f;
+        if(sweep>f.size*.5f) {
+            const auto ray=normalize(c.front*c.focal_length+
+                c.right*(((x+.5f)/p.width-.5f+c.horizontal_shift)*c.width)+
+                c.up*(((y+.5f)/p.height-.5f+c.vertical_shift)*c.height));
+            const float3 delta=f.travel-ray*dot(f.travel,ray);
+            const float3 origin=f.center-ray*dot(f.center,ray);
+            const float t=-dot(origin,delta)/fmaxf(1.e-18f,dot(delta,delta));
+            const float3 nearest=origin+t*delta;
+            const float d2=1.21f*dot(f.u,f.u)-dot(nearest,nearest);
+            if(d2<=0.f)continue;
+            const float span=sqrtf(d2/fmaxf(1.e-18f,dot(delta,delta)));
+            begin=fmaxf(begin,t-span);
+            end=fminf(end,t+span);
+            if(begin>=end)continue;
+        }
+        // Keep the original four subpixel samples for short shutters.
+        // Cover long sweeps in groups of four, rotating the spatial order
+        // between groups to avoid coherent streaks on narrow crystal arms.
+        const float lengthPx=(end-begin)*sweep;
+        const int samples=4*min(12,max(1,int(ceilf(lengthPx*.75f))));
+        const float step=(end-begin)/samples;
+        for(int sample=0;sample<samples;++sample) {
+            const int k=(sample+(sample>>2))&3;
+            const float sx=x+(.125f+.25f*k);
+            const float sy=y+(.125f+.25f*((2*k+1+k/2)%4));
             const auto ray=normalize(c.front*c.focal_length+
                 c.right*((sx/p.width-.5f+c.horizontal_shift)*c.width)+
                 c.up*((sy/p.height-.5f+c.vertical_shift)*c.height));
-            traceIce(view,f,ray,sum,weight,depth);
+            const float t=begin+(sample+.5f)*step;
+            traceIce(view,f,f.center+t*f.travel,ray,sum,weight,depth);
         }
-        if(weight>0.f)publish(p,x,y,depth,LitDrop,weatherRGB(sum/weight),weight*.25f);
+        if(weight>0.f)publishSnow(p,x,y,depth,LitDrop,weatherRGB(sum/weight),weight*step);
     }
 }

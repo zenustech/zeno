@@ -78,8 +78,9 @@ __global__ void prepareSnow(SnowLaunch launch,SnowWork* work) {
     if(solidSize(f,p)<SolidPixels)return;
     const auto w=cross(f.u,f.v)*(MaxRelief*rsqrtf(dot(f.u,f.u)));
     float2 lo=make_float2(float(p.width),float(p.height)),hi=make_float2(0.f);
-    for(int j=0;j<8;++j) {
-        const auto pt=f.center+((j&1)?f.u:-f.u)+((j&2)?f.v:-f.v)+((j&4)?w:-w);
+    // The extrema of a translated crystal project at the shutter endpoints.
+    for(int j=0;j<16;++j) {
+        const auto pt=f.center+((j&8)?.5f:-.5f)*f.travel+((j&1)?f.u:-f.u)+((j&2)?f.v:-f.v)+((j&4)?w:-w);
         const auto xy=dlssProject(p.camera,pt,p.width,p.height);
         lo=fminf(lo,xy);hi=fmaxf(hi,xy);
     }
