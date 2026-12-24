@@ -247,6 +247,62 @@ static __forceinline__ __device__ void rrWritePrimaryMaterial(const RadiancePRD&
 
 extern "C" __global__ void __raygen__rg()
 {
+#if !SHARC_UPDATE_PASS && ZENO_SCENE_MESH_WEATHER
+    // Test the centre once per queued crystal, before CUDA shades its
+    // footprint. The macro crystal pass consumes the same visibility.
+    if(optixGetLaunchDimensions().z==4) {
+        using Queue=zeno_water_device::SnowQueue;
+        using Crystal=zeno_water_device::SnowCrystal;
+        const auto idx=optixGetLaunchIndex();
+        const unsigned i=idx.x+idx.z*optixGetLaunchDimensions().x;
+        auto& q=*params.meshWeather.shadows;
+        if(i<Queue::Capacity ? i>=q.count : i-Queue::Capacity>=q.smallCount)return;
+        auto& flake=i<Queue::Capacity?q.flakes[i]:q.smallFlakes[i-Queue::Capacity];
+        unsigned flags=0;
+        float top;
+        float2 slope;
+        if(zeno_water_device::weatherSurface(params.meshWeather.map,flake.center.x,flake.center.z,top,slope)
+           && top>flake.center.y+.04f)flags|=Crystal::Sheltered;
+        if(dot(q.key,q.key)>0.f) {
+            optixTraverse(params.handle,flake.center,q.key,.001f,1.e16f,0.f,DefaultMatMask,
+                          OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT|OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+                          RAY_TYPE_OCCLUSION,RAY_TYPE_COUNT,RAY_TYPE_OCCLUSION);
+            if(optixHitObjectIsHit())flags|=Crystal::Shadow;
+        }
+        flake.light|=flags;
+        return;
+    }
+    // Use the finalized camera-relative IAS, including instancing and CLAS.
+    // A first water hit already has an analytic receiver in the FFT pass.
+    if(optixGetLaunchDimensions().z==3) {
+        using Map=zeno_water_device::WeatherMap;
+        const auto& map=params.meshWeather.map;
+        const auto pixel=optixGetLaunchIndex();
+        const unsigned row=pixel.y+pixel.z*(Map::side/3);
+        // Evaluate (floor(eye * scale) + offset) / scale - eye without
+        // rounding either the map corner or a large world cell to float.
+        const auto coordinate=[](float eye, int index, float bias) {
+            const float scaled=eye*Map::scale;
+            const float fraction=scaled-truncf(scaled);
+            const int offset=index-Map::side/2-int(fraction<0.f);
+            return __fsub_rn(float(offset)+bias,fraction)/Map::scale;
+        };
+        // Break ties on grid-aligned edges. An exactly coincident ray can
+        // still round to either side when traversing an instance transform.
+        // These fixed sub-cell offsets move only the probes (61 and 92 um).
+        const float3 origin={coordinate(params.cam.eye.x,pixel.x,2.f/2048.f),256.f,
+                             coordinate(params.cam.eye.z,row,3.f/2048.f)};
+        optixTraverse(params.handle,origin,make_float3(0.f,-1.f,0.f),0.f,512.f,0.f,DefaultMatMask,
+                      OPTIX_RAY_FLAG_DISABLE_ANYHIT,RAY_TYPE_OCCLUSION,RAY_TYPE_COUNT,RAY_TYPE_OCCLUSION);
+        float level=Map::empty;
+        if(optixHitObjectIsHit()) {
+            const auto* data=reinterpret_cast<const HitGroupData*>(optixHitObjectGetSbtDataPointer());
+            if(!data->waterGeometry)level=origin.y-optixHitObjectGetRayTmax();
+        }
+        map.heights[row*Map::side+pixel.x]=level;
+        return;
+    }
+#endif
 #if !SHARC_UPDATE_PASS && ZENO_SCENE_RAIN
     // The main frame is a 2D launch. A separate two-slice dispatch
     // reuses its scene, shader binding table and launch parameters.

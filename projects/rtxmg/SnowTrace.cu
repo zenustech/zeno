@@ -81,7 +81,7 @@ __device__ void traceIce(const SnowLaunch& view,const Flake& f,float3 center,flo
     const auto key=local(basis,light.source.key);
     if(dot(hit.normal,key)>0.f && crystal.trace(point,key,epsilon,2.1f).distance>0.f)exit.shadow=1.f;
     float coverage=1.f;
-    const auto color=iceRadiance(light,basis,ice,f.size,coverage,exit,world(basis,hit.normal));
+    const auto color=iceRadiance(light,basis,ice,f.size,coverage,exit,world(basis,hit.normal),f.light);
     const float opacity=__saturatef(coverage*f.weight);
     sum+=color*opacity;
     weight+=opacity;

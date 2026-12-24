@@ -1,5 +1,6 @@
 #pragma once
 #include "WaterSurface.h"
+#include <functional>
 #include <map>
 
 namespace zeno_water_device { struct RainBatch; }
@@ -64,12 +65,16 @@ struct WeatherReceiver {
     float inverse[6]; // world XZ to surface XZ at its rest height
 };
 struct SnowMesh;
+using TraceSnowShadows=std::function<void(zeno_water_device::SnowQueue*)>;
 struct RainWorkspace;
 struct RainMesh;
 class PrecipitationRuntime {
     std::shared_ptr<SnowMesh> meshes;
     unsigned long long* layer=nullptr;
     unsigned char* flakes=nullptr;
+    float* heights=nullptr;
+    OptixTraversableHandle heightRoot=0;
+    uint64_t heightRevision=0;
     std::shared_ptr<RainMesh> rainMesh;
     RainWorkspace* rainWorkspace=nullptr;
     size_t pixels=0;
@@ -83,12 +88,24 @@ public:
         rainMesh.swap(b.rainMesh);
         std::swap(rainWorkspace,b.rainWorkspace);
         std::swap(layer,b.layer);std::swap(flakes,b.flakes);std::swap(pixels,b.pixels);
+        std::swap(heights,b.heights);
+        std::swap(heightRoot,b.heightRoot);
+        std::swap(heightRevision,b.heightRevision);
         return *this;
     }
     ~PrecipitationRuntime();
+    zeno_water_device::WeatherMap prepareMeshMap(const CameraInfo&);
+    bool meshMapCurrent(OptixTraversableHandle root,uint64_t revision) const {
+        return heights && heightRoot==root && heightRevision==revision;
+    }
+    void meshMapBuilt(OptixTraversableHandle root,uint64_t revision) {
+        heightRoot=root;
+        heightRevision=revision;
+    }
     unsigned long long* project(const SceneRuntime* water,const std::map<std::string,Precipitation>& standalone,
                                 const CameraInfo&,const WeatherLight&,unsigned width,unsigned height,
-                                OptixDeviceContext context=nullptr);
+                                OptixDeviceContext context=nullptr,zeno_water_device::MeshWeather* weather=nullptr,
+                                const TraceSnowShadows& traceSnow={});
     zeno_water_device::RainBatch* rainBatch() const;
     void shadeRain(const CameraInfo&,unsigned width,unsigned height,cudaStream_t) const;
     void clear();

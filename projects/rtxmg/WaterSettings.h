@@ -103,6 +103,8 @@ struct Precipitation {
     float shutter=.00625f,opticalDistance=2.f,speed=1.1f,flutter=1.f,clumping=.68f,meltTime=1.25f;
     float flakeDiversity=1.f;
     int clumpMaxSize=6;
+    bool meshInteraction=true;
+    float wetness=.8f,snowCover=.65f;
     unsigned seed=42;
     std::array<float,2> wind{};
     zeno_water_device::Rain rainField(double offset=0.) const {
@@ -145,6 +147,9 @@ Precipitation readPrecipitation(const Json& j) {
     p.diameter=j.value("diameter",3.25f);
     p.visibility=j.value("visibility",1.f);
     p.groundHeight=j.value("groundHeight",0.f);
+    p.meshInteraction=j.value("meshInteraction",true);
+    if(p.snow)p.snowCover=j.value("snowCover",.65f);
+    else p.wetness=j.value("wetness",.8f);
     p.shutter=j.value("shutter",.00625f);
     p.opticalDistance=j.value("opticalDistance",2.f);
     p.speed=j.value("speed",1.1f);
@@ -164,6 +169,7 @@ Precipitation readPrecipitation(const Json& j) {
          std::abs(p.wind[0])<=20.f && std::abs(p.wind[1])<=20.f && std::abs(p.groundHeight)<=1.e6f &&
          p.diameter>=1.f && p.diameter<=(p.snow?40.f:5.f) && p.shutter>=0.f &&
          p.shutter<=.05f && p.opticalDistance>=0.f && p.opticalDistance<=16.f &&
+         p.wetness>=0.f && p.wetness<=1.f && p.snowCover>=0.f && p.snowCover<=1.f &&
          p.speed>=.1f && p.speed<=4.f && p.flutter>=0.f && p.flutter<=3.f &&
          p.flakeDiversity>=0.f && p.flakeDiversity<=1.f && p.clumping>=0.f && p.clumping<=1.f &&
          p.meltTime>=0.f && p.meltTime<=4.f))

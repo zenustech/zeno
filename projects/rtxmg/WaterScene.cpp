@@ -12,7 +12,8 @@
 namespace zeno::water {
 void projectWeather(const Precipitation&,const std::vector<WeatherReceiver>&,const CameraInfo&,const WeatherLight&,
                     unsigned width,unsigned height,unsigned long long* layer,unsigned char*& flakes,
-                    OptixDeviceContext,std::shared_ptr<SnowMesh>*,RainWorkspace*&,std::shared_ptr<RainMesh>&,bool);
+                    OptixDeviceContext,std::shared_ptr<SnowMesh>*,RainWorkspace*&,std::shared_ptr<RainMesh>&,bool,
+                    zeno_water_device::WeatherMap,const TraceSnowShadows&);
 void projectWaterLight(const zeno_water_device::Surface*,zeno_water_device::CausticMap,float,uint2*,
                        zeno_water_device::ReflectionField,ushort4*,float*,bool);
 namespace {
@@ -414,6 +415,8 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
     p.stats=total;return changed;
 }
 void PrecipitationRuntime::clear() {
+    if(heights)cudaFreeAsync(heights,0);
+    heights=nullptr;
     meshes.reset();
     rainMesh.reset();
     if(rainWorkspace)cudaFreeAsync(rainWorkspace,0);
@@ -423,10 +426,24 @@ void PrecipitationRuntime::clear() {
     layer=nullptr;flakes=nullptr;pixels=0;
 }
 PrecipitationRuntime::~PrecipitationRuntime(){clear();}
+zeno_water_device::WeatherMap PrecipitationRuntime::prepareMeshMap(const CameraInfo& camera) {
+    using Map=zeno_water_device::WeatherMap;
+    if(!heights) {
+        check(cudaMallocAsync(&heights,Map::side*Map::side*sizeof(float),0));
+        heightRoot=0;
+    }
+    const auto origin=[](float v){return (std::floor(v*Map::scale)-Map::side/2)/Map::scale-v;};
+    return {heights,origin(camera.eye.x),origin(camera.eye.z)};
+}
 unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
         const std::map<std::string,Precipitation>& standalone,const CameraInfo& camera,const WeatherLight& lighting,
-        unsigned width,unsigned height,OptixDeviceContext context) {
-    if(!water && standalone.empty() && !layer)return nullptr;
+        unsigned width,unsigned height,OptixDeviceContext context,zeno_water_device::MeshWeather* weather,
+        const TraceSnowShadows& traceSnow) {
+    if(heights && (!weather || !weather->map.heights)) {
+        check(cudaFreeAsync(heights,0));
+        heights=nullptr;
+    }
+    if(!water && standalone.empty() && !layer && !heights)return nullptr;
     struct Field {Precipitation settings;std::vector<WeatherReceiver> receivers;};
     std::map<std::string,Field> fields;
     // Register one emitter even if its output also appears in the scene tree.
@@ -473,10 +490,30 @@ unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
             active=true;
         }
         snow|=f.settings.snow;
-        projectWeather(f.settings,f.receivers,camera,lighting,width,height,layer,flakes,context,&meshes,rainWorkspace,rainMesh,!rain);
+        zeno_water_device::WeatherMap map{};
+        if(weather && f.settings.meshInteraction) {
+            map=weather->map;
+            if(f.settings.snow) {
+                if(f.settings.snowCover>weather->snowCover) {
+                    weather->snowCover=f.settings.snowCover;
+                    weather->windX=f.settings.wind[0];
+                    weather->windZ=f.settings.wind[1];
+                    weather->snowSeed=f.settings.seed;
+                }
+            }
+            else if(f.settings.wetness>weather->wetness) {
+                // The dominant wet layer uses the same events as the airborne drops.
+                weather->wetness=f.settings.wetness;
+                weather->filmRain=f.settings.rainField();
+            }
+        }
+        projectWeather(f.settings,f.receivers,camera,lighting,width,height,layer,flakes,context,&meshes,rainWorkspace,rainMesh,!rain,map,traceSnow);
         rain|=!f.settings.snow;
     }
-    if(!active)clear();
+    if(!active) {
+        clear();
+        if(weather)*weather={};
+    }
     else if(!snow && flakes){meshes.reset();check(cudaFreeAsync(flakes,0));flakes=nullptr;}
     if(!rain && rainWorkspace){rainMesh.reset();check(cudaFreeAsync(rainWorkspace,0));rainWorkspace=nullptr;}
     return layer;

@@ -159,7 +159,7 @@ __device__ IceExit sheetExit(const IceFrame& frame,const IceDetail& ice,
 }
 
 __device__ float3 iceRadiance(const IceLight& light,const IceFrame& frame,IceDetail ice,
-                             float size,float& coverage,IceExit exit={},float3 face={}) {
+                             float size,float& coverage,IceExit exit={},float3 face={},unsigned flags=0) {
     const auto slope=ice.slope;
     const auto& l=light.source;
     const auto n=dot(face,face)>.5f?face:normalize(frame.n+slope.x*frame.u+slope.y*frame.v);
@@ -178,7 +178,8 @@ __device__ float3 iceRadiance(const IceLight& light,const IceFrame& frame,IceDet
         const float r=frontF+(1.f-frontF)*(1.f-frontF)*backF/fmaxf(1.e-6f,1.f-frontF*backF);
         reflectivity+=resolved*(r-reflectivity);
     }
-    const float visibility=1.f-.76f*exit.shadow*resolved;
+    const float visibility=(flags&SnowCrystal::Shadow)?0.f:1.f-.76f*exit.shadow*resolved;
+    const float fill=(flags&SnowCrystal::Sheltered)?.42f:1.f;
     const float grain=__saturatef(dot(slope,slope)*2.f);
     const float veins=__saturatef(ice.frost+.14f*grain)*(1.f-.46f*resolved);
     const float frost=.90f+detail*(veins-.90f);
@@ -211,7 +212,7 @@ __device__ float3 iceRadiance(const IceLight& light,const IceFrame& frame,IceDet
     const float forward=.5f-.5f*dot(l.key,frame.eye);
     const float bulk=(.48f+.36f*facing+.16f*forward)*.31830989f;
     const float facet=(.18f+.82f*facing)*.159155f;
-    const auto diffuse=ambient+visibility*l.irradiance*(bulk+detail*(facet-bulk));
+    const auto diffuse=fill*ambient+visibility*l.irradiance*(bulk+detail*(facet-bulk));
     float3 through=mirror;
     if(refracted>0.f && !trapped) {
         through=clamp(lensSky(l,light.sky,exit.direction),0.f,8.f*l.ambient);
@@ -219,29 +220,18 @@ __device__ float3 iceRadiance(const IceLight& light,const IceFrame& frame,IceDet
         // backlit prism refracts the key into the camera.
         const float spread=2.f*r2+.012f;
         const float delta=1.f-__saturatef(dot(exit.direction,l.key));
-        through+=l.irradiance*((.159155f*spread)/((spread+delta)*(spread+delta)));
+        through+=visibility*l.irradiance*((.159155f*spread)/((spread+delta)*(spread+delta)));
     }
-    const auto rgb=(scatter*diffuse+reflectivity*(mirror+spec*visibility*l.irradiance)+refracted*through)/opacity;
+    const auto rgb=(scatter*diffuse+reflectivity*(fill*mirror+spec*visibility*l.irradiance)+refracted*through)/opacity;
     return rgb;
 }
 
-struct Flake {
-    float3 center,u,v;
-    float3 travel; // Camera-relative displacement over the shutter interval.
-    float size,weight;
-    unsigned texture,light;
-};
-struct CloseSnow {
-    static constexpr unsigned Capacity=256;
-    static constexpr unsigned SmallCapacity=16384; // 1 MiB, shared across fields.
-    unsigned count,smallCount;
-    Flake flakes[Capacity];
-    Flake small[SmallCapacity];
-};
+using Flake=SnowCrystal;
+using CloseSnow=SnowQueue;
 
 __device__ unsigned shadeIce(const IceLight& light,const IceFrame& frame,IceDetail ice,
-                             float size,float& coverage,IceExit exit={}) {
-    return weatherRGB(iceRadiance(light,frame,ice,size,coverage,exit));
+                             float size,float& coverage,unsigned flags,IceExit exit={}) {
+    return weatherRGB(iceRadiance(light,frame,ice,size,coverage,exit,{},flags));
 }
 // Depth fade already hides flakes closer than 12 cm. Avoid switching an
 // entire field to geometry for the last few centimetres of that fade.

@@ -184,6 +184,10 @@ public:
     std::map<std::string,zeno::water::Precipitation> weatherFields;
     std::set<std::string> weatherUnloadPending;
     zeno::water::PrecipitationRuntime precipitation;
+    bool hasPrecipitationReceivers() const {
+        return !_meshes_.empty() || !_spheres_.empty() || !_sphere_groups_.empty() ||
+               clusterAsset || megaSurfaces;
+    }
     void preloadPrecipitation(const std::string& key,const Json& json) {
         auto field=zeno::water::readPrecipitation(json);
         static std::mutex registration;

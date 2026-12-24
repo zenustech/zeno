@@ -21,6 +21,9 @@
 #include "SharcDevice.h"
 #include "ClusterMaterialShader.h"
 #include "WaterGeometry.h"
+#ifdef ZENO_MESH_WEATHER
+#include "SnowAccumulation.h"
+#endif
 #ifdef ZENO_WATER_CAUSTICS
 #include "WaterCaustics.h"
 #endif
@@ -439,6 +442,219 @@ vec3 FMA(vec3 a, vec3 b, vec3 c) {
     //return a * b + c;
 };
 
+#if defined(ZENO_MESH_WEATHER)
+namespace weather {
+// The scalar lerp overload available in some NVRTC variants takes integer
+// endpoints. Keep coverage, roughness and noise in floating point.
+static __forceinline__ __device__ float blend(float a,float b,float t) {
+    return fmaf(t,b-a,a);
+}
+// A particle needs a single landing height. Shading instead filters the
+// visibility of the receiver plane, so a step does not leave a square
+// dry patch on the higher tread or project a hard grid onto the ground.
+static __forceinline__ __device__ float exposure(const zeno_water_device::WeatherMap& map,
+                                                 float3 point,float3 normal) {
+    using Map=zeno_water_device::WeatherMap;
+    const float x=(point.x-map.left)*Map::scale,z=(point.z-map.back)*Map::scale;
+    if(!(x>=0.f && z>=0.f && x<Map::side-1 && z<Map::side-1))return 0.f;
+    const int i=int(x),j=int(z);
+    const auto* h=map.heights+i+j*Map::side;
+    const float u=x-i,v=z-j;
+    const float dx=normal.x/Map::scale,dz=normal.z/Map::scale;
+    const float origin=point.y*normal.y+u*dx+v*dz;
+    auto visible=[&](float height,float plane) {
+        if(height==Map::empty)return 0.f;
+        // Allow for the footprint straddling a crease. A sub-cell bias
+        // makes adjoining terrain triangles shadow each other in a grid.
+        const float separation=(height*normal.y-plane)*Map::scale;
+        return zeno_water_device::rain::fade(2.4f-separation);
+    };
+    return blend(blend(visible(h[0],origin),visible(h[1],origin-dx),u),
+                 blend(visible(h[Map::side],origin-dz),visible(h[Map::side+1],origin-dx-dz),u),v);
+}
+// Radially weighted simplex gradients. A separable value interpolant has
+// zero derivative along every cell boundary, visible in smooth reflections.
+static __forceinline__ __device__ float3 relief(float x,float z,float c,float s) {
+    const float u=c*x+s*z,v=c*z-s*x;
+    constexpr float skew=.366025404f,unskew=.211324865f;
+    const float p=u+(u+v)*skew,q=v+(u+v)*skew;
+    const int i=__float2int_rd(p),j=__float2int_rd(q);
+    const float f=p-i,g=q-j;
+    const float a=f-unskew*(f+g),b=g-unskew*(f+g);
+    const unsigned h=unsigned(i)*0x85ebca6bu+unsigned(j)*0xc2b2ae35u;
+    auto sample=[](unsigned key,float dx,float dz) {
+        const float weight=fmaxf(.5f-dx*dx-dz*dz,0.f);
+        const float w3=weight*weight*weight;
+        float sn,cs;
+        __sincosf(zeno_water_device::rain::hash(key)*(6.28318531f/4294967296.f),&sn,&cs);
+        const float proj=cs*dx+sn*dz;
+        return w3*make_float3(weight*proj,weight*cs-8.f*proj*dx,weight*sn-8.f*proj*dz);
+    };
+    const float3 sum=sample(h,a,b)+sample(h+(a>b?0x85ebca6bu:0xc2b2ae35u),
+        a+unskew-float(a>b),b+unskew-float(a<=b))+
+        sample(h+0x85ebca6bu+0xc2b2ae35u,a+2.f*unskew-1.f,b+2.f*unskew-1.f);
+    const float scale=12.f*rsqrtf(c*c+s*s);
+    return make_float3(.5f+39.f*sum.x,(c*sum.y-s*sum.z)*scale,(s*sum.y+c*sum.z)*scale);
+}
+
+// Fit a local surface from a continuous radial footprint. Low steps
+// round the edge, but a roof several metres above must never pull up the
+// snow beneath it. The weight and its derivative both vanish at the rim.
+static __forceinline__ __device__ float3 drape(const zeno_water_device::WeatherMap& map,
+                                              float3 point,float3 normal) {
+    using Map=zeno_water_device::WeatherMap;
+    const float x=(point.x-map.left)*Map::scale,z=(point.z-map.back)*Map::scale;
+    const int i=__float2int_rn(x),j=__float2int_rn(z);
+    if(i<2 || j<2 || i>=Map::side-2 || j>=Map::side-2)return normal;
+    float2 slope={};
+    float xx=0.f,xz=0.f,zz=0.f;
+    #pragma unroll 1
+    for(int row=-2;row<=2;++row) {
+        const auto* h=map.heights+i+(j+row)*Map::side;
+        #pragma unroll
+        for(int col=-2;col<=2;++col) {
+            const float dx=i+col-x,dz=j+row-z;
+            const float a=fmaxf(0.f,1.f-.16f*(dx*dx+dz*dz));
+            const float delta=(h[col]-point.y)*Map::scale;
+            const float rim=zeno_water_device::rain::fade((2.7f-fabsf(delta))*.58f);
+            const float dh=blend(-1.25f,fminf(1.35f,fmaxf(-1.35f,delta)),rim);
+            const float w=a*a*a;
+            slope.x+=dx*dh*w;
+            slope.y+=dz*dh*w;
+            xx+=dx*dx*w;
+            xz+=dx*dz*w;
+            zz+=dz*dz*w;
+        }
+    }
+    // Solve both components of the fitted plane. A single normalization
+    // made the normal oscillate at the grid pitch even on a flat incline.
+    return normalize(make_float3(xz*slope.y-zz*slope.x,xx*zz-xz*xz,xz*slope.x-xx*slope.y));
+}
+
+// Only the youngest, smallest rings survive on a thin film. A 10 cm radius
+// fits in the four closest cells. Use the same space and clock as meshImpact.
+static __forceinline__ __device__ float2 rings(const zeno_water_device::Rain& events,float x,float z) {
+    using namespace zeno_water_device;
+    const float gx=x/Rain::cell,gz=z/Rain::cell;
+    const int ix=__float2int_rd(gx-.5f),iz=__float2int_rd(gz-.5f);
+    float2 slope={};
+    #pragma unroll 1
+    for(int k=0;k<4;++k) {
+        const int i=ix+(k&1),j=iz+(k>>1);
+        #pragma unroll 1
+        for(unsigned lane=0;lane<events.density;++lane) {
+            rain::Event e;
+            if(!rain::event<false>(events,i,j,lane,e))continue;
+            const float age=e.age*events.cycleSeconds;
+            if(age>=.32f)continue;
+            const auto impact=rain::impact<false>((gx-i-e.x)*Rain::cell,
+                                                  (gz-j-e.z)*Rain::cell,age,e.diameter);
+            const float strength=e.weight*rain::fade((.32f-age)*8.f);
+            slope.x+=strength*impact.y;
+            slope.y+=strength*impact.z;
+        }
+    }
+    return slope;
+}
+
+static __forceinline__ __device__ bool coat(MatOutput& mat,float3 point,float3 normal,
+                                           float3 smoothNormal,float offset) {
+    using zeno_water_device::rain::fade;
+    const auto& field=params.meshWeather;
+    if(!field.map.heights || (field.wetness<=0.f && field.snowCover<=0.f) ||
+       normal.y<-.05f || mat.specTrans>0.f || mat.opacity>0.f ||
+       mat.shadowReceiver || mat.isHair || mat.emissionOnly)return false;
+    // Only contact and the local slope fit are range limited. Above a
+    // receiver the map remains valid even with a high aerial camera.
+    const float d2=dot(point,point);
+    const float local=fade((256.f-point.x*point.x-point.z*point.z)/112.f)*
+                      fade((255.f-fabsf(point.y))*.1f);
+    // On a steep face look just behind its rim for the exposed top.
+    // The short return of snow over a ledge shades the existing wall,
+    // without treating the entire vertical face as a landing surface.
+    float below=1.f;
+    if(local>0.f && normal.y<.38f && field.snowCover>0.f) {
+        float top;
+        float2 slope;
+        const auto inside=point-normal*(1.25f/zeno_water_device::WeatherMap::scale);
+        if(zeno_water_device::weatherSurface(field.map,inside.x,inside.z,top,slope))
+            below=top-point.y+dot(slope,make_float2(point.x-inside.x,point.z-inside.z));
+    }
+    const bool ledge=below>=-.006f && below<.10f;
+    if(!ledge && normal.y<=.08f)return false;
+    float exposed=ledge?1.f:(local>0.f?exposure(field.map,point,normal):0.f);
+    float distant=1.f;
+    if(local<1.f) {
+        // Ask the same scene about shelter outside the map. Avoid both a
+        // dry ring around the viewer and rain leaking through distant roofs.
+        const auto origin=point+normal*fmaxf(offset,.0005f);
+        optixTraverse(params.handle,origin,make_float3(0.f,1.f,0.f),1.e-4f,1.e16f,0.f,
+                      DefaultMatMask,OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT|OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+                      RAY_TYPE_OCCLUSION,RAY_TYPE_COUNT,RAY_TYPE_OCCLUSION);
+        distant=optixHitObjectIsHit()?0.f:1.f;
+        exposed=blend(distant,exposed,local);
+    }
+    if(exposed==0.f && (field.snowCover<=0.f || local==0.f))return false;
+    const auto w=point+params.cam.eye;
+    const auto broad=relief(w.x,w.z,1.28f,.57f);
+    const auto folds=relief(w.x+.087f*broad.x,w.z-.09f*broad.x,-2.4f,4.14f);
+    const auto clumps=relief(w.x,w.z,19.f,14.f);
+    const auto fine=relief(w.x,w.z,113.f,-89.f);
+    const float variation=.45f*broad.x+.30f*folds.x+.17f*clumps.x+.08f*fine.x;
+    const float detail=fade((49.f-d2)/45.f);
+    float3 n=mat.nrm;
+    // Beyond the local fit, respect interpolated vertex normals. Falling
+    // back to face normals would bring the triangulation back into view.
+    float3 base=dot(normal,smoothNormal)>.5f?smoothNormal:normal;
+    if(local>0.f)base=normalize(base*(1.f-local)+drape(field.map,point,normal)*local);
+    bool changed=false;
+    if(field.wetness>0.f && exposed>0.f) {
+        // Damp pores darken first. Only a continuous film flattens the
+        // surface, sharpens reflections and carries expanding impact rings.
+        const float wet=field.wetness*exposed*fade((normal.y-.08f)*2.f);
+        const float level=fade((base.y-.80f)*5.5f);
+        const float pool=level*fade(wet*3.5f)*fade(4.5f*(.32f+.52f*wet-variation));
+        const float film=blend(.54f*wet,1.f,pool);
+        mat.basecolor=vec3(mat.basecolor)*(1.f-(.51f*wet+.39f*film)*(1.f-mat.metallic));
+        mat.roughness=blend(mat.roughness,fminf(mat.roughness,.053f),fade(film*1.16f));
+        mat.specular=blend(mat.specular,1.f,film);
+        const float2 ripple=pool*detail>0.f ? rings(field.filmRain,w.x,w.z) : make_float2(0.f);
+        const float3 filmNormal=make_float3(-.036f*clumps.y-detail*ripple.x,1.f,
+                                           -.036f*clumps.z-detail*ripple.y);
+        const float smooth=wet*fade((normal.y-.55f)*3.f)*.84f;
+        n=normalize((n*(1.f-smooth)+base*smooth)*(1.f-.84f*pool)+filmNormal*(.84f*pool));
+        changed=wet>0.f;
+    }
+    if(field.snowCover>0.f) {
+        const float3 surface=ledge?make_float3(0.f,1.f,0.f):
+            (dot(smoothNormal,normal)>.5f?smoothNormal:normal);
+        const float depth=zeno_water_device::accumulation::depth(field,point.x,point.y+(ledge?below:0.f),
+            point.z,w.x,w.z,surface.x,surface.y,surface.z,local,distant);
+        const float retention=ledge ? local*fade((depth-below)*72.f) : 1.f;
+        const float cover=retention*fade(depth/.018f);
+        if(cover<=0.f && !changed)return false;
+        const float edge=cover*fade((.024f-depth)/.017f);
+        const float3 bumps=broad*.20f+folds*.118f+clumps*.054f+fine*(.061f*detail);
+        const float3 skin=ledge?normalize(base*(1.f-local)+
+            (normal+make_float3(0.f,.92f*retention,0.f))*local):base;
+        const float3 powder=normalize(skin+make_float3(bumps.y,0.f,bumps.z)*(1.f+1.5f*edge));
+        n=normalize(n*(1.f-cover)+powder*cover);
+        const float frost=.80f+.145f*fine.x+.075f*clumps.x-.13f*edge;
+        const float tint=blend(.96f+.04f*base.y,.79f,ledge?local:0.f);
+        mat.basecolor=vec3(mat.basecolor)*(1.f-cover)+vec3(.75f*tint,.82f*tint,.92f)*(cover*frost);
+        mat.roughness=blend(mat.roughness,.73f+.14f*clumps.x,cover);
+        mat.sheen=blend(mat.sheen,.23f,cover);
+        mat.metallic=mat.metallic*(1.f-cover);
+        mat.clearcoat=mat.clearcoat*(1.f-cover);
+        mat.anisotropic=mat.anisotropic*(1.f-cover);
+        changed|=cover>0.f;
+    }
+    mat.nrm=vec3(n);
+    return changed;
+}
+}
+#endif
+
 extern "C" __global__ void __closesthit__radiance()
 {
     float3 waterVariance{};
@@ -828,12 +1044,17 @@ extern "C" __global__ void __closesthit__radiance()
             return;
         }
     }
+#if defined(ZENO_MESH_WEATHER)
+    const bool coated=weather::coat(mats,wldPos,prd->geometryNormal,attrs.N,wldOffset);
+#else
+    constexpr bool coated=false;
+#endif
     shadingNorm = geoNormalFlipped?-mats.nrm:mats.nrm;
 #if defined(ZENO_WATER_ONLY) && _P_TYPE_ == 0
     shadingNorm=waterGeometry::foamNormal(attrs,foamSlope,shadingNorm,mats.specTrans);
 #endif
 #if (_P_TYPE_==0)
-    if(clusterHit && mats.specTrans<=0.f) {
+    if((clusterHit || coated) && mats.specTrans<=0.f) {
         // A normal map can face away from an exterior grazing view even when
         // the triangle is front-facing. Keep reflection on the triangle's
         // visible side instead of treating that view as transmission.
@@ -1269,7 +1490,7 @@ extern "C" __global__ void __closesthit__radiance()
     float3 B = attrs.B;
     float3 N = shadingNorm;
 
-    if(clusterHit || structuredHit) {
+    if(clusterHit || structuredHit || coated) {
         // Normal mapping and the grazing correction change N. Project the
         // authored tangent onto that final normal so world/local BSDF
         // transforms remain inverses, retaining mirrored UV handedness.

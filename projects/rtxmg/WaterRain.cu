@@ -177,6 +177,7 @@ struct Receivers {
     Receiver first;
     const Receiver* many;
     unsigned count;
+    WeatherMap mesh;
     __device__ const Receiver& operator[](unsigned i) const { return many?many[i]:first; }
 };
 struct Shower {
@@ -208,6 +209,10 @@ __global__ void filterSky(cudaTextureObject_t texture,float strength,float4* map
     map[y*LensWidth+x]=sum*(strength/64.f);
 }
 __device__ float3 contact(const Projection& p,const Shower& shower,float x,float z) {
+    float level;
+    float2 slope;
+    if(weatherSurface(shower.water.mesh,x-p.camera.eye.x,z-p.camera.eye.z,level,slope))
+        return {x,level+p.camera.eye.y,z};
     float3 hit={x,p.ground,z};
     bool found=false;
     for(unsigned i=0;i<shower.water.count;++i) {
@@ -300,12 +305,70 @@ __device__ void renderDrops(const Projection& p,const Shower& shower,int ix,int 
                (threadIdx.y*blockDim.x+threadIdx.x)&31,32);
     }
 }
+// The same event that ended an airborne sweep ejects small beads from a
+// solid receiver. Water already has its own impact and expanding wave.
+__device__ bool meshImpact(const Projection& p,const Shower& shower,int ix,int iz,unsigned lane,
+                           rain::Event& e,float3& hit,float2& slope) {
+    if(!rain::event<false>(shower.rain,ix,iz,lane,e))return false;
+    if(e.age*shower.rain.cycleSeconds>.26f || e.diameter<1.6f)return false;
+    hit={Rain::cell*(ix+e.x)-p.camera.eye.x,0.f,Rain::cell*(iz+e.z)-p.camera.eye.z};
+    if(!weatherSurface(shower.water.mesh,hit.x,hit.z,hit.y,slope))return false;
+    const float z=dot(hit,p.camera.front);
+    if(z<.14f || dot(hit,hit)>64.f || dot(slope,slope)>2.f)return false;
+    const float pixel=rain_optics::pixelFootprint(p,z);
+    if(e.diameter*.001f<.24f*pixel)return false;
+    const auto screen=dlssProject(p.camera,hit,p.width,p.height);
+    const float pad=.25f/pixel;
+    return screen.x>=-pad && screen.x<=p.width+pad && screen.y>=-pad && screen.y<=p.height+pad;
+}
+__device__ void splash(const Projection& p,const Shower& shower,float3 hit,float2 slope,
+                       float age,float diameter,float strength,float seed) {
+    const float size=diameter*.001f;
+    const auto n=normalize(make_float3(-slope.x,1.f,-slope.y));
+    const auto axis=normalize(make_float3(1.f,slope.x,0.f));
+    const float shutter=shower.optics.shutter;
+    const float energy=rain::fade((diameter-1.6f)*.42f);
+    #pragma unroll 1
+    for(unsigned j=0;j<5;++j) {
+        const auto key=__float_as_uint(seed)+j*13u;
+        const float angle=6.28318531f*seed+j*2.4f;
+        const auto side=cosf(angle)*axis+sinf(angle)*cross(n,axis);
+        // The rim throws mostly low beads and a few higher jets. Reduce
+        // the normal impulse on an incline so the lifetime stays bounded.
+        const float toss=unit(key);
+        const float speed=(.48f+.74f*toss*toss)*(.6f+.4f*energy);
+        const auto v=n*(n.y*speed)+side*(.24f+.48f*unit(key+1));
+        const float life=speed/4.905f;
+        const float a=fmaxf(0.f,age-.5f*shutter),b=fminf(life,age+.5f*shutter);
+        if(age>=life || b<a)continue;
+        auto point=[&](float t){return hit+v*t-make_float3(0.f,4.905f*t*t,0.f);};
+        const auto start=point(a),end=point(b);
+        if(fminf(dot(start,p.camera.front),dot(end,p.camera.front))<.075f)continue;
+        const float r=size*(.14f+.117f*unit(key+2));
+        const float weight=strength*energy*rain::fade((64.f-dot(hit,hit))*.035f)*rain::fade((life-age)*48.f);
+        const auto m=rain_optics::motion(2000.f*r,seed,life-a,b-a);
+        streak(p,start,end,r,weight,seed,m,shower.optics,(threadIdx.y*blockDim.x+threadIdx.x)&31,32);
+    }
+}
 __global__ void projectRain(Projection p,Shower shower) {
     const int ix=__float2int_rd(p.camera.eye.x/Rain::cell)+int(blockIdx.x*blockDim.x+threadIdx.x)-Radius;
     const int iz=__float2int_rd(p.camera.eye.z/Rain::cell)+int(blockIdx.y*blockDim.y+threadIdx.y)-Radius;
     for(unsigned lane=0;lane<shower.rain.density;++lane) {
         renderDrops<true>(p,shower,ix,iz,lane);
         if(shower.optics.shutter>0.f)renderDrops<false>(p,shower,ix,iz,lane);
+        if(!shower.water.mesh.heights)continue;
+        rain::Event e{};
+        float3 hit{};
+        float2 slope{};
+        const bool visible=meshImpact(p,shower,ix,iz,lane,e,hit,slope);
+        const float seed=unit(__float_as_uint(e.x)^__float_as_uint(e.z));
+        // As for nearby drops, let the warp share the covered pixels.
+        for(unsigned mask=__ballot_sync(~0u,visible);mask;mask&=mask-1) {
+            const int i=__ffs(mask)-1;
+            splash(p,shower,fromLane(hit,i),{__shfl_sync(~0u,slope.x,i),__shfl_sync(~0u,slope.y,i)},
+                   __shfl_sync(~0u,e.age,i)*shower.rain.cycleSeconds,__shfl_sync(~0u,e.diameter,i),
+                   __shfl_sync(~0u,e.weight,i),__shfl_sync(~0u,seed,i));
+        }
     }
 }
 
@@ -460,9 +523,10 @@ void PrecipitationRuntime::shadeRain(const CameraInfo& camera,unsigned width,uns
 void projectWeather(const Precipitation& f,const std::vector<WeatherReceiver>& receivers,const CameraInfo& camera,
                     const WeatherLight& lighting,unsigned width,unsigned height,Pixel* layer,unsigned char*& flakes,
                     OptixDeviceContext context,std::shared_ptr<SnowMesh>* meshes,RainWorkspace*& work,
-                    std::shared_ptr<RainMesh>& mesh,bool first) {
+                    std::shared_ptr<RainMesh>& mesh,bool first,WeatherMap map,const TraceSnowShadows& traceSnow) {
     Projection p{camera,{f.wind[0],f.wind[1]},f.visibility,f.groundHeight,width,height,layer};
     Receivers water{};
+    water.mesh=map;
     water.count=unsigned(receivers.size());
     Receiver* many=nullptr;
     std::vector<Receiver> host;
@@ -499,7 +563,7 @@ void projectWeather(const Precipitation& f,const std::vector<WeatherReceiver>& r
         // largest possible flake at the near cutoff is still too small.
         const float pixels=f.diameter*.00144f*height*camera.focal_length/(NearFocus*camera.height);
         const bool solid=context && meshes && ice.active() && pixels>=SolidPixels;
-        projectSnow(p,f,flakes,water,ice,close,solid);
+        projectSnow(p,f,flakes,water,ice,close,solid,traceSnow);
         if(solid) {
             if(!*meshes) {
                 auto cache=std::make_shared<SnowMesh>();

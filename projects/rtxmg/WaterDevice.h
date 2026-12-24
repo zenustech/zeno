@@ -134,6 +134,21 @@ struct SceneLaunch {
     unsigned long long* precipitation;
 };
 enum WeatherKind : unsigned { Glint, WaterLens, Snowflake, LitDrop };
+// Projected crystals are shared between CUDA and the scene visibility pass.
+// The low byte is the fallback brightness for scenes with no light data.
+struct SnowCrystal {
+    static constexpr unsigned Shadow=1u<<8, Sheltered=1u<<9;
+    float3 center,u,v,travel;
+    float size,weight;
+    unsigned texture,light;
+};
+struct SnowQueue {
+    static constexpr unsigned Capacity=256, SmallCapacity=16384;
+    unsigned count,smallCount;
+    float3 key;
+    SnowCrystal flakes[Capacity];
+    SnowCrystal smallFlakes[SmallCapacity];
+};
 #if defined(__CUDACC__)
 // RGBE keeps the analytic lighting in scene-linear units, before exposure.
 // Reserve zero for misses. One pixel fits the existing display scratch slot.

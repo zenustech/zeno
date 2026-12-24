@@ -1,6 +1,40 @@
 #pragma once
 
 namespace zeno_water_device {
+// Camera-relative heights on a world-aligned lattice. The outer two metres
+// leave room for a flake to drift beyond the visible precipitation radius.
+struct WeatherMap {
+    static constexpr int side=576;
+    static constexpr float scale=16.f, empty=-1.e20f;
+    float* heights;
+    float left,back;
+};
+
+#if defined(__CUDACC__)
+// Interpolate locally planar surfaces. Never build an imaginary ramp from
+// a roof edge to the ground, or interpolate a miss into a valid height.
+__device__ inline bool weatherSurface(const WeatherMap& m,float x,float z,float& height,float2& slope) {
+    if(!m.heights)return false;
+    const float u=(x-m.left)*WeatherMap::scale,v=(z-m.back)*WeatherMap::scale;
+    if(!(u>=0.f && v>=0.f && u<WeatherMap::side-1 && v<WeatherMap::side-1))return false;
+    const int i=int(u),j=int(v);
+    const float s=u-i,t=v-j;
+    const auto* h=m.heights+i+j*WeatherMap::side;
+    const float a=h[0],b=h[1],c=h[WeatherMap::side],d=h[WeatherMap::side+1];
+    height=t<.5f?(s<.5f?a:b):(s<.5f?c:d);
+    if(height==WeatherMap::empty)return false;
+    const float span=fmaxf(fmaxf(a,b),fmaxf(c,d))-fminf(fminf(a,b),fminf(c,d));
+    if(span>2.5f/WeatherMap::scale) {
+        slope={};
+        return true;
+    }
+    const float lo=a+s*(b-a),hi=c+s*(d-c);
+    height=lo+t*(hi-lo);
+    slope={WeatherMap::scale*((b-a)+t*((d-c)-(b-a))),WeatherMap::scale*(hi-lo)};
+    return true;
+}
+#endif
+
 // Local surface coordinates in metres. A drop's entire disturbance
 // fits inside one cell radius, so only a 3 x 3 neighbourhood contributes.
 struct Rain {
@@ -9,6 +43,16 @@ struct Rain {
     unsigned seed, epoch, nextEpoch, followingEpoch;
     float cycleSeconds;
     float x[3],z[3]; // XZ affine rows from the water rest plane to the field
+};
+
+struct SnowQueue;
+struct MeshWeather {
+    WeatherMap map;
+    float wetness,snowCover;
+    float windX,windZ;
+    unsigned snowSeed;
+    SnowQueue* shadows;
+    Rain filmRain;
 };
 
 #if defined(__CUDACC__) && !defined(ZENO_WATER_NO_RAIN)

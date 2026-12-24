@@ -357,6 +357,7 @@ set(FILE_LIST
     ${CMAKE_CURRENT_SOURCE_DIR}/@PathSampling.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterWake.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterRain.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@SnowAccumulation.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@RainBatch.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@RainScene.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterDevice.h

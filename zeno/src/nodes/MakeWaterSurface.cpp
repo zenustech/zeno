@@ -33,12 +33,15 @@ struct MakePrecipitation : INode {
             {"rate",bounded("rate",0.f,100.f)},{"wind",{wind[0],wind[1]}},
             {"visibility",bounded("visibility",0.f,4.f)},{"seed",get_input2<int>("seed")},
             {"shutter",bounded("shutter",0.f,.05f)},
-            {"groundHeight",bounded("groundHeight",-1.e6f,1.e6f)}
+            {"groundHeight",bounded("groundHeight",-1.e6f,1.e6f)},
+            {"meshInteraction",get_input2<bool>("meshInteraction")}
         };
         if(kind=="Rain") {
+            settings["wetness"]=bounded("wetness",0.f,1.f);
             settings["diameter"]=bounded("dropDiameter",1.f,5.f);
             settings["opticalDistance"]=bounded("opticalDistance",0.f,16.f);
         } else {
+            settings["snowCover"]=bounded("snowCover",0.f,1.f);
             settings["diameter"]=bounded("flakeDiameter",1.f,40.f);
             settings["flakeDiversity"]=bounded("flakeDiversity",0.f,1.f);
             settings["speed"]=bounded("fallSpeed",.1f,4.f);
@@ -62,11 +65,13 @@ ZENDEFNODE(MakePrecipitation,{
      {"float","rate","24","Rain impacts per square metre per second or relative snowfall density, 0 to 100."},
      {"float","visibility","1","Airborne opacity multiplier from 0 to 4. Zero leaves only rain ripples."},
      {"vec2f","wind","0.54,0.43","Horizontal air velocity in world X and Z, metres per second."},
-     {"float","groundHeight","0","Reference elevation in metres outside connected water surfaces."},
+     {"bool","meshInteraction","1","Land on exposed scene geometry near the camera. Overhangs shelter surfaces below."},
+     {"float","groundHeight","0","Fallback elevation in metres where no receiving mesh or connected water is present."},
      {"float","shutter","0.00625","Exposure in seconds, up to 0.05. Set to 0 to disable motion blur for rain or snow."},
      {"group-line","Rain"},
      {"float","dropDiameter","3.25","Nominal drop diameter in mm, 1 to 5."},
      {"float","opticalDistance","2","Distance in metres for environment reflection and refraction. Zero disables optics."},
+     {"float","wetness","0.8","Wet film on exposed opaque meshes, 0 to 1. Zero keeps the original material."},
      {"group-line","Snow"},
      {"float","flakeDiameter","9","Nominal diameter in mm, 1 to 40."},
      {"float","flakeDiversity","1","Flake shape variety from 0 (one shape chosen by seed) to 1 (all 48 shapes)."},
@@ -74,7 +79,8 @@ ZENDEFNODE(MakePrecipitation,{
      {"float","flutter","1","Sideways drift and tumbling, 0 to 3."},
      {"float","clumping","0.68","Chance that a flake forms a clump, from 0 (never) to 1 (always) when clumpMaxSize is at least 2."},
      {"int","clumpMaxSize","6","Maximum flakes per clump, including the first (1 to 7). Set 1 to disable clumping. Sizes vary randomly from 2 to the limit."},
-     {"float","meltTime","1.25","Seconds for landed flakes to melt on connected water, 0 to 4. Zero disables settling."},
+     {"float","meltTime","1.25","Seconds for individual flakes to melt after landing, 0 to 4. Zero disables settling."},
+     {"float","snowCover","0.65","Existing snow cover on exposed opaque meshes, 0 to 1. Animate to build up or melt the layer."},
      {"group-line","Animation"},
      {"bool","animate","1","Use the timeline clock."},
      {"float","time","0","Seconds or timeline offset."},

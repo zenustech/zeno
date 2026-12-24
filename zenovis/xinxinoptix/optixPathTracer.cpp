@@ -117,7 +117,7 @@ namespace xinxinoptix {
 
 
 enum class RaygenDenoiser { None, Optix, Dlss, DlssReflected };
-static auto raygenConfig = std::make_tuple(false, RaygenDenoiser::None, false);
+static auto raygenConfig = std::make_tuple(false, RaygenDenoiser::None, false, false);
 
 bool resize_dirty = false;
 bool minimized    = false;
@@ -893,6 +893,7 @@ static void createSBT( PathTracerState& state, bool raygen=false)
         if (!shader_ref.isVol()) {
 
             HitGroupRecord rec = {};
+            rec.data.waterGeometry=shader_ref.core->waterGeometry;
             if (!shader_ref.parameters.empty()) {
 
                 const auto& json = shader_ref.parameters;
@@ -1853,6 +1854,18 @@ inline std::map<ShaderCoreBaseKey, unsigned int> selectedShaderFeatures;
 inline std::optional<bool> compiledShaderSharcSupport;
 inline std::optional<unsigned> compiledWaterFeatures;
 
+// The same emitter may be shared with water or published on its own.
+static bool usesMeshWeather() {
+    const auto enabled=[](const zeno::water::Precipitation& f) {
+        return f.meshInteraction && f.rate>0.f && f.visibility>0.f;
+    };
+    for(const auto& field:defaultScene.weatherFields)
+        if(enabled(field.second))return true;
+    for(const auto& water:defaultScene.waterSettings)
+        if(enabled(water.second.weather))return true;
+    return false;
+}
+
 static unsigned waterFeatures()
 {
     // One water hit program is shared by the scene. Only remove edges and
@@ -1865,6 +1878,7 @@ static unsigned waterFeatures()
         if (water.choppiness > 0.f) features |= OptixUtil::ShaderFeatureHorizontalWater;
         if (!water.wakes.empty()) features |= OptixUtil::ShaderFeatureWaterWake;
     }
+    if(usesMeshWeather())features|=OptixUtil::ShaderFeatureMeshWeather;
     return features;
 }
 
@@ -2007,7 +2021,9 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         auto& features = selectedShaderFeatures[ShaderCoreBaseKey{shader->filename, shader->mark, shader->megaGeometry}];
         if (sharcSupport) features |= OptixUtil::ShaderFeatureSharc;
         if (shader->megaGeometry == MegaGeometryKind::Water)
-            features |= *compiledWaterFeatures;
+            features |= *compiledWaterFeatures & ~OptixUtil::ShaderFeatureMeshWeather;
+        else if(shader->filename=="DeflMatShader.cu" && shader->mark==ShaderMark::Mesh)
+            features |= *compiledWaterFeatures & OptixUtil::ShaderFeatureMeshWeather;
         if (localLights || shader->megaGeometry == MegaGeometryKind::None)
             features |= OptixUtil::ShaderFeatureLocalLights;
         if (!shader->parameters.empty()) {
@@ -2053,9 +2069,10 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         OptixUtil::d_sharc_update_raygen_record.reset();
 #endif
 
-        OptixUtil::_compile_group.run([&, rain=usesRainLighting()] () {
+        OptixUtil::_compile_group.run([&, rain=usesRainLighting(), meshWeather=usesMeshWeather()] () {
             const std::vector<std::string> raygen_macros {
                 "--define-macro=ZENO_SCENE_RAIN="+std::to_string(rain),
+                "--define-macro=ZENO_SCENE_MESH_WEATHER="+std::to_string(meshWeather),
                 "--define-macro=__AOV__=0",
                 "--define-macro=DENOISE=0",
                 "--define-macro=SHARC_UPDATE_PASS=0",
@@ -2067,7 +2084,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
                 "PTKernel.cu",
                 raygen_macros)) throw std::runtime_error("base ray module failed to compile");
 
-            raygenConfig = {false, RaygenDenoiser::None, rain};
+            raygenConfig = {false, RaygenDenoiser::None, rain, meshWeather};
             OptixUtil::createRenderGroups(OptixUtil::context, OptixUtil::raygen_module);
         });
 
@@ -2148,6 +2165,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
                     core->sphereAlphaProgram = true;
                 }
                 core->opaqueOcclusionClosestHit = kind == MegaGeometryKind::Indexed && opaqueShadowProgram;
+                core->waterGeometry = kind == MegaGeometryKind::Water;
                 core->materialOcclusionClosestHit = kind == MegaGeometryKind::Surface ||
                     (kind == MegaGeometryKind::Water && (variant.second & OptixUtil::ShaderFeatureWaterCaustics));
                 core->materialLayout = layout;
@@ -2238,6 +2256,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         if (!selectedShaderFeatures.count(key.first)) continue;
         std::vector<std::string> macros{"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=0"};
         if (variant.define) macros.emplace_back(variant.define);
+        if (key.second & OptixUtil::ShaderFeatureMeshWeather)
+            macros.emplace_back("--define-macro=ZENO_MESH_WEATHER=1");
         if (variant.kind == MegaGeometryKind::Water && (key.second & OptixUtil::ShaderFeatureOpenOcean))
             macros.emplace_back("--define-macro=ZENO_WATER_OPEN_OCEAN=1");
         if (variant.kind == MegaGeometryKind::Water && !(key.second & OptixUtil::ShaderFeatureHorizontalWater))
@@ -2922,14 +2942,15 @@ static void save_png_color(std::string path, int w, int h, float* ptr) {
 static void updateRayGen(bool aov, RaygenDenoiser denoiser) {
     using namespace OptixUtil;
 
-    const bool rain=state.params.rainBatch || usesRainLighting();
-    const auto newConfig = std::make_tuple(aov, denoiser, rain);
+    const bool rain=usesRainLighting(), meshWeather=usesMeshWeather();
+    const auto newConfig = std::make_tuple(aov, denoiser, rain, meshWeather);
     if (newConfig == raygenConfig) return;
     state.params.subframe_index = 0;
 
     auto source = sutil::lookupIncFile("PTKernel.cu");
     std::vector<std::string> macros {
         "--define-macro=ZENO_SCENE_RAIN="+std::to_string(rain),
+        "--define-macro=ZENO_SCENE_MESH_WEATHER="+std::to_string(meshWeather),
         "--define-macro=__AOV__="+std::to_string(aov),
         "--define-macro=DENOISE="+std::to_string(denoiser != RaygenDenoiser::None),
         "--define-macro=DLSS_RAYGEN="+std::to_string(denoiser == RaygenDenoiser::Dlss || denoiser == RaygenDenoiser::DlssReflected),
@@ -3163,34 +3184,8 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
 #endif
     }
     state.params.rainBatch=nullptr;
+    state.params.meshWeather={};
     state.params.water=defaultScene.water?defaultScene.water->launch():zeno_water_device::SceneLaunch{};
-    if(!debugView && !state.params.physical_camera_panorama_camera &&
-       state.params.cam.pitch==0.f && state.params.cam.yaw==0.f) {
-        const auto& p=state.params;
-        zeno::water::WeatherLight lighting{
-            p.usingHdrSky && p.skynx && p.skyny ? p.sky_texture : 0,
-            {p.sky_rotation[0],p.sky_rotation[1],p.sky_rotation[2]},p.sky_strength};
-        // Split the dominant source from the environment fill for ice crystals.
-        // The HDR highlight is stored in texture space, distant lights in world space.
-        const auto key=p.waveLight;
-        const bool fromSky=p.lightSelection.pmf(LightSelection::Group::Distant)==0.f;
-        if(key.w>0.f) {
-            lighting.keyFromSky=fromSky;
-            auto rotate=[&](const float4& r){return r.x*key.x+r.y*key.y+r.z*key.z;};
-            const auto& inv=p.sky_onitator;
-            lighting.key=fromSky?make_float3(rotate(inv[0]),rotate(inv[1]),rotate(inv[2])):make_float3(key);
-            lighting.irradiance=p.waveIrradiance*key.w;
-            lighting.radius=p.waveRadius;
-        }
-        if(lighting.sky) {
-            const auto e=lighting.irradiance;
-            const float peak=fromSky?.2722287f*e.x+.6740818f*e.y+.0536895f*e.z:0.f;
-            lighting.ambient=std::max(0.f,p.envavg*p.sky_strength-peak)*.07957747f;
-        }
-        state.params.water.precipitation=defaultScene.precipitation.project(defaultScene.water.get(),
-            defaultScene.weatherFields,p.cam,lighting,p.width,p.height,OptixUtil::context);
-        state.params.rainBatch=defaultScene.precipitation.rainBatch();
-    }
     updateRayGen(enable_output_aov, raygenDenoiser);
     if(waterChanged || megaSurfaceChanged) {
         state.params.subframe_index=0;state.params.history_samples=0;
@@ -3313,6 +3308,59 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
             bool(defaultScene.water || defaultScene.megaSurfaces), progressiveOcean, bool(defaultScene.water));
         state.dlssReset=false;
         state.dlssMaxBounce=state.params.max_bounce;
+    }
+    // Contact, precipitation projection and lighting all use this frame's IAS.
+    if(!debugView && !state.params.physical_camera_panorama_camera &&
+       state.params.cam.pitch==0.f && state.params.cam.yaw==0.f) {
+        const auto& p=state.params;
+        zeno::water::WeatherLight lighting{
+            p.usingHdrSky && p.skynx && p.skyny ? p.sky_texture : 0,
+            {p.sky_rotation[0],p.sky_rotation[1],p.sky_rotation[2]},p.sky_strength};
+        // Split the dominant source from the environment fill for ice crystals.
+        // The HDR highlight is stored in texture space, distant lights in world space.
+        const auto key=p.waveLight;
+        const bool fromSky=p.lightSelection.pmf(LightSelection::Group::Distant)==0.f;
+        if(key.w>0.f) {
+            lighting.keyFromSky=fromSky;
+            auto rotate=[&](const float4& r){return r.x*key.x+r.y*key.y+r.z*key.z;};
+            const auto& inv=p.sky_onitator;
+            lighting.key=fromSky?make_float3(rotate(inv[0]),rotate(inv[1]),rotate(inv[2])):make_float3(key);
+            lighting.irradiance=p.waveIrradiance*key.w;
+            lighting.radius=p.waveRadius;
+        }
+        if(lighting.sky) {
+            const auto e=lighting.irradiance;
+            const float peak=fromSky?.2722287f*e.x+.6740818f*e.y+.0536895f*e.z:0.f;
+            lighting.ambient=std::max(0.f,p.envavg*p.sky_strength-peak)*.07957747f;
+        }
+        auto& weather=state.params.meshWeather;
+        if(p.handle && usesMeshWeather() && defaultScene.hasPrecipitationReceivers()) {
+            using Map=zeno_water_device::WeatherMap;
+            static_assert(Map::side%3==0);
+            auto& precipitation=defaultScene.precipitation;
+            weather.map=precipitation.prepareMeshMap(p.cam);
+            // The camera-relative root revision changes on translation, refit
+            // or build, even if the traversable handle stays unchanged.
+            const auto revision=defaultScene.rootNode.revision;
+            if(!precipitation.meshMapCurrent(p.handle,revision)) {
+                CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(state.d_params.handle),&p,sizeof(Params),cudaMemcpyHostToDevice,0));
+                OPTIX_CHECK(optixLaunch(OptixUtil::pipeline,0,state.d_params.handle,sizeof(Params),&state.sbt,
+                                        Map::side,Map::side/3,3));
+                precipitation.meshMapBuilt(p.handle,revision);
+            }
+        }
+        auto traceSnow=[&](zeno_water_device::SnowQueue* queue) {
+            using Queue=zeno_water_device::SnowQueue;
+            constexpr unsigned slots=Queue::Capacity+Queue::SmallCapacity;
+            static_assert(slots%4==0);
+            weather.shadows=queue;
+            CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<void*>(state.d_params.handle),&p,sizeof(Params),cudaMemcpyHostToDevice,0));
+            OPTIX_CHECK(optixLaunch(OptixUtil::pipeline,0,state.d_params.handle,sizeof(Params),&state.sbt,slots/4,1,4));
+            weather.shadows=nullptr;
+        };
+        state.params.water.precipitation=defaultScene.precipitation.project(defaultScene.water.get(),
+            defaultScene.weatherFields,p.cam,lighting,p.width,p.height,OptixUtil::context,&weather,traceSnow);
+        state.params.rainBatch=defaultScene.precipitation.rainBatch();
     }
     constexpr int max_samples_once = Params::maxSamplesPerLaunch;
     const double stateSetupMs=setupCheckpoint();

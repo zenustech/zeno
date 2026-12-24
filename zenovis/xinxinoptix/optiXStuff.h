@@ -103,6 +103,7 @@ enum ShaderCompileFeature : unsigned int {
     ShaderFeatureWaterReflection = 1024u,
     ShaderFeatureWaterCrest = 4096u,
     ShaderFeatureWaterRain = 8192u,
+    ShaderFeatureMeshWeather = 16384u,
     ShaderFeaturesAll = ShaderFeatureSharc | ShaderFeatureCaustics | ShaderFeatureLocalLights | ShaderFeatureHorizontalWater | ShaderFeatureWaterWake
 };
 ////these are all material independent stuffs;
@@ -1859,6 +1860,7 @@ struct OptixShaderCore {
     bool sphereAlphaProgram=false;
     bool opaqueOcclusionClosestHit=false;
     bool materialOcclusionClosestHit=false;
+    bool waterGeometry=false;
 
     OptixShaderCore() {}
     ~OptixShaderCore() {

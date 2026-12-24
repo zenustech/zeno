@@ -256,6 +256,60 @@ __device__ bool settle(const Projection& p,const Receivers& water,const Snow& sn
     return true;
 }
 
+// Rewind along the flake's own path, including wind and flutter. Sampling
+// only the current XZ would slide landed crystals across a sloping roof.
+__device__ bool settleMesh(const Projection& p,const WeatherMap& map,const Snow& snow,
+                           float speed,float hz,float& phase,float3& center,Landing& landing) {
+    float level;
+    float2 slope;
+    if(!weatherSurface(map,center.x,center.z,level,slope))return false;
+    const float gap=center.y-level;
+    landing.age=-gap/speed;
+    if(gap>0.f) {
+        landing.normal=normalize(make_float3(-slope.x,1.f,-slope.y));
+        return true;
+    }
+    if(snow.melt==0.f)return true;
+    const float omega=6.28318531f*hz;
+    const float2 wobble=snowDrift(phase,snow.flutter);
+    auto position=[&](float t) {
+        const auto shift=snowDrift(phase-omega*t,snow.flutter)-wobble-p.wind*t;
+        return make_float3(center.x+shift.x,center.y+speed*t,center.z+shift.y);
+    };
+    // Bracket contact before refining. A crystal below the receiver for its
+    // entire lifetime has already melted, including under an overhang.
+    float lo=0.f,hi=snow.melt;
+    float low=gap,high=0.f;
+    const auto past=position(hi);
+    if(!weatherSurface(map,past.x,past.z,level,slope) || (high=past.y-level)<=0.f) {
+        landing.age=snow.melt;
+        return true;
+    }
+    float3 at{};
+    for(int k=0;k<7;++k) {
+        const float t=lo+(hi-lo)*(-low/(high-low));
+        at=position(t);
+        if(!weatherSurface(map,at.x,at.z,level,slope)) {
+            landing.age=snow.melt;
+            return true;
+        }
+        landing.age=t;
+        const float delta=at.y-level;
+        if(fabsf(delta)<.0001f)break;
+        if(delta>0.f){hi=t;high=delta;}
+        else {lo=t;low=delta;}
+    }
+    // Discontinuities are vertical edges, not landing surfaces.
+    if(fabsf(at.y-level)>.004f || dot(slope,slope)>2.5f) {
+        landing.age=snow.melt;
+        return true;
+    }
+    phase-=omega*landing.age;
+    landing.normal=normalize(make_float3(-slope.x,1.f,-slope.y));
+    center=make_float3(at.x,level,at.z)+fmaxf(.00065f,.00085f*dot(at,p.camera.front))*landing.normal;
+    return true;
+}
+
 constexpr float SnowCell=.5f;
 constexpr int SnowRadius=36;
 __device__ Flake projectFlake(const Projection& p,const Snow& snow,float lanes,const Receivers& water,
@@ -272,7 +326,7 @@ __device__ Flake projectFlake(const Projection& p,const Snow& snow,float lanes,c
     // Recycle well above and below the camera, with a fade at both ends.
     constexpr float period=16.f;
     const float y=remainderf(period*unit(id+3)-speed*snow.time-c.eye.y,period);
-    if(!water.count && y+c.eye.y<p.ground-.03f)return {};
+    if(!water.count && !water.mesh.heights && y+c.eye.y<p.ground-.03f)return {};
     constexpr float tau=6.28318531f;
     const float hz=.32f+.57f*unit(id+4);
     float phase=tau*(unit(id+5)+hz*snow.time);
@@ -281,9 +335,11 @@ __device__ Flake projectFlake(const Projection& p,const Snow& snow,float lanes,c
     float3 center={(ix+unit(id+6))*SnowCell+snow.drift.x-c.eye.x+wobble.x,y,
                    (iz+unit(id+7))*SnowCell+snow.drift.y-c.eye.z+wobble.y};
     Landing landing{};
-    const bool onWater=water.count && snow.melt>0.f && settle(p,water,snow,speed,hz,phase,center,landing);
-    const float melt=onWater?rain::fade(landing.age/snow.melt):0.f;
-    const float visibility=onWater?1.f-melt:rain::fade((y+c.eye.y-p.ground)*12.f);
+    const bool receiver=(water.mesh.heights && settleMesh(p,water.mesh,snow,speed,hz,phase,center,landing)) ||
+        (water.count && snow.melt>0.f && settle(p,water,snow,speed,hz,phase,center,landing));
+    if(receiver && landing.age>=snow.melt)return {};
+    const float melt=receiver && landing.age>0.f?rain::fade(landing.age/snow.melt):0.f;
+    const float visibility=receiver?1.f-melt:rain::fade((y+c.eye.y-p.ground)*12.f);
     if(visibility<=0.f)return {};
     const float z=dot(c.front,center);
     const float dist2=dot(center,center);
@@ -297,7 +353,7 @@ __device__ Flake projectFlake(const Projection& p,const Snow& snow,float lanes,c
     // moving the landed crystal along with its receiving surface.
     const auto velocity=p.wind+(tau*hz*flutter)*make_float2(
         .105f*cosf(phase)+.046f*cosf(2.f*phase),-.088f*sinf(phase)+.072f*cosf(3.f*phase));
-    const float exposure=onWater?fminf(snow.shutter,fmaxf(0.f,-2.f*landing.age)):snow.shutter;
+    const float exposure=receiver?fminf(snow.shutter,fmaxf(0.f,-2.f*landing.age)):snow.shutter;
     float3 travel=make_float3(velocity.x,-speed,velocity.y)*exposure;
     // Keep both endpoints in front of the projection plane at extreme winds.
     const float dz=fabsf(dot(c.front,travel));
@@ -310,7 +366,7 @@ __device__ Flake projectFlake(const Projection& p,const Snow& snow,float lanes,c
     // Keep its orientation independent of the viewer, including on landing.
     float tilt=1.44f*sinf(phase+tau*unit(id+10))*fminf(1.f,flutter);
     float3 right={1,0,0},up={0,0,-1},front={0,1,0};
-    if(onWater && landing.age>-.10f) {
+    if(receiver && landing.age>-.10f) {
         const float flat=rain::fade(1.f+10.f*landing.age);
         front=normalize(lerp(front,landing.normal,flat));
         const auto bend=(make_float3(0,1,0)+front)/(1.f+front.y);
@@ -390,7 +446,7 @@ __device__ void rasterFlake(const Projection& p,const Snow& snow,const Flake& f,
     unsigned light=f.light;
     if(f.size<8.f && snow.lighting.active()) {
         float alpha=1.f;
-        light=shadeIce(snow.lighting,frame,{},0.f,alpha);
+        light=shadeIce(snow.lighting,frame,{},0.f,alpha,f.light);
     }
     // The two original triangles share a plane. For a fixed pixel, both
     // depth and UV on that plane are affine in shutter time. Integrate the
@@ -432,7 +488,7 @@ __device__ void rasterFlake(const Projection& p,const Snow& snow,const Flake& f,
                 const auto ice=crystalDetail(image,q,f.size);
                 IceExit exit{};
                 if(f.size>65.f)exit=sheetExit(frame,ice,image,q,f.size,snow.lighting.source.key);
-                rgb=shadeIce(snow.lighting,frame,ice,f.size,alpha,exit);
+                rgb=shadeIce(snow.lighting,frame,ice,f.size,alpha,f.light,exit);
             }
             publishSnow(p,i,j,z,snow.lighting.active()?LitDrop:Snowflake,rgb,f.weight*alpha);
         }
@@ -460,7 +516,7 @@ __device__ void submitFlake(const Projection& p,const Snow& snow,const Flake& f,
     // Decouple sparse field generation from shading. When both queues fill,
     // immediately shade the overflow so no crystal is lost.
     const unsigned slot=atomicAdd(&close->smallCount,1u);
-    if(slot<CloseSnow::SmallCapacity)close->small[slot]=f;
+    if(slot<CloseSnow::SmallCapacity)close->smallFlakes[slot]=f;
     else rasterFlake(p,snow,f,0,1);
 }
 __global__ void shadeSmallSnow(Projection p,Snow snow,const CloseSnow* close) {
@@ -474,9 +530,10 @@ __global__ void shadeSmallSnow(Projection p,Snow snow,const CloseSnow* close) {
     const unsigned n=1+(warps-1-i)/count;
     const unsigned lane=threadIdx.x&31;
     const unsigned k=warp/count;
-    rasterFlake(p,snow,close->small[i],lane&15,16,2*k+(lane>>4),2*n);
+    rasterFlake(p,snow,close->smallFlakes[i],lane&15,16,2*k+(lane>>4),2*n);
 }
 __global__ void snowfall(Projection p,Snow snow,float lanes,Receivers water,CloseSnow* close) {
+    if(!(blockIdx.x|blockIdx.y|blockIdx.z|threadIdx.x|threadIdx.y))close->key=snow.lighting.source.key;
     unsigned seed,count;
     float airborne;
     const auto f=projectFlake(p,snow,lanes,water,seed,airborne,count);
@@ -505,7 +562,7 @@ __global__ void snowfall(Projection p,Snow snow,float lanes,Receivers water,Clos
     }
 }
 void projectSnow(Projection p,const Precipitation& f,const unsigned char* atlas,const Receivers& water,
-                 const IceLight& lighting,CloseSnow* close,bool solid=false) {
+                 const IceLight& lighting,CloseSnow* close,bool solid,const TraceSnowShadows& traceSnow) {
     Snow s{};
     s.lighting=lighting;
     s.shutter=f.shutter;s.clumping=f.clumping;
@@ -534,6 +591,7 @@ void projectSnow(Projection p,const Precipitation& f,const unsigned char* atlas,
     }
     launch(t,1.f-blend);
     launch(t-f.loopDuration,blend);
+    if(water.mesh.heights && lighting.active() && traceSnow)traceSnow(close);
     // At least one warp for each possible entry, even with a full queue.
     constexpr unsigned warpsPerBlock=4;
     constexpr unsigned blocks=(CloseSnow::SmallCapacity+warpsPerBlock-1)/warpsPerBlock;

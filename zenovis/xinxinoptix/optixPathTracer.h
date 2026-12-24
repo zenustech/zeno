@@ -215,6 +215,7 @@ struct Params
     unsigned int cluster_debug_view;
     zeno_cluster_device::MaterialLaunch cluster_materials;
     zeno_water_device::SceneLaunch water;
+    zeno_water_device::MeshWeather meshWeather;
     zeno_water_device::RainBatch* rainBatch;
     zeno_mega_surface::Launch megaSurfaces;
     zeno_path_sampling::Launch pathSampling;
@@ -312,6 +313,7 @@ struct HitGroupData
     float vdb_max_v[8];
     bool shadowClosestHit=false;
     bool sunInterface=false;
+    bool waterGeometry=false;
     uchar3 maskRGB{};
     float shadowTransparency = -1.f;
     const unsigned* materialValues = nullptr;
