@@ -1856,6 +1856,7 @@ struct OptixShaderCore {
     std::string _hittingEntry;
     std::string _shadingEntry;
     std::string _occlusionEntry;
+    bool sphereAlphaProgram=false;
     bool opaqueOcclusionClosestHit=false;
     bool materialOcclusionClosestHit=false;
 
@@ -1918,7 +1919,7 @@ struct OptixShaderCore {
                 _occlusionEntry, _hittingEntry, moduleIS, m_occlusion_hit_group,
                 materialOcclusionClosestHit?"__closesthit__shadow_material":
                     opaqueOcclusionClosestHit?"__closesthit__shadow_opaque":nullptr);
-            if (moduleIS == &sphere_ism && _occlusionEntry == "__anyhit__shadow_cutout")
+            if (sphereAlphaProgram)
                 createRTProgramGroups(context, module, "OPTIX_PROGRAM_GROUP_KIND_ANYHITGROUP",
                     "__anyhit__sphere_alpha", _hittingEntry, moduleIS, m_sphere_alpha_group);
 

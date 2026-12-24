@@ -12,7 +12,7 @@
 namespace zeno::water {
 void projectWeather(const Precipitation&,const std::vector<WeatherReceiver>&,const CameraInfo&,const WeatherLight&,
                     unsigned width,unsigned height,unsigned long long* layer,unsigned char*& flakes,
-                    OptixDeviceContext,std::shared_ptr<SnowMesh>*);
+                    OptixDeviceContext,std::shared_ptr<SnowMesh>*,RainWorkspace*&,std::shared_ptr<RainMesh>&,bool);
 void projectWaterLight(const zeno_water_device::Surface*,zeno_water_device::CausticMap,float,uint2*,
                        zeno_water_device::ReflectionField,ushort4*,float*,bool);
 namespace {
@@ -415,6 +415,9 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
 }
 void PrecipitationRuntime::clear() {
     meshes.reset();
+    rainMesh.reset();
+    if(rainWorkspace)cudaFreeAsync(rainWorkspace,0);
+    rainWorkspace=nullptr;
     if(layer)cudaFreeAsync(layer,0);
     if(flakes)cudaFreeAsync(flakes,0);
     layer=nullptr;flakes=nullptr;pixels=0;
@@ -455,7 +458,7 @@ unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
             field.receivers.push_back(r);
         });
     }
-    bool active=false,snow=false;
+    bool active=false,snow=false,rain=false;
     for(const auto& [key,f]:fields) {
         if(f.settings.rate<=0.f || f.settings.visibility<=0.f || !width || !height)continue;
         if(!active) {
@@ -470,10 +473,12 @@ unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
             active=true;
         }
         snow|=f.settings.snow;
-        projectWeather(f.settings,f.receivers,camera,lighting,width,height,layer,flakes,context,&meshes);
+        projectWeather(f.settings,f.receivers,camera,lighting,width,height,layer,flakes,context,&meshes,rainWorkspace,rainMesh,!rain);
+        rain|=!f.settings.snow;
     }
     if(!active)clear();
     else if(!snow && flakes){meshes.reset();check(cudaFreeAsync(flakes,0));flakes=nullptr;}
+    if(!rain && rainWorkspace){rainMesh.reset();check(cudaFreeAsync(rainWorkspace,0));rainWorkspace=nullptr;}
     return layer;
 }
 

@@ -153,6 +153,8 @@ struct PickInfo {
     uint4 meta;
 };
 
+namespace zeno_water_device { struct RainBatch; }
+
 struct Params
 {
     // CPU and raygen share this bound. Larger frame sample counts use successive launches.
@@ -213,6 +215,7 @@ struct Params
     unsigned int cluster_debug_view;
     zeno_cluster_device::MaterialLaunch cluster_materials;
     zeno_water_device::SceneLaunch water;
+    zeno_water_device::RainBatch* rainBatch;
     zeno_mega_surface::Launch megaSurfaces;
     zeno_path_sampling::Launch pathSampling;
 

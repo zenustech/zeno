@@ -4,6 +4,7 @@
 #include <cuda_gl_interop.h>
 #include <cuda_runtime.h>
 #include "ClusterProfiling.h"
+#include "RainBatch.h"
 #include <zeno/utils/FrameCapture.h>
 #include <zenovis/CameraSession.h>
 
@@ -116,7 +117,7 @@ namespace xinxinoptix {
 
 
 enum class RaygenDenoiser { None, Optix, Dlss, DlssReflected };
-static auto raygenConfig = std::make_tuple(false, RaygenDenoiser::None);
+static auto raygenConfig = std::make_tuple(false, RaygenDenoiser::None, false);
 
 bool resize_dirty = false;
 bool minimized    = false;
@@ -630,8 +631,14 @@ static void launchSubframe( uchar4* result_buffer_data, PathTracerState& state, 
     state.params.denoise = denoise;
     if(denoise == true) state.params.outside_random_number = 0;
     
-        {
-            CUDA_CHECK( cudaMemcpyAsync((void*)state.d_params.handle, &state.params, sizeof( Params ), cudaMemcpyHostToDevice, 0) );
+        CUDA_CHECK(cudaMemcpyAsync((void*)state.d_params.handle,&state.params,sizeof(Params),cudaMemcpyHostToDevice,0));
+        if(state.params.rainBatch) {
+            // Once per projection, even if this frame has multiple sample launches.
+            // All producers precede the existing nonblocking ray-stream fence.
+            OPTIX_CHECK(optixLaunch(OptixUtil::pipeline,0,state.d_params.handle,sizeof(Params),&state.sbt,
+                                    zeno_water_device::RainBatch::launchWidth,1,2));
+            defaultScene.precipitation.shadeRain(state.params.cam,state.params.width,state.params.height,0);
+            state.params.rainBatch=nullptr;
         }
         const auto uploaded=std::chrono::steady_clock::now();
         if(uploadMs)*uploadMs+=std::chrono::duration<double,std::milli>(uploaded-begin).count();
@@ -1861,6 +1868,20 @@ static unsigned waterFeatures()
     return features;
 }
 
+// Keep the larger OptiX continuation stack and extra compilation out of
+// scenes with no airborne rain. Including inactive cameras here avoids
+// re-specializing the pipeline on each debug view switch.
+static bool usesRainLighting() {
+    const auto active=[](const zeno::water::Precipitation& f) {
+        return !f.snow && f.rate>0.f && f.visibility>0.f;
+    };
+    for(const auto& field:defaultScene.weatherFields)
+        if(active(field.second))return true;
+    for(const auto& water:defaultScene.waterSettings)
+        if(active(water.second.weather))return true;
+    return false;
+}
+
 static bool shaderSharcSupport()
 {
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
@@ -2032,9 +2053,9 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         OptixUtil::d_sharc_update_raygen_record.reset();
 #endif
 
-        OptixUtil::_compile_group.run([&] () {
-
+        OptixUtil::_compile_group.run([&, rain=usesRainLighting()] () {
             const std::vector<std::string> raygen_macros {
+                "--define-macro=ZENO_SCENE_RAIN="+std::to_string(rain),
                 "--define-macro=__AOV__=0",
                 "--define-macro=DENOISE=0",
                 "--define-macro=SHARC_UPDATE_PASS=0",
@@ -2046,7 +2067,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
                 "PTKernel.cu",
                 raygen_macros)) throw std::runtime_error("base ray module failed to compile");
 
-            raygenConfig = {false, RaygenDenoiser::None};
+            raygenConfig = {false, RaygenDenoiser::None, rain};
             OptixUtil::createRenderGroups(OptixUtil::context, OptixUtil::raygen_module);
         });
 
@@ -2122,8 +2143,10 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
                 auto core = std::make_shared<OptixUtil::OptixShaderCore>(
                     sutil::lookupIncFile("DeflMatShader.cu"), "__closesthit__radiance", "__anyhit__shadow_cutout");
                 const auto kind = std::get<2>(variant.first);
-                if (std::get<1>(variant.first) == ShaderMark::Sphere)
+                if (std::get<1>(variant.first) == ShaderMark::Sphere) {
                     core->moduleIS = &OptixUtil::sphere_ism;
+                    core->sphereAlphaProgram = true;
+                }
                 core->opaqueOcclusionClosestHit = kind == MegaGeometryKind::Indexed && opaqueShadowProgram;
                 core->materialOcclusionClosestHit = kind == MegaGeometryKind::Surface ||
                     (kind == MegaGeometryKind::Water && (variant.second & OptixUtil::ShaderFeatureWaterCaustics));
@@ -2899,12 +2922,14 @@ static void save_png_color(std::string path, int w, int h, float* ptr) {
 static void updateRayGen(bool aov, RaygenDenoiser denoiser) {
     using namespace OptixUtil;
 
-    const auto newConfig = std::make_tuple(aov, denoiser);
+    const bool rain=state.params.rainBatch || usesRainLighting();
+    const auto newConfig = std::make_tuple(aov, denoiser, rain);
     if (newConfig == raygenConfig) return;
     state.params.subframe_index = 0;
 
     auto source = sutil::lookupIncFile("PTKernel.cu");
     std::vector<std::string> macros {
+        "--define-macro=ZENO_SCENE_RAIN="+std::to_string(rain),
         "--define-macro=__AOV__="+std::to_string(aov),
         "--define-macro=DENOISE="+std::to_string(denoiser != RaygenDenoiser::None),
         "--define-macro=DLSS_RAYGEN="+std::to_string(denoiser == RaygenDenoiser::Dlss || denoiser == RaygenDenoiser::DlssReflected),
@@ -3064,7 +3089,6 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
     RaygenDenoiser raygenDenoiser = denoise ? RaygenDenoiser::Optix : RaygenDenoiser::None;
     if (useDlss)
         raygenDenoiser = state.dlss->reflectionMotionEnabled() ? RaygenDenoiser::DlssReflected : RaygenDenoiser::Dlss;
-    updateRayGen(enable_output_aov, raygenDenoiser);
     const bool viewMoving=camera_changed||resize_dirty;
     const bool pickingForFrame=state.params.click_dirty;
     updateState( *output_buffer_o, state.params, enable_output_aov );
@@ -3138,6 +3162,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         state.sharc_reset_pending=true;
 #endif
     }
+    state.params.rainBatch=nullptr;
     state.params.water=defaultScene.water?defaultScene.water->launch():zeno_water_device::SceneLaunch{};
     if(!debugView && !state.params.physical_camera_panorama_camera &&
        state.params.cam.pitch==0.f && state.params.cam.yaw==0.f) {
@@ -3150,6 +3175,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         const auto key=p.waveLight;
         const bool fromSky=p.lightSelection.pmf(LightSelection::Group::Distant)==0.f;
         if(key.w>0.f) {
+            lighting.keyFromSky=fromSky;
             auto rotate=[&](const float4& r){return r.x*key.x+r.y*key.y+r.z*key.z;};
             const auto& inv=p.sky_onitator;
             lighting.key=fromSky?make_float3(rotate(inv[0]),rotate(inv[1]),rotate(inv[2])):make_float3(key);
@@ -3163,7 +3189,9 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         }
         state.params.water.precipitation=defaultScene.precipitation.project(defaultScene.water.get(),
             defaultScene.weatherFields,p.cam,lighting,p.width,p.height,OptixUtil::context);
+        state.params.rainBatch=defaultScene.precipitation.rainBatch();
     }
+    updateRayGen(enable_output_aov, raygenDenoiser);
     if(waterChanged || megaSurfaceChanged) {
         state.params.subframe_index=0;state.params.history_samples=0;
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC

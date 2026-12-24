@@ -241,8 +241,20 @@ static __forceinline__ __device__ void rrWritePrimaryMaterial(const RadiancePRD&
 }
 #endif
 
+#if !SHARC_UPDATE_PASS && ZENO_SCENE_RAIN
+#include "RainScene.h"
+#endif
+
 extern "C" __global__ void __raygen__rg()
 {
+#if !SHARC_UPDATE_PASS && ZENO_SCENE_RAIN
+    // The main frame is a 2D launch. A separate two-slice dispatch
+    // reuses its scene, shader binding table and launch parameters.
+    if(optixGetLaunchDimensions().z==2) {
+        rainLight::run();
+        return;
+    }
+#endif
     const auto w = params.width;
     const auto h = params.height;
 

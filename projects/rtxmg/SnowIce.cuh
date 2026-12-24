@@ -23,7 +23,7 @@ __device__ void publish(const Projection& p,int x,int y,float depth,WeatherKind 
 }
 
 constexpr int LensWidth=96,LensHeight=48;
-__device__ float3 lensSky(const WeatherLight& light,const float4* map,float3 d) {
+__device__ float4 lensSample(const WeatherLight& light,const float4* map,float3 d) {
     const auto& m=light.rotation;
     const float3 w=make_float3(dot(make_float3(m[0]),d),dot(make_float3(m[1]),d),dot(make_float3(m[2]),d));
     const float u=1.25f+atan2f(w.z,w.x)*.15915494309f;
@@ -32,7 +32,10 @@ __device__ float3 lensSky(const WeatherLight& light,const float4* map,float3 d) 
     const int i=int(x)%LensWidth,j=min(int(y),LensHeight-2),k=(i+1)%LensWidth;
     const float fx=x-int(x),fy=y-j;
     const float4* row=map+j*LensWidth;
-    return make_float3(lerp(lerp(row[i],row[k],fx),lerp(row[i+LensWidth],row[k+LensWidth],fx),fy));
+    return lerp(lerp(row[i],row[k],fx),lerp(row[i+LensWidth],row[k+LensWidth],fx),fy);
+}
+__device__ float3 lensSky(const WeatherLight& light,const float4* map,float3 d) {
+    return make_float3(lensSample(light,map,d));
 }
 __device__ unsigned weatherRGB(float3 rgb) {
     const uchar4 t=packReflection(rgb);

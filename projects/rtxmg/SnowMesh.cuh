@@ -2,41 +2,12 @@
 // remain fixed as the field animates. Rays move into each crystal's local frame.
 #pragma once
 #include <algorithm>
-#include <optix_stubs.h>
-#include <optix_stack_size.h>
+#include "WeatherTracer.cuh"
 #include "SnowTrace.inc"
 namespace zeno::water {
 using namespace snow;
 using namespace zeno_water_device;
 namespace {
-void meshCheck(cudaError_t e) {
-    if(e!=cudaSuccess)throw std::runtime_error(std::string("Crystal CUDA: ")+cudaGetErrorString(e));
-}
-void meshCheck(OptixResult e,const char* log="") {
-    if(e!=OPTIX_SUCCESS)throw std::runtime_error(std::string("Crystal OptiX: ")+optixGetErrorName(e)+" "+log);
-}
-struct SnowBuffer {
-    CUdeviceptr address=0;
-    size_t capacity=0;
-    SnowBuffer()=default;
-    SnowBuffer(const SnowBuffer&)=delete;
-    SnowBuffer& operator=(const SnowBuffer&)=delete;
-    ~SnowBuffer(){if(address)cudaFreeAsync(as<void>(),0);}
-    template<class T> T* as()const{return reinterpret_cast<T*>(address);}
-    void reserve(size_t bytes) {
-        if(bytes<=capacity)return;
-        if(address)meshCheck(cudaFreeAsync(as<void>(),0));
-        address=0;capacity=0;
-        void* p=nullptr;
-        meshCheck(cudaMallocAsync(&p,bytes,0));
-        address=reinterpret_cast<CUdeviceptr>(p);
-        capacity=bytes;
-    }
-    void upload(const void* data,size_t bytes) {
-        reserve(bytes);
-        meshCheck(cudaMemcpyAsync(as<void>(),data,bytes,cudaMemcpyHostToDevice,0));
-    }
-};
 // Store one 30-degree wedge. Mirroring about a branch and repeating at
 // 60-degree intervals joins identical heights on both radial boundaries.
 constexpr int Cells=128,Grid=Cells+1,Side=Grid*Grid;
@@ -119,67 +90,11 @@ __global__ void prepareSnow(SnowLaunch launch,SnowWork* work) {
 }
 } // namespace
 
-struct SnowMesh {
-    OptixDeviceContext context=nullptr;
-    OptixPipeline pipeline=nullptr;
-    OptixModule module=nullptr;
-    OptixProgramGroup groups[3]{};
-    OptixShaderBindingTable sbt{};
-    SnowBuffer records,params,geometry,handles,scene;
-    ~SnowMesh() {
-        if(pipeline)optixPipelineDestroy(pipeline);
-        for(auto g:groups)if(g)optixProgramGroupDestroy(g);
-        if(module)optixModuleDestroy(module);
-    }
-    void compile() {
-        OptixPipelineCompileOptions options{};
-        options.traversableGraphFlags=OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
-        options.numAttributeValues=2;
-        options.usesPrimitiveTypeFlags=unsigned(OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE);
-        options.numPayloadValues=4;
-        options.pipelineLaunchParamsVariableName="snowLaunch";
-        OptixModuleCompileOptions mo{};
-        char log[4096]{};
-        size_t len=sizeof(log);
-        meshCheck(optixModuleCreate(context,&mo,&options,reinterpret_cast<const char*>(snowPtx),
-                                    sizeof(snowPtx),log,&len,&module),log);
-        OptixProgramGroupDesc desc[3]{};
-        desc[0].kind=OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-        desc[0].raygen.module=module;
-        desc[0].raygen.entryFunctionName="__raygen__snow";
-        desc[1].kind=OPTIX_PROGRAM_GROUP_KIND_MISS;
-        desc[2].kind=OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-        desc[2].hitgroup.moduleCH=module;
-        desc[2].hitgroup.entryFunctionNameCH="__closesthit__facet";
-        OptixProgramGroupOptions pg{};
-        len=sizeof(log);
-        meshCheck(optixProgramGroupCreate(context,desc,3,&pg,log,&len,groups),log);
-        OptixPipelineLinkOptions link{};
-        link.maxTraceDepth=1;
-        len=sizeof(log);
-        meshCheck(optixPipelineCreate(context,&options,&link,groups,3,log,&len,&pipeline),log);
-        OptixStackSizes sizes{};
-        constexpr size_t stride=OPTIX_SBT_RECORD_HEADER_SIZE;
-        alignas(OPTIX_SBT_RECORD_ALIGNMENT) unsigned char headers[3][stride]{};
-        for(int i=0;i<3;++i) {
-            meshCheck(optixUtilAccumulateStackSizes(groups[i],&sizes,pipeline));
-            meshCheck(optixSbtRecordPackHeader(groups[i],headers[i]));
-        }
-        unsigned a,b,c;
-        meshCheck(optixUtilComputeStackSizes(&sizes,1,0,0,&a,&b,&c));
-        meshCheck(optixPipelineSetStackSize(pipeline,a,b,c,2));
-        records.upload(headers,sizeof(headers));
-        sbt.raygenRecord=records.address;
-        sbt.missRecordBase=records.address+stride;
-        sbt.hitgroupRecordBase=records.address+2*stride;
-        sbt.missRecordCount=sbt.hitgroupRecordCount=1;
-        sbt.missRecordStrideInBytes=sbt.hitgroupRecordStrideInBytes=stride;
-    }
-
+struct SnowMesh : WeatherTracer {
+    WeatherBuffer geometry,handles,scene;
     void init(OptixDeviceContext ctx,const unsigned char* atlas) {
-        context=ctx;
-        compile();
-        SnowBuffer counts,vertices,indices,scratch;
+        compile(ctx,snowPtx,sizeof(snowPtx),"snowLaunch","__raygen__snow","__closesthit__facet",false);
+        WeatherBuffer counts,vertices,indices,scratch;
         unsigned totals[Variants];
         counts.reserve(sizeof(totals));
         meshCheck(cudaMemsetAsync(counts.as<void>(),0,sizeof(totals)));
@@ -222,7 +137,7 @@ struct SnowMesh {
             meshCheck(optixAccelBuild(context,0,&opts,&input,1,scratch.address,temp,
                 geometry.address+offsets[i],sizes[i].outputSizeInBytes,gas+i,nullptr,0));
         }
-        SnowBuffer instances;
+        WeatherBuffer instances;
         instances.reserve(12*Variants*sizeof(OptixInstance));
         handles.upload(gas,sizeof(gas));
         placeSectors<<<Variants,12>>>(instances.as<OptixInstance>(),handles.as<OptixTraversableHandle>());

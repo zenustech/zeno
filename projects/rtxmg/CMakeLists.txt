@@ -129,20 +129,26 @@ if(TARGET zeno)
 endif()
 
 # Compile the isolated crystal raygen once, independent of editable materials.
-set(snow_ptx "${CMAKE_CURRENT_BINARY_DIR}/SnowTrace.ptx")
-set(snow_header "${CMAKE_CURRENT_BINARY_DIR}/SnowTrace.inc")
 find_program(ZENO_BIN2C bin2c HINTS "${CUDAToolkit_BIN_DIR}" REQUIRED)
-add_custom_command(OUTPUT "${snow_header}"
-  COMMAND "${CMAKE_CUDA_COMPILER}" --ptx --std=c++17 --gpu-architecture=compute_75
-          "-I${ZENO_CLUSTER_ROOT}/zenovis/xinxinoptix/include"
-          "-I${ZENO_CLUSTER_ROOT}/zenovis/xinxinoptix/SDK"
-          -DNOMINMAX -o "${snow_ptx}" "${CMAKE_CURRENT_SOURCE_DIR}/SnowTrace.cu"
-  COMMAND "${CMAKE_COMMAND}" "-DBIN2C=${ZENO_BIN2C}" "-DPTX=${snow_ptx}" "-DEMBEDDED=${snow_header}"
-          -P "${CMAKE_CURRENT_SOURCE_DIR}/EmbedSnow.cmake"
-  DEPENDS SnowTrace.cu SnowIce.cuh WaterScene.h WaterDevice.h WaterRain.h WaterWake.h
-          WaterSettings.h WaterSurface.h EmbedSnow.cmake "${ZENO_CLUSTER_ROOT}/zenovis/xinxinoptix/RenderCamera.h"
-  BYPRODUCTS "${snow_ptx}" VERBATIM)
-add_library(zeno_water_surface STATIC WaterSurface.cu WaterScene.cpp WaterReconstruction.cu WaterCaustics.cu WaterRain.cu "${snow_header}")
+function(zeno_precipitation_ptx name symbol)
+  set(ptx "${CMAKE_CURRENT_BINARY_DIR}/${name}Trace.ptx")
+  set(header "${CMAKE_CURRENT_BINARY_DIR}/${name}Trace.inc")
+  add_custom_command(OUTPUT "${header}"
+    COMMAND "${CMAKE_CUDA_COMPILER}" --ptx --std=c++17 --gpu-architecture=compute_75
+            "-I${ZENO_CLUSTER_ROOT}/zenovis/xinxinoptix/include"
+            "-I${ZENO_CLUSTER_ROOT}/zenovis/xinxinoptix/SDK"
+            -DNOMINMAX -o "${ptx}" "${CMAKE_CURRENT_SOURCE_DIR}/${name}Trace.cu"
+    COMMAND "${CMAKE_COMMAND}" "-DBIN2C=${ZENO_BIN2C}" "-DPTX=${ptx}" "-DEMBEDDED=${header}" "-DSYMBOL=${symbol}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/EmbedSnow.cmake"
+    DEPENDS ${name}Trace.cu ${ARGN} SnowIce.cuh WaterScene.h WaterDevice.h WaterRain.h WaterWake.h
+            WaterSettings.h WaterSurface.h EmbedSnow.cmake "${ZENO_CLUSTER_ROOT}/zenovis/xinxinoptix/RenderCamera.h"
+    BYPRODUCTS "${ptx}" VERBATIM)
+  set(${name}_header "${header}" PARENT_SCOPE)
+endfunction()
+zeno_precipitation_ptx(Snow snowPtx)
+zeno_precipitation_ptx(Rain rainPtx RainStreak.cuh RainBatch.h RainOptics.cuh)
+add_library(zeno_water_surface STATIC WaterSurface.cu WaterScene.cpp WaterReconstruction.cu WaterCaustics.cu WaterRain.cu
+            "${Snow_header}" "${Rain_header}")
 target_compile_features(zeno_water_surface PUBLIC cxx_std_17)
 target_include_directories(zeno_water_surface PRIVATE "${CMAKE_CURRENT_BINARY_DIR}" "${ZENO_CLUSTER_ROOT}/zenovis/xinxinoptix/SDK")
 set_target_properties(zeno_water_surface PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON
