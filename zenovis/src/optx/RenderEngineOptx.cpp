@@ -397,8 +397,27 @@ struct GraphicsManager {
                     if(material.empty())material=ud.get2<std::string>("Material_0","");
                     const auto settings=Json::parse(ud.get2<std::string>("megaSurfaceSettings"));
                     std::shared_ptr<zeno::mega::SnowSource> snow;
+                    std::shared_ptr<zeno::mega::SnowContacts> contacts;
                     if(settings.contains("snow")) {
                         const auto& field=settings.at("snow");
+                        if(field.contains("contacts") && !field.at("contacts").empty()) {
+                            contacts=std::make_shared<zeno::mega::SnowContacts>();
+                            for(const auto& item:field.at("contacts")) {
+                                // Legacy graph caches hold analytic 12-value sweeps.
+                                if(item.size()!=12 && item.size()!=14)
+                                    throw std::runtime_error("Invalid snow contact");
+                                zeno::snow::Sweep span{};
+                                for(size_t i=0;i<item.size();++i)span[i]=item.at(i).get<float>();
+                                if(!(span[12]>=0 && span[12]<=contacts->profiles.size()+1 &&
+                                     span[12]==std::floor(span[12]) && std::isfinite(span[13])))
+                                    throw std::runtime_error("Invalid snow profile index or roll");
+                                if(span[12]>contacts->profiles.size()) {
+                                    const auto key="snowProfile"+std::to_string(contacts->profiles.size());
+                                    contacts->profiles.push_back(zeno::snow::Profile::decode(ud.get2<std::string>(key)));
+                                }
+                                zeno::snow::appendSweep(contacts->spans,span);
+                            }
+                        }
                         snow=std::make_shared<zeno::mega::SnowSource>();
                         snow->wind=field.at("wind").get<std::array<float,2>>();
                         snow->cover=field.at("cover");
@@ -427,7 +446,8 @@ struct GraphicsManager {
                             }
                         }
                     }
-                    defaultScene.preloadMegaSurface(key,settings,material,ud.get2<std::string>("ObjectName",key),std::move(snow));return;
+                    defaultScene.preloadMegaSurface(key,settings,material,ud.get2<std::string>("ObjectName",key),
+                                                    std::move(snow),std::move(contacts));return;
                 }
                 if(prim_in0->userData().get2<std::string>("ResourceType","")=="Precipitation") {
                     defaultScene.preloadPrecipitation(key,Json::parse(prim_in0->userData().get2<std::string>("precipitationSettings")));

@@ -261,42 +261,65 @@ struct TrackMap {
   };
   using Tiles=std::map<std::pair<int,int>,Tile>;
   Tiles cached;
-  Buffer directory,depths;
+  Buffer directory,depths,relief;
   Tracks field{};
   std::shared_ptr<const SnowContacts> history;
   void update(Deposit d,const std::shared_ptr<const SnowContacts>& contacts,cudaStream_t stream) {
     if(sameContacts(history,contacts))return;
     if(!contacts) {
       history.reset(); field={}; cached.clear();
-      directory.release(stream); depths.release(stream);
+      directory.release(stream); depths.release(stream); relief.release(stream);
       return;
     }
-    // Keep full 7.8 mm samples only where needed. If the track spans a very
+    const bool unchanged=history && history->profiles==contacts->profiles;
+    if(!unchanged) {
+      std::vector<short> samples;
+      for(const auto& p:contacts->profiles)
+        samples.insert(samples.end(),p.heights.begin(),p.heights.end());
+      if(samples.empty())relief.release(stream);
+      else relief.upload(samples,stream);
+    }
+    std::vector<Relief> profiles;
+    size_t offset=0;
+    for(const auto& p:contacts->profiles) {
+      profiles.push_back({ptr<short>(relief.p)+offset,p.columns,p.rows});
+      offset+=p.heights.size();
+    }
+    // Use 1.95 mm samples for tread and sole relief. If the track spans a very
     // large area, coarsen the whole map instead of dropping older prints.
     Tiles bins;
     std::vector<Stamp> shapes;
-    shapes.reserve(contacts->size());
+    shapes.reserve(contacts->spans.size());
     int x0=0,x1=0,z0=0,z1=0;
-    float scale=128.f;
+    float scale=profiles.empty()?128.f:512.f;
     for(;;scale*=.5f) {
       bins.clear();
       shapes.clear();
       const float perMetre=scale/TileCells;
       bool retry=false;
-      for(const auto& s:*contacts) {
+      for(const auto& s:contacts->spans) {
         const float a=s[8]*.01745329252f;
         const auto start=make_float3(s[0],s[1],s[2]);
         const auto step=make_float3(s[3],s[4],s[5])-start;
         const float l2=step.x*step.x+step.z*step.z;
-        const Stamp stamp{start,step,l2>1.e-12f?1.f/l2:0.f,.5f*s[6],.5f*s[7],
+        Stamp stamp{start,step,l2>1.e-12f?1.f/l2:0.f,.5f*s[6],.5f*s[7],
             sinf(a),cosf(a),tanf(s[9]*.01745329252f),s[10],int(s[11])};
+        if(s[12]>0.f) {
+          stamp.relief=profiles.at(size_t(s[12])-1);
+          stamp.roll=s[13];
+        }
         shapes.push_back(stamp);
         const float pad=.6f*(s[6]+s[7])+4.f/scale;
         const float span=d.side/d.scale;
-        const float l=fmaxf(0.f,fminf(s[0],s[3])-d.left-pad);
-        const float r=fminf(span,fmaxf(s[0],s[3])-d.left+pad);
-        const float b=fmaxf(0.f,fminf(s[2],s[5])-d.back-pad);
-        const float f=fminf(span,fmaxf(s[2],s[5])-d.back+pad);
+        const float extent=stamp.halfWidth+(stamp.shape==2 ? wheelShoulder(stamp.halfWidth) : 0.f);
+        const float px=stamp.relief.samples ?
+            fabsf(stamp.fz)*extent+fabsf(stamp.fx)*stamp.halfLength+4.f/scale:pad;
+        const float pz=stamp.relief.samples ?
+            fabsf(stamp.fx)*extent+fabsf(stamp.fz)*stamp.halfLength+4.f/scale:pad;
+        const float l=fmaxf(0.f,fminf(s[0],s[3])-d.left-px);
+        const float r=fminf(span,fmaxf(s[0],s[3])-d.left+px);
+        const float b=fmaxf(0.f,fminf(s[2],s[5])-d.back-pz);
+        const float f=fminf(span,fmaxf(s[2],s[5])-d.back+pz);
         if(l>r || b>f)continue;
         const int left=int(l*perMetre),right=int(r*perMetre);
         const int back=int(b*perMetre),front=int(f*perMetre);
@@ -329,13 +352,13 @@ struct TrackMap {
     // the frame's contact list, without relying on presentation order.
     const size_t bytes=bins.size()*TilePitch*TilePitch*sizeof(short);
     std::vector<bool> used(bins.size());
-    if(history && field.scale==scale && depths.bytes>=bytes) {
+    if(unchanged && field.scale==scale && depths.bytes>=bytes) {
       for(auto& [coord,tile]:bins) {
         const auto old=cached.find(coord);
         if(old==cached.end() || size_t(old->second.slot)>=used.size())continue;
         const auto& prev=old->second.spans;
         if(prev.size()==tile.spans.size() && std::equal(prev.begin(),prev.end(),tile.spans.begin(),
-            [&](unsigned a,unsigned b){return (*history)[a]==(*contacts)[b];})) {
+            [&](unsigned a,unsigned b){return history->spans[a]==contacts->spans[b];})) {
           tile.slot=old->second.slot;
           used[tile.slot]=true;
         }

@@ -3,6 +3,7 @@
 #include "MegaSurfaceDevice.h"
 #include "WaterSurface.h"
 #include "PublishedInstances.h"
+#include "SnowContact.h"
 #include <optix_types.h>
 #include <functional>
 
@@ -31,7 +32,13 @@ struct SnowSource {
 };
 // Swept contact in receiver space. Kept out of SnowSource so a step never
 // invalidates the topology, limit patches or undisturbed deposition.
-using SnowContacts = std::vector<std::array<float,12>>;
+struct SnowContacts {
+  std::vector<zeno::snow::Sweep> spans;
+  std::vector<zeno::snow::Profile> profiles;
+  bool operator==(const SnowContacts& b) const {
+    return spans==b.spans && profiles==b.profiles;
+  }
+};
 inline bool sameContacts(const std::shared_ptr<const SnowContacts>& a,
                          const std::shared_ptr<const SnowContacts>& b) {
   return a==b || (a && b && *a==*b);

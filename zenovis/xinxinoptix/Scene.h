@@ -214,7 +214,8 @@ public:
     std::unique_ptr<zeno::mega::SurfaceScene> megaSurfaces;
     bool megaSurfaceRootDirty=false;
     void preloadMegaSurface(const std::string& key,const Json& json,const std::string& material,const std::string& name,
-                            std::shared_ptr<zeno::mega::SnowSource> snow={}) {
+                            std::shared_ptr<zeno::mega::SnowSource> snow={},
+                            std::shared_ptr<const zeno::mega::SnowContacts> contacts={}) {
         zeno::mega::SurfaceSettings s;s.source=json.at("source");s.frame=json.at("frame");s.edgePixels=json.at("edgePixels");
         s.budgetMiB=json.at("budgetMiB");s.subdivision=json.at("subdivision");s.sourceMaterials=json.at("sourceMaterials").get<bool>()&&material.empty();
         s.playback=zeno::mega::playbackMode(json.value("playback",json.value("loop",true)?"Loop":"Hold"));
@@ -222,10 +223,7 @@ public:
             s.instances.push_back({instance.at("transform").get<zeno::mega::Matrix>(),instance.value("frameOffset",0.f)});
         const std::lock_guard<std::mutex> guard(registrationMutex());
         if (snow) {
-            const auto& field=json.at("snow");
-            if (field.contains("contacts") && !field.at("contacts").empty())
-                s.contacts=std::make_shared<const zeno::mega::SnowContacts>(
-                    field.at("contacts").get<zeno::mega::SnowContacts>());
+            s.contacts=std::move(contacts);
             // Frame keys change during playback. Resolve metadata-only cache
             // deltas against the same stable object used by SurfaceScene.
             for (const auto& [owner, objectName] : megaSurfaceNames) {

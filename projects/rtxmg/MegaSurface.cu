@@ -309,7 +309,8 @@ __global__ void stencils(unsigned count, const int *offsets, const int *indices,
 }
 __device__ __forceinline__ unsigned selectRate(unsigned i, unsigned rate,
     const CornerSample *corners, const float *transforms, unsigned placements,
-    float3 eye, float projection, float pixels,float sampleDensity,SnowTracks tracks) {
+    float3 eye, float projection, float pixels, float sampleDensity,
+    SnowTracks tracks, float reliefRatio) {
   if (!rate)
     return 0;
   float3 center{};
@@ -323,7 +324,7 @@ __device__ __forceinline__ unsigned selectRate(unsigned i, unsigned rate,
     radius = fmaxf(radius, length(p[k] - center));
     edge = fmaxf(edge, length(p[k] - p[(k + 1) & 3]));
   }
-  float demand = 1;
+  float demand = 0;
   for (unsigned instance = 0; instance < placements; ++instance) {
     const auto m = transforms + instance * 12;
     const auto world = project(m, center);
@@ -336,13 +337,26 @@ __device__ __forceinline__ unsigned selectRate(unsigned i, unsigned rate,
   // A near-plane crossing should not tessellate a snow patch many orders
   // of magnitude beyond the resolution of its physical height samples.
   if(tracks.tiles) {
+    // Only spend the contact allowance on patches overlapping the track.
+    // A bounding sphere also catches many flat patches beside a diagonal rut.
+    float2 lo=make_float2(p[0].x,p[0].z),hi=lo;
+    for(int k=1;k<4;++k) {
+      const float2 q=make_float2(p[k].x,p[k].z);
+      lo=fminf(lo,q);
+      hi=fmaxf(hi,q);
+    }
     const float scale=tracks.scale/snow::TileCells;
-    const int x0=max(0,int(floorf((center.x-radius-tracks.left)*scale)));
-    const int z0=max(0,int(floorf((center.z-radius-tracks.back)*scale)));
-    const int x1=min(tracks.width-1,int(floorf((center.x+radius-tracks.left)*scale)));
-    const int z1=min(tracks.height-1,int(floorf((center.z+radius-tracks.back)*scale)));
+    const int x0=max(0,int(floorf((lo.x-tracks.left)*scale)));
+    const int z0=max(0,int(floorf((lo.y-tracks.back)*scale)));
+    const int x1=min(tracks.width-1,int(floorf((hi.x-tracks.left)*scale)));
+    const int z1=min(tracks.height-1,int(floorf((hi.y-tracks.back)*scale)));
     for(int z=z0;z<=z1 && sampleDensity<tracks.scale;++z)
       for(int x=x0;x<=x1;++x)if(tracks.tiles[z*tracks.width+x]){
+        // Prioritize close-up relief on budget retries only. The requested
+        // grid has to resolve more than the base snow field to benefit.
+        // Limit the extra density to a roughly 3:1 shoulder slope.
+        const float detail=demand*reliefRatio/fmaxf(1.f,edge*sampleDensity);
+        demand*=fminf(reliefRatio,fminf(3.f,fmaxf(1.f,detail)));
         sampleDensity=tracks.scale;
         break;
       }
@@ -377,14 +391,15 @@ __device__ __forceinline__ Counts faceCounts(unsigned rate,
 __global__ void selectFaces(const unsigned char *minimumRates, const CornerSample *corners,
     const float *transforms, unsigned placements, float3 eye, float projection,
     float pixels, unsigned *rates, const unsigned *templateSizes, unsigned count,
-    FaceOffset *offsets, Counts *blocks, const unsigned *previousRates,float sampleDensity,SnowTracks tracks) {
+    FaceOffset *offsets, Counts *blocks, const unsigned *previousRates,
+    float sampleDensity, SnowTracks tracks, float reliefRatio) {
   using Scan = cub::BlockScan<Counts, ScanFaces>;
   __shared__ Scan::TempStorage temp;
   const unsigned i = blockIdx.x * ScanFaces + threadIdx.x;
   Counts item{};
   if (i < count) {
     const unsigned rate = selectRate(i, minimumRates[i], corners, transforms, placements,
-                                     eye, projection, pixels,sampleDensity,tracks);
+                                     eye, projection, pixels, sampleDensity, tracks, reliefRatio);
     rates[i] = rate;
     item = faceCounts(rate, templateSizes, i, previousRates);
   }
@@ -1238,6 +1253,8 @@ void SurfaceRuntime::Impl::queueSelection() {
     }
     const unsigned blocks = (count + ScanFaces - 1) / ScanFaces;
     auto *prefix = ptr<Counts>(m.prefix.p);
+    const float reliefRatio = m.tracks.relief.p
+        ? effective / p.selection.settings.edgePixels : 1.f;
     selectFaces<<<blocks, ScanFaces, 0, p.stream>>>(
         ptr<unsigned char>(p.models[i].mesh->minimumRates.p), p.cornerSamples(i),
         ptr<float>(m.transforms.p), m.placementCount,
@@ -1245,7 +1262,7 @@ void SurfaceRuntime::Impl::queueSelection() {
         effective, ptr<unsigned>(m.rates.p), ptr<unsigned>(p.templateSizes.p), count,
         ptr<FaceOffset>(m.offsets.p), prefix, p.active >= 0
             ? ptr<unsigned>(p.banks[p.active].models[i]->rates.p) : nullptr,
-        p.models[i].mesh->deposit.scale,m.tracks.field);
+        p.models[i].mesh->deposit.scale, m.tracks.field, reliefRatio);
     receipt.prefix = prefix;
     receipt.blocks = blocks;
     receipt.paired = p.models[i].mesh->paired;
@@ -2088,7 +2105,7 @@ SurfaceStats SurfaceRuntime::statistics() const {
       if (m)
         s.bytes += m->control.bytes + m->quad.bytes + m->refined.bytes +
                    m->rates.bytes + m->offsets.bytes + m->prefix.bytes +
-                   m->transforms.bytes + m->tracks.directory.bytes + m->tracks.depths.bytes +
+                   m->transforms.bytes + m->tracks.directory.bytes + m->tracks.depths.bytes + m->tracks.relief.bytes +
                    m->storage.bytes + m->gasHandle.bytes;
   }
   return s;

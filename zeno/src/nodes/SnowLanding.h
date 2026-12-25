@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SnowShedding.h"
+#include "../../../projects/rtxmg/SnowContact.h"
 #include "../../../projects/rtxmg/SnowAccumulation.h"
 #include <array>
 #include <climits>
@@ -39,11 +40,19 @@ public:
     };
     LandingSurface(Climate c,float depth): climate(c),depthScale(depth) {}
 
-    void stamp(const std::array<float,12>& s) {
+    void addProfile(const std::string& bytes) {
+        profiles.push_back(Profile::decode(bytes));
+    }
+    void stamp(const Sweep& s) {
         const glm::vec3 p(s[0],s[1],s[2]),d=glm::vec3(s[3],s[4],s[5])-p;
         const float len2=d.x*d.x+d.z*d.z,a=glm::radians(s[8]);
         contacts.push_back({p,d,len2>1.e-12f?1.f/len2:0.f,.5f*s[6],.5f*s[7],
                             sinf(a),cosf(a),tanf(glm::radians(s[9])),s[10],int(s[11])});
+        if(s[12]>0.f) {
+            const auto& m=profiles.at(size_t(s[12])-1);
+            contacts.back().relief={m.heights.data(),m.columns,m.rows};
+            contacts.back().roll=s[13];
+        }
     }
 
     template<class Vertices,class Faces>
@@ -128,7 +137,7 @@ public:
         const float rise=field::layerRise(supply,depthScale,fine,1.f,true);
         if(rise>.002f) {
             if(compacted)for(const auto& c:contacts)
-                s.cut=field::combine(s.cut,field::impression(c,x,z,s.y,rise,1.5f/128.f));
+                s.cut=field::combine(s.cut,field::impression(c,x,z,s.y,rise,1.5f/(c.relief.samples?512.f:128.f)));
             s.deposit=rise-s.cut;
             s.y+=s.deposit;
         }
@@ -373,6 +382,7 @@ private:
     float depthScale,coarse=16.f,fine=64.f;
     glm::vec2 corner{},width{1};
     std::vector<field::Contact<glm::vec3>> contacts;
+    std::vector<Profile> profiles;
     std::vector<Face> faces;
     std::array<std::vector<size_t>,side*side> buckets;
 };

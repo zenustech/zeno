@@ -1,5 +1,6 @@
 #include <zeno/zeno.h>
 #include <zeno/types/PrimitiveObject.h>
+#include <zeno/types/StringObject.h>
 #include <zeno/types/ListObject.h>
 #include <zeno/funcs/PrimitiveUtils.h>
 #include <zeno/types/UserData.h>
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <glm/gtc/quaternion.hpp>
 #include "SnowLanding.h"
+#include "SnowContactMesh.h"
 
 namespace zeno {
 struct MakePrecipitation : INode {
@@ -98,7 +100,7 @@ ZENDEFNODE(MakePrecipitation,{
 // Store the sweep with the evaluated graph frame. Playing backwards, skipping
 // a viewport frame or rendering the same frame twice then yields the same cut.
 struct SnowInteractor : INode {
-    using Segment=std::array<float,12>;
+    using Segment=snow::Sweep;
     struct Pose {
         int frame;
         vec3f point;
@@ -108,11 +110,48 @@ struct SnowInteractor : INode {
         bool engaged;
     };
     std::vector<Pose> history;
+    std::vector<vec3f> vertices;
+    std::vector<vec3i> triangles;
+    vec2f profileSize{};
+    bool profileWheel=false;
+    std::shared_ptr<StringObject> profile;
+
+    // Use the same tangent for a segment in either direction. Projecting
+    // onto the last pose alone offsets the tread on a return through a bend.
+    static float wheelHeading(const Pose& a,const Pose& b) {
+        if(a.heading==b.heading || (a.point[0]==b.point[0] && a.point[2]==b.point[2]))
+            return b.heading;
+        const double turn=std::remainder(double(b.heading)-a.heading,360.);
+        return float(std::remainder(double(a.heading)+.5*turn,360.));
+    }
+
+    std::shared_ptr<StringObject> bake(std::shared_ptr<PrimitiveObject> mesh,vec2f size,bool wheel) {
+        if(mesh->polys.size() || mesh->quads.size()) {
+            mesh=std::make_shared<PrimitiveObject>(*mesh);
+            if(mesh->polys.size())primTriangulate(mesh.get(),false,false,false);
+            if(mesh->quads.size())primTriangulateQuads(mesh.get());
+        }
+        // Mesh nodes can edit a primitive in place. Compare just positions
+        // and topology, ignoring material, UV and normal updates.
+        auto same=[](const auto& a,const auto& b) {
+            return a.size()==b.size() && (a.empty() ||
+                std::memcmp(a.data(),b.data(),a.size()*sizeof(a[0]))==0);
+        };
+        if(profile && wheel==profileWheel && size[0]==profileSize[0] && size[1]==profileSize[1] &&
+           same(vertices,mesh->verts.values) && same(triangles,mesh->tris.values))return profile;
+        auto map=snow::bakeProfile(mesh->verts,mesh->tris,size[0],size[1],wheel);
+        vertices=mesh->verts.values;
+        triangles=mesh->tris.values;
+        profileSize=size;
+        profileWheel=wheel;
+        profile=std::make_shared<StringObject>(map.encode());
+        return profile;
+    }
 
     // The contact and the rigid mesh use the same path, including on a seek.
     // Boot/box pivots are at the sole, round objects pivot about their axle.
     std::shared_ptr<PrimitiveObject> motion(const Pose& pose,const std::string& mode,
-                                            PrimitiveObject& contact,int frame,float dt) const {
+                                            PrimitiveObject& contact,int frame,float dt,bool detailed) const {
         const bool rolling=pose.shape==1 || pose.shape==2;
         const bool shed=rolling && mode=="Auto";
         const float radius=rolling ? .5f*pose.size[pose.shape==1?0:1] : 0.f;
@@ -129,7 +168,7 @@ struct SnowInteractor : INode {
                 const auto& b=history[i];
                 if(int64_t(b.frame)!=int64_t(a.frame)+1 || !a.engaged || !b.engaged)continue;
                 const auto d=b.point-a.point;
-                const float angle=glm::radians(b.heading);
+                const float angle=glm::radians(detailed && pose.shape==2?wheelHeading(a,b):b.heading);
                 const glm::vec3 forward(sinf(angle),0,cosf(angle));
                 glm::vec3 v(d[0],0,d[2]);
                 if(pose.shape==2)v=forward*glm::dot(v,forward);
@@ -241,21 +280,59 @@ struct SnowInteractor : INode {
             history.push_back(pose);
         }
         const bool sweep=get_input2<bool>("sweep");
+        const bool detailed=(shape==0 || shape==2) && has_input("contactMesh");
+        // Leave a little space outside the actual sole for the snow wall.
+        const vec2f footprint=detailed && shape==0?size+vec2f(2.f*snow::soleMargin):size;
         std::vector<Segment> segments;
         const Pose* previous=nullptr;
+        const Pose* lastPose=nullptr;
+        float roll=0.f;
         for(const auto& b:history) {
             if(!(std::isfinite(b.heading) && std::abs(b.pitch)<=80.f && b.compression>=0.f && b.compression<=1.f &&
                  std::abs(b.point[0])<=1.e8f && std::abs(b.point[1])<=1.e8f && std::abs(b.point[2])<=1.e8f))
                 throw std::runtime_error("Invalid snow contact pose");
+            const float startRoll=roll;
+            float tangent=b.heading;
+            if(detailed && shape==2 && lastPose && lastPose->engaged && b.engaged &&
+               int64_t(lastPose->frame)+1==b.frame) {
+                const auto d=b.point-lastPose->point;
+                tangent=wheelHeading(*lastPose,b);
+                const float yaw=glm::radians(tangent);
+                roll+=(d[0]*sinf(yaw)+d[2]*cosf(yaw))/(.5f*b.size[1]);
+            }
+            lastPose=&b;
             if(!b.compression){ previous=nullptr; continue; }
             const auto& a=previous && sweep && int64_t(previous->frame)+1==b.frame ? *previous:b;
             Segment s{a.point[0],a.point[1],a.point[2],b.point[0],b.point[1],b.point[2],
                       b.size[0],b.size[1],b.heading,b.pitch,b.compression,float(b.shape)};
             const bool connected=&a!=&b;
+            if(detailed && b.shape==shape) {
+                s[12]=1.f;
+                if(shape==2) {
+                    // A held wheel must not stamp the endpoint again with
+                    // a different tangent from its incoming curved segment.
+                    if(connected && a.shape==shape && a.heading==b.heading &&
+                       a.pitch==b.pitch && a.compression==b.compression &&
+                       a.size[0]==b.size[0] && a.size[1]==b.size[1] &&
+                       std::equal(s.begin(),s.begin()+3,s.begin()+3)) {
+                        previous=&b;
+                        continue;
+                    }
+                    if(connected)s[8]=tangent;
+                    s[13]=(connected?startRoll:roll)-glm::radians(b.pitch);
+                }
+                if(shape==0) {
+                    // Preserve the intermediate poses for heel and toe contact.
+                    s[6]=footprint[0];s[7]=footprint[1];
+                    if(segments.empty() || segments.back()!=s)segments.push_back(s);
+                    previous=&b;
+                    continue;
+                }
+            }
             previous=&b;
             if(connected && !segments.empty()) {
                 auto& last=segments.back();
-                if(std::equal(s.begin()+6,s.end(),last.begin()+6)) {
+                if(std::equal(s.begin()+6,s.begin()+13,last.begin()+6)) {
                     if(std::equal(s.begin()+3,s.begin()+6,last.begin()+3))continue;
                     // Coalesce straight level runs without bridging a lifted
                     // foot or merging turns. Keep the initial contact cap.
@@ -269,9 +346,11 @@ struct SnowInteractor : INode {
             segments.push_back(s);
         }
         auto result=std::make_shared<PrimitiveObject>();
+        if(detailed && !segments.empty())
+            result->userData().set("snowProfile",bake(get_input<PrimitiveObject>("contactMesh"),footprint,shape==2));
         result->userData().set2("snowContacts",nlohmann::json(segments).dump());
         set_output("xform",motion(pose,get_input2<std::string>("snowRetention"),
-                                  *result,frame,getGlobalState()->frame_time));
+                                  *result,frame,getGlobalState()->frame_time,detailed));
         set_output("contact",std::move(result));
         set_output2("position",pose.point);
     }
@@ -287,6 +366,7 @@ ZENDEFNODE(SnowInteractor,{
      {"bool","sweep","1","Connect consecutive samples for a continuous track."},
      {"primitive","path","","One bottom position per frame. Optional float attributes heading, pitch (degrees) and compression (0 to 1)."},
      {"int","startFrame","0","Frame of the first path vertex."},
+     {"primitive","contactMesh","","Optional local boot or tire mesh before xform, in metres. Centre the sole at the origin or the wheel on its X axle. Use size for the footprint bounds and rolling diameter."},
      {"enum Auto Carry Clear","snowRetention","Auto","For the animated mesh connected via xform. Auto sheds snow on rolling spheres and wheels, keeps it on boxes and leaves boots clear."}},
     {{"primitive","contact"},{"vec3f","position"},{"primitive","xform","","Rigid pose for MakeSceneNode_v2. Center round meshes on their axle and other meshes on their bottom."}},{},{"primitive"},
 });
@@ -426,13 +506,28 @@ struct MakeSnowSurface : INode {
             layer->userData().set2("animatedMetadata",1);
             size_t baseId=0;
             std::vector<snow::Launch> launches;
+            std::vector<std::shared_ptr<StringObject>> profiles;
             auto xyz=[](const vec3f& v){return glm::vec3(v[0],v[1],v[2]);};
             auto add=[&](const std::shared_ptr<IObject>& obj) {
                 const auto prim=std::dynamic_pointer_cast<PrimitiveObject>(obj);
                 if(!prim || !prim->userData().has("snowContacts"))
                     throw std::runtime_error("Snow interactors must come from SnowInteractor");
                 auto spans=nlohmann::json::parse(prim->userData().get2<std::string>("snowContacts"));
-                for(auto& span:spans)settings["snow"]["contacts"].push_back(std::move(span));
+                // Share one payload across all placements of the same tread.
+                size_t id=0;
+                if(prim->userData().has("snowProfile")) {
+                    auto profile=prim->userData().get<StringObject>("snowProfile");
+                    while(id<profiles.size() && profiles[id]->value!=profile->value)++id;
+                    if(id==profiles.size()) {
+                        profiles.push_back(profile);
+                        layer->userData().set("snowProfile"+std::to_string(id),profile);
+                    }
+                    ++id;
+                }
+                for(auto& span:spans) {
+                    if(span.size()==14 && span[12]!=0)span[12]=id;
+                    settings["snow"]["contacts"].push_back(std::move(span));
+                }
                 if(coatReceiver && cover>0 && thickness>0 && prim->size()) {
                     const auto& ids=prim->verts.attr<int>("id");
                     const auto& velocity=prim->verts.attr<vec3f>("velocity");
@@ -458,8 +553,11 @@ struct MakeSnowSurface : INode {
             else add(inputContacts);
             if(!launches.empty()) {
                 snow::LandingSurface surface({wind[0],wind[1],cover,unsigned(seed)},thickness);
+                for(const auto& profile:profiles)surface.addProfile(profile->value);
+                std::vector<snow::Sweep> stamps;
                 for(const auto& span:settings["snow"]["contacts"])
-                    surface.stamp(span.get<SnowInteractor::Segment>());
+                    snow::appendSweep(stamps,span.get<snow::Sweep>());
+                for(const auto& stamp:stamps)surface.stamp(stamp);
                 surface.project(layer->verts,layer->tris,launches);
                 surface.reuse(landings);
                 std::vector<snow::Piece> pieces;

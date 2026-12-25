@@ -188,17 +188,61 @@ ZENO_SNOW_FN float layerRise(float supply,float depthScale,float scale,float rim
   return fine+fringe*(bank-fine);
 }
 
+constexpr short MissingHeight=32767;
+struct Relief {
+  const short* samples=nullptr;
+  int columns=0,rows=0;
+};
+// Do not interpolate empty space as a deep recess. Filter the footprint
+// separately from the height, including at the wrap on the bottom of a tire.
+ZENO_SNOW_FN float profileHeight(Relief m,float u,float v,bool wheel,float& coverage) {
+  coverage=0.f;
+  if(u<0.f || u>1.f || (!wheel && (v<0.f || v>1.f)))return 0.f;
+  if(wheel)v-=floorf(v);
+  const float x=u*m.columns-.5f,y=v*m.rows-.5f;
+  const int i=int(floorf(x)),j=int(floorf(y));
+  const float a=x-i,b=y-j;
+  float h=0.f;
+  for(int k=0;k<2;++k) {
+    int row=j+k;
+    if(row<0 || row>=m.rows) {
+      if(!wheel)continue;
+      row=row<0?m.rows-1:0;
+    }
+    for(int l=0;l<2;++l) {
+      if(unsigned(i+l)>=unsigned(m.columns))continue;
+      const short sample=m.samples[row*m.columns+i+l];
+      if(sample==MissingHeight)continue;
+      const float weight=(k?b:1.f-b)*(l?a:1.f-a);
+      h+=weight*sample;
+      coverage+=weight;
+    }
+  }
+  return h/(RiseUnits*fmaxf(.00001f,coverage));
+}
+
 template<class Point>
 struct Contact {
   Point start,step;
   float invLength2, halfWidth,halfLength,fx,fz,tilt,pressure;
   int shape;
+  Relief relief{};
+  float roll=0.f;
 };
 
 // A later pass through a ridge must still cut the snow. Keep the deepest
 // compression or, outside all cuts, the highest bank. Order independent.
 ZENO_SNOW_FN float combine(float a,float b) {
   return (a>0.f || b>0.f) ? fmaxf(a,b) : fminf(a,b);
+}
+
+// A compressed edge has a shoulder on both sides of the contact line.
+// Use the same outer bound when binning the sweep into the sparse map.
+#if defined(__CUDACC__) && !defined(__CUDACC_RTC__)
+__host__
+#endif
+ZENO_SNOW_FN float wheelShoulder(float halfWidth) {
+  return fminf(.025f,.2f*halfWidth);
 }
 
 // Depth is a maximum over swept contacts, not a sum over viewport frames.
@@ -209,11 +253,41 @@ ZENO_SNOW_FN float impression(const Contact<Point>& a,float x,float z,float grou
   const float t=a.invLength2>0.f ?
       fminf(1.f,fmaxf(0.f,(px*a.step.x+pz*a.step.z)*a.invLength2)) : float(a.step.y<0.f);
   const float dx=px-t*a.step.x,dz=pz-t*a.step.z;
-  const float across=fabsf(dx*a.fz-dz*a.fx),along=dx*a.fx+dz*a.fz;
+  const float lateral=dx*a.fz-dz*a.fx,across=fabsf(lateral),along=dx*a.fx+dz*a.fz;
   float bottom=a.start.y+t*a.step.y-ground;
   // Never project a contact under a bridge up onto its deck.
-  if(bottom<-.04f || bottom>rise+fabsf(a.tilt)*a.halfLength)return 0.f;
+  if(bottom<-.04f)return 0.f;
   const float w=a.halfWidth,h=a.halfLength;
+  if(a.relief.samples) {
+    const float shoulder=a.shape==2 ? fminf(wheelShoulder(w),.4f*rise) : 0.f;
+    if(across>w+shoulder || fabsf(along)>h)return 0.f;
+    const float u=.5f+.5f*lateral/w;
+    float coverage;
+    if(a.shape==2) {
+      // Evaluate a continuous roll even if one frame spans several lugs.
+      // Clamp the contact to the circular end caps outside the sweep.
+      const float advance=t*(a.step.x*a.fx+a.step.z*a.fz);
+      const float angle=a.roll+advance/h+asinf(along/h);
+      const float inset=.5f/a.relief.columns;
+      const float r=h-profileHeight(a.relief,fminf(1.f-inset,fmaxf(inset,u)),
+                                    angle*.15915494309f,true,coverage);
+      if(r<=fabsf(along))return 0.f;
+      bottom+=h-sqrtf(fmaxf(0.f,r*r-along*along));
+      coverage*=smooth((w+shoulder-across)/fmaxf(filter,2.f*shoulder));
+    } else {
+      // Undo the pitched sole's projection. A point on a recessed part
+      // moves forward by its local height times sin(pitch).
+      const float sec=sqrtf(1.f+a.tilt*a.tilt);
+      const float soleZ=along*sec;
+      if(bottom+a.tilt*along>rise)return 0.f;
+      float y=profileHeight(a.relief,u,.5f+.5f*soleZ/h,false,coverage);
+      if(a.tilt!=0.f && coverage>0.f)
+        y=profileHeight(a.relief,u,.5f+.5f*(soleZ-y*a.tilt)/h,false,coverage);
+      bottom+=a.tilt*along+y*sec;
+    }
+    return a.pressure*coverage*fmaxf(0.f,rise-fmaxf(.002f,bottom));
+  }
+  if(bottom>rise+fabsf(a.tilt)*a.halfLength)return 0.f;
   float distance=0.f;
   if(a.shape==1 || a.shape==2) {
     const bool ball=a.shape==1;
