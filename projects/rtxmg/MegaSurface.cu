@@ -35,11 +35,17 @@ bool SurfaceSettings::operator==(const SurfaceSettings &b) const {
 namespace {
 using Clock = std::chrono::steady_clock;
 enum CountFlags : unsigned { RateCapped = 1u, RatesChanged = 2u };
+constexpr float MaxReliefRatio = 3.f;
 // Keep template sizing and instantiation in sync for per-pose grid builds.
 constexpr auto GridBuildFlags = OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_BUILD;
 struct Counts {
   uint64_t clusters = 0, vertices = 0, triangles = 0, clasBytes = 0;
   unsigned maxRate = 0, flags = 0, changedFaces = 0;
+  uint64_t optionalBytes = 0;
+  __host__ __device__ uint64_t bankBytes() const {
+    return vertices * (sizeof(float3) + sizeof(Vertex)) + clasBytes +
+           clusters * (sizeof(Cluster) + sizeof(CUdeviceptr) + 128);
+  }
   __host__ __device__ Counts operator+(const Counts &b) const {
     return {clusters + b.clusters,
             vertices + b.vertices,
@@ -47,7 +53,7 @@ struct Counts {
             clasBytes + b.clasBytes,
             maxRate > b.maxRate ? maxRate : b.maxRate,
             flags | b.flags,
-            changedFaces + b.changedFaces};
+            changedFaces + b.changedFaces, optionalBytes + b.optionalBytes};
   }
 };
 struct StencilGPU {
@@ -310,7 +316,7 @@ __global__ void stencils(unsigned count, const int *offsets, const int *indices,
 __device__ __forceinline__ unsigned selectRate(unsigned i, unsigned rate,
     const CornerSample *corners, const float *transforms, unsigned placements,
     float3 eye, float projection, float pixels, float sampleDensity,
-    SnowTracks tracks, float reliefRatio) {
+    SnowTracks tracks, float reliefRatio, unsigned rateLimit, unsigned &refined) {
   if (!rate)
     return 0;
   float3 center{};
@@ -336,6 +342,7 @@ __device__ __forceinline__ unsigned selectRate(unsigned i, unsigned rate,
   }
   // A near-plane crossing should not tessellate a snow patch many orders
   // of magnitude beyond the resolution of its physical height samples.
+  float reliefDemand = 0;
   if(tracks.tiles) {
     // Only spend the contact allowance on patches overlapping the track.
     // A bounding sphere also catches many flat patches beside a diagonal rut.
@@ -352,18 +359,33 @@ __device__ __forceinline__ unsigned selectRate(unsigned i, unsigned rate,
     const int z1=min(tracks.height-1,int(floorf((hi.y-tracks.back)*scale)));
     for(int z=z0;z<=z1 && sampleDensity<tracks.scale;++z)
       for(int x=x0;x<=x1;++x)if(tracks.tiles[z*tracks.width+x]){
-        // Prioritize close-up relief on budget retries only. The requested
-        // grid has to resolve more than the base snow field to benefit.
-        // Limit the extra density to a roughly 3:1 shoulder slope.
-        const float detail=demand*reliefRatio/fmaxf(1.f,edge*sampleDensity);
-        demand*=fminf(reliefRatio,fminf(3.f,fmaxf(1.f,detail)));
+        if (reliefRatio > 0.f) {
+          // The projected edge of a flat patch misses steep tread and sole
+          // walls. Aim for two samples per requested edge, up to one vertex
+          // per six relief texels. This also covers tracks seen from above.
+          const float requested = demand * reliefRatio;
+          const float contact = fminf(2.f * requested, edge * tracks.scale / 6.f);
+          const float detail = requested / fmaxf(1.f, edge * sampleDensity);
+          // Protect the shoulder through the first budget retries, then
+          // coarsen it with the rest of the mesh. For close views the scan
+          // can restore one level if both banks still fit.
+          const float priority = fminf(reliefRatio, MaxReliefRatio);
+          demand *= fminf(priority, fmaxf(1.f, detail));
+          demand = fmaxf(demand, contact * (priority / reliefRatio));
+          if (detail > MaxReliefRatio)
+            reliefDemand = contact;
+        }
         sampleDensity=tracks.scale;
         break;
       }
   }
   if(sampleDensity>0.f)demand=fminf(demand,edge*sampleDensity);
-  while (float(rate) < demand && rate < MaxSegmentRate)
+  // Start at the topology minimum even when the budget limit is lower.
+  // In particular, edges split between two neighbours still need two segments.
+  while (float(rate) < demand && rate < rateLimit)
     rate *= 2;
+  if (float(rate) < reliefDemand && rate < rateLimit)
+    refined = rate * 2;
   return rate | (demand > MaxSegmentRate ? 0x80000000u : 0u);
 }
 // Descriptors need only three offsets per face. Keep the full 64-bit
@@ -392,16 +414,21 @@ __global__ void selectFaces(const unsigned char *minimumRates, const CornerSampl
     const float *transforms, unsigned placements, float3 eye, float projection,
     float pixels, unsigned *rates, const unsigned *templateSizes, unsigned count,
     FaceOffset *offsets, Counts *blocks, const unsigned *previousRates,
-    float sampleDensity, SnowTracks tracks, float reliefRatio) {
+    float sampleDensity, SnowTracks tracks, float reliefRatio, unsigned rateLimit, bool refineTracks) {
   using Scan = cub::BlockScan<Counts, ScanFaces>;
   __shared__ Scan::TempStorage temp;
   const unsigned i = blockIdx.x * ScanFaces + threadIdx.x;
   Counts item{};
   if (i < count) {
-    const unsigned rate = selectRate(i, minimumRates[i], corners, transforms, placements,
-                                     eye, projection, pixels, sampleDensity, tracks, reliefRatio);
+    unsigned refined = 0;
+    unsigned rate = selectRate(i, minimumRates[i], corners, transforms, placements,
+                               eye, projection, pixels, sampleDensity, tracks, reliefRatio, rateLimit, refined);
+    if (refineTracks && refined)
+      rate = refined;
     rates[i] = rate;
     item = faceCounts(rate, templateSizes, i, previousRates);
+    if (!refineTracks && refined)
+      item.optionalBytes = faceCounts(refined, templateSizes, i, nullptr).bankBytes() - item.bankBytes();
   }
   Counts before, total;
   Scan(temp).ExclusiveSum(item, before, total);
@@ -443,6 +470,7 @@ __global__ void scanModels(SelectionReceipt *receipts) {
       carry.vertices *= 2;
       carry.triangles *= 2;
       carry.clasBytes *= 2;
+      carry.optionalBytes *= 2;
     }
     model.total = carry;
   }
@@ -934,7 +962,8 @@ struct SurfaceRuntime::Impl {
   bool havePlan = false;
   struct Selection {
     int bank = -1;
-    unsigned maxSbt = 0, attempt = 0;
+    unsigned maxSbt = 0, rateLimit = MaxSegmentRate;
+    bool refineTracks = false;
     float effective = 2;
     double submitMs = 0;
     SurfaceSettings settings;
@@ -1254,7 +1283,7 @@ void SurfaceRuntime::Impl::queueSelection() {
     const unsigned blocks = (count + ScanFaces - 1) / ScanFaces;
     auto *prefix = ptr<Counts>(m.prefix.p);
     const float reliefRatio = m.tracks.relief.p
-        ? effective / p.selection.settings.edgePixels : 1.f;
+        ? effective / p.selection.settings.edgePixels : 0.f;
     selectFaces<<<blocks, ScanFaces, 0, p.stream>>>(
         ptr<unsigned char>(p.models[i].mesh->minimumRates.p), p.cornerSamples(i),
         ptr<float>(m.transforms.p), m.placementCount,
@@ -1262,7 +1291,8 @@ void SurfaceRuntime::Impl::queueSelection() {
         effective, ptr<unsigned>(m.rates.p), ptr<unsigned>(p.templateSizes.p), count,
         ptr<FaceOffset>(m.offsets.p), prefix, p.active >= 0
             ? ptr<unsigned>(p.banks[p.active].models[i]->rates.p) : nullptr,
-        p.models[i].mesh->deposit.scale, m.tracks.field, reliefRatio);
+        p.models[i].mesh->deposit.scale, m.tracks.field, reliefRatio, p.selection.rateLimit,
+        p.selection.refineTracks);
     receipt.prefix = prefix;
     receipt.blocks = blocks;
     receipt.paired = p.models[i].mesh->paired;
@@ -1311,25 +1341,37 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
     float selectionMs = 0;
     check(cudaEventElapsedTime(&selectionMs, b.selectBegin.event, b.selected.event));
     b.stats.selectMs += selectionMs;
-    uint64_t estimated = 0;
+    uint64_t estimated = 0, optional = 0;
     bool minimum = true;
     for (size_t i = 0; i < p.models.size(); ++i) {
       const auto count = b.receipts.data[i].total;
       // GET_SIZES accounts for the selected grid template as well as raw
       // triangles. Dense grids can require several times the old 704-byte
       // per-cluster estimate, so use the receipt's actual CLAS storage.
-      const uint64_t acceleration = count.clasBytes +
-          count.clusters * (sizeof(Cluster) + sizeof(CUdeviceptr) + 128);
-      estimated += 2 * (count.vertices * (sizeof(float3) + sizeof(Vertex)) + acceleration);
+      estimated += 2 * count.bankBytes();
+      if (!b.reused[i])
+        optional += 2 * count.optionalBytes;
       minimum &= count.maxRate <= 1;
     }
-    if (estimated <= (uint64_t(settings.budgetMiB) << 20))
-      break;
-    if (minimum || p.selection.attempt == 24)
-      throw std::runtime_error("Mega surface budget cannot hold a complete coarsest surface");
-    p.selection.effective *= 1.5f;
-    ++p.selection.attempt;
-    b.stats.qualityLimited = true;
+    const uint64_t budget = uint64_t(settings.budgetMiB) << 20;
+    if (estimated <= budget) {
+      // Re-scan only if the entire upgrade fits. Keep every other face at
+      // its accepted rate and let the normal stitching pass join the edges.
+      if (!optional || optional > budget - estimated || p.selection.refineTracks)
+        break;
+      p.selection.refineTracks = true;
+    } else {
+      if (minimum || p.selection.rateLimit == 1)
+        throw std::runtime_error("Mega surface budget cannot hold a complete coarsest surface");
+      // Inside a face's bounding sphere its projected demand can stay saturated
+      // through many pixel-error retries. Once the 3x relief allowance is spent,
+      // shrink the largest allowed grid too. A limit of one selects the actual
+      // topology minima, so only an over-budget minimum can fail.
+      if (p.selection.effective >= MaxReliefRatio * settings.edgePixels)
+        p.selection.rateLimit /= 2;
+      p.selection.effective *= 1.5f;
+      b.stats.qualityLimited = true;
+    }
     p.queueSelection();
     if (!wait) {
       // A budget retry is another asynchronous selection, not a reason to
@@ -1855,7 +1897,8 @@ bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
   p.selection.settings = settings;
   p.selection.view = view;
   p.selection.effective = settings.edgePixels;
-  p.selection.attempt = 0;
+  p.selection.rateLimit = MaxSegmentRate;
+  p.selection.refineTracks = false;
   try {
     p.queueSelection();
   } catch (...) {
