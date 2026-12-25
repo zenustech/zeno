@@ -688,6 +688,16 @@ namespace DisneyBSDF{
     }
 
 
+    // Local to the surface hit. Direct light and sampled paths evaluate the
+    // same snow lobes without changing the material callable or ray payload.
+    struct SnowResponse {
+#ifdef ZENO_MESH_SNOW
+        float3 facet;
+        float sparkle;
+        float scatter;
+#endif
+    };
+
     static __inline__ __device__
         float3 EvaluateDisney3(
             vec3 illum,
@@ -706,6 +716,7 @@ namespace DisneyBSDF{
             vec3 &dterm,
             vec3 &sterm,
             vec3 &tterm,
+            const SnowResponse& snow,
             bool reflectance = false,
             bool reflection_fromCC = false)
 
@@ -818,6 +829,28 @@ namespace DisneyBSDF{
             //vec3 d = EvaluateDiffuse(thin? mat.basecolor : mix(mat.basecolor,mat.sssColor,mat.subsurface), mat.subsurface, mat.roughness, mat.sheen,Csheen, wo, wi, wm, tmpPdf) * dielectricWt;
             vec3 d = BRDFBasics::EvalDisneyDiffuse(mat.basecolor, mat.subsurface, mat.roughness, mat.sheen,Csheen, wo, wi, wm, tmpPdf);
             d = d * (1.0f - sssp) * dielectricWt;
+#ifdef ZENO_MESH_SNOW
+            // An open snow sheet has no exit interface for a volume walk.
+            // Approximate shallow multiple scattering with a broad, reciprocal
+            // diffuse lobe. Longer paths preferentially lose red light.
+            if(snow.scatter>0.f) {
+                const float l=1.f-fabsf(wi.z), v=1.f-fabsf(wo.z);
+                const float path=l*l+v*v;
+                const float wrap=.86f+.42f*path;
+                const vec3 tint=vec3(1.f)-vec3(.108f,.045f,.004f)*(.5f+.65f*path);
+                d=d*(vec3(1.f-snow.scatter)+tint*(snow.scatter*wrap));
+            }
+            if(snow.sparkle>0.f) {
+                // A compact cone around the crystal's mirror direction.
+                // Use the actual lighting sample and its existing visibility.
+                const float3 h=float3(wi_world+wo_world);
+                const float cosine=dot(h,snow.facet)*rsqrtf(fmaxf(dot(h,h),1.e-10f));
+                const float spot=__saturatef(1.f-130.f*(1.f-cosine));
+                const vec3 glint=vec3(snow.sparkle*spot*spot*spot*dielectricWt);
+                sterm=sterm+glint;
+                f=f+glint;
+            }
+#endif
             dterm = dterm + d;
             f = f + d;
             fPdf += tmpPdf * (1.0f - sssp) * diffPr;
@@ -1275,7 +1308,8 @@ namespace DisneyBSDF{
         bool& isTrans,
         float& minSpecRough,
         float minGlassReflection,
-        float& branchWeight
+        float& branchWeight,
+        const SnowResponse& snow
     )
     {
         branchWeight = 1.f;
@@ -1402,7 +1436,7 @@ namespace DisneyBSDF{
             mat_new.subsurface = 0;
             mat_new.basecolor = vec3(1.0f);
             reflectance = EvaluateDisney3(vec3(1.0f), mat_new, w_eval, -wo, T, B, N, N2, thin,
-                                          is_inside, pdf, pdf2, 0, rd, rs, rt, true, reflection_fromCC);
+                                          is_inside, pdf, pdf2, 0, rd, rs, rt, snow, true, reflection_fromCC);
             fPdf = pdf>1e-5f?pdf:0.0f;
             reflectance = pdf>1e-5f? (F>1?0:1) * reflectance:vec3(0.0f);
             //            reflectance = vec3(F);
@@ -1466,7 +1500,7 @@ namespace DisneyBSDF{
               MatOutput mat_new = mat;
 
               reflectance = EvaluateDisney3(vec3(1.0f), mat_new, w_eval, wo, T, B, N, N2, thin,
-                                            is_inside, pdf, pdf2, 0, rd, rs, rt, true, reflection_fromCC);
+                                            is_inside, pdf, pdf2, 0, rd, rs, rt, snow, true, reflection_fromCC);
               fPdf = pdf>1e-5f?pdf:0.0f;
               reflectance = pdf>1e-5f?reflectance:vec3(0.0f);
               return true;
@@ -1574,7 +1608,7 @@ namespace DisneyBSDF{
         float pdf, pdf2;
         vec3 rd, rs, rt;
         reflectance = EvaluateDisney3(vec3(1.0f), mat, w_eval, wo, T, B, N, N2, thin,
-                                      is_inside, pdf, pdf2, 0, rd, rs, rt, true, reflection_fromCC);
+                                      is_inside, pdf, pdf2, 0, rd, rs, rt, snow, true, reflection_fromCC);
         fPdf = pdf>1e-5f?pdf:0.0f;
         reflectance = pdf>1e-5f?reflectance:vec3(0.0f);
         return true;

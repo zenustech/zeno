@@ -570,7 +570,7 @@ static __forceinline__ __device__ float2 rings(const zeno_water_device::Rain& ev
 // The deposited field belongs to the receiver, not to the camera-visible
 // cut. Transform both the support test and the fitted normal for instances.
 static __forceinline__ __device__ bool deposit(float3 world,bool raised,float3& base,
-                                               float& depth,float& below,float& shelter,float& cut) {
+                                               float& depth,float& below,float& shelter,float& cut,float& rise) {
     const auto& scene=params.megaSurfaces;
     float best=0.f;
     for(unsigned i=0;i<scene.snowCount;++i) {
@@ -588,6 +588,7 @@ static __forceinline__ __device__ bool deposit(float3 world,bool raised,float3& 
         below=s.height-y;
         depth=s.depth;
         cut=s.cut;
+        rise=s.rise;
         base=normalize(make_float3(m[4]-s.dx*m[0]-s.dz*m[8],
                                    m[5]-s.dx*m[1]-s.dz*m[9],
                                    m[6]-s.dx*m[2]-s.dz*m[10]));
@@ -596,9 +597,73 @@ static __forceinline__ __device__ bool deposit(float3 world,bool raised,float3& 
     return best>0.f;
 }
 
+#ifdef ZENO_MESH_SNOW
+// Both the raised sheet and its feathered receiver use the same optical
+// depth, contact field and crystal coordinates. No camera-relative noise.
+static __forceinline__ __device__ void snowFinish(MatOutput& mat,DisneyBSDF::SnowResponse& response,
+        float3 p,float3 base,float depth,float rise,float cut,float cover,float footprint,
+        float3 clumps,float3 fine,const SurfaceInput& attrs,bool moving) {
+    using zeno_water_device::rain::fade;
+    if(cover<=0.f)return;
+    // Rise is the remaining physical thickness. The feathered fringe has
+    // no raised geometry and uses the underlying deposit for its optics.
+    const float thickness=fmaxf(depth,rise);
+    const float strain=fmaxf(0.f,cut)/fmaxf(.008f,rise+cut);
+    const float packed=fade(1.5f*strain);
+    const float ice=fade(3.6f*(strain-.64f));
+    const float loose=fade(-cut*180.f);
+    response.scatter=cover*fade(thickness*24.f)*(.64f-.30f*packed-.25f*ice);
+    if(cut>0.f) {
+        // Compaction closes air gaps. Only the most compressed contact
+        // patches approach a polished crust, never the entire footprint.
+        const float a=cover*packed,b=cover*ice;
+        mat.roughness=blend(mat.roughness,.53f+.10f*(clumps.x-.5f),a);
+        mat.roughness=blend(mat.roughness,.27f+.08f*(clumps.x-.5f),b);
+        mat.specular=blend(mat.specular,.94f,a);
+        mat.sheen=blend(mat.sheen,.025f,a);
+        mat.basecolor=vec3(mat.basecolor)*(vec3(1.f)-vec3(.075f,.055f,.028f)*a-vec3(.15f,.11f,.058f)*b);
+    }
+    const float grazing=fabsf(dot(base,optixGetWorldRayDirection()));
+    const float width=footprint*rsqrtf(fmaxf(.10f,grazing));
+    const float resolve=fade(1.55f-475.f*width);
+    if(resolve<=0.f)return;
+    // Break the shoulders into crumbs while keeping the tread floor smooth.
+    // Modulate a finer band by the larger clumps to interrupt the fissures.
+    const float rim=(loose+4.f*packed*(1.f-packed))*fade(2.8f*clumps.x-.35f);
+    const float3 grit=relief(p.x+.0014f*fine.x,p.z-.0011f*clumps.x,-298.f,167.f);
+    const float split=fade(1.f-6.f*fabsf(fine.x-.5f))*(.5f+clumps.x);
+    const float grain=cover*resolve;
+    const float3 bump=grit*(.096f*(1.f-.78f*packed)+rim*(.21f+.21f*split))
+                     +fine*(rim*split*(fine.x-.5f)*4.f);
+    float3 slope=make_float3(bump.y,0.f,bump.z);
+    if(moving)slope=transformNormal(slope,attrs.worldToObject);
+    const float3 n=mat.nrm;
+    mat.nrm=vec3(normalize(n+grain*(slope-n*dot(slope,n))));
+    mat.basecolor=vec3(mat.basecolor)*(1.f+grain*((.036f+.17f*rim)*(grit.x-.5f)-.16f*rim*split));
+
+    // Sub-millimetre facets inside jittered 4 mm cells. Widen their support
+    // by the projected pixel footprint and conserve the integrated glint.
+    // The support never reaches a cell edge, so a single hash suffices.
+    const float u=219.f*p.x+105.f*p.z,v=219.f*p.z-105.f*p.x;
+    const int i=__float2int_rd(u),j=__float2int_rd(v);
+    const unsigned key=zeno_water_device::rain::hash(unsigned(i)*0x85ebca6bu+unsigned(j)*0xc2b2ae35u);
+    const float dx=u-i-.29f-float(key & 255u)*(.42f/255.f);
+    const float dz=v-j-.29f-float((key>>8)&255u)*(.42f/255.f);
+    const float core=.008f+.012f*__saturatef(fine.x);
+    const float support=fminf(.082f,core+width*width*15000.f);
+    const float area=fade(1.f-(dx*dx+dz*dz)/support);
+    if(area>0.f) {
+        float3 tilt=make_float3(float((key>>16)&255u)-127.5f,0.f,float(key>>24)-127.5f)*.0075f;
+        if(moving)tilt=transformNormal(tilt,attrs.worldToObject);
+        response.facet=normalize(base+(tilt-base*dot(tilt,base)));
+        response.sparkle=1.45f*grain*area*(core/support)*(1.f-.8f*packed+.24f*loose);
+    }
+}
+#endif
+
 static __forceinline__ __device__ bool coat(MatOutput& mat,float3 point,float3 normal,
                                            float3 smoothNormal,float offset,float footprint,bool snowLayer,
-                                           const SurfaceInput& attrs,unsigned movingSnow) {
+                                           const SurfaceInput& attrs,unsigned movingSnow,DisneyBSDF::SnowResponse& response) {
     using zeno_water_device::rain::fade;
     const auto& field=params.meshWeather;
 #ifdef ZENO_MESH_RAIN
@@ -616,9 +681,9 @@ static __forceinline__ __device__ bool coat(MatOutput& mat,float3 point,float3 n
        mat.shadowReceiver || mat.isHair || mat.emissionOnly)return false;
     const auto w=point+params.cam.eye;
     float3 base=dot(normal,smoothNormal)>.5f?smoothNormal:normal;
-    float depth=0.f,below=0.f,shelter=0.f,cut=0.f;
+    float depth=0.f,below=0.f,shelter=0.f,cut=0.f,rise=0.f;
     const bool wall=normal.y<=.08f;
-    const bool mapped=snow && !movingSnow && deposit(w-(wall?.02f:0.f)*normal,snowLayer,base,depth,below,shelter,cut);
+    const bool mapped=snow && !movingSnow && deposit(w-(wall?.02f:0.f)*normal,snowLayer,base,depth,below,shelter,cut,rise);
     const bool ledge=wall && mapped && below>=-.006f && below<.10f;
     if(wall && !ledge && !movingSnow)return false;
     // Only rain contact and falling particles use the moving map. The dry
@@ -708,6 +773,9 @@ static __forceinline__ __device__ bool coat(MatOutput& mat,float3 point,float3 n
         mat.basecolor=vec3(mat.basecolor)*(frost/.91f)*(1.f-.13f*pressed+.12f*micro*(fine.x-.5f));
         mat.roughness=mat.roughness+roughnessDetail;
         if(cut!=0.f)mat.roughness=fminf(1.f,fmaxf(.06f,mat.roughness-.16f*pressed+.04f*crust));
+#ifdef ZENO_MESH_SNOW
+        snowFinish(mat,response,powderPoint,base,depth,rise,cut,1.f,footprint,clumps,fine,attrs,false);
+#endif
         return true;
     }
     bool changed=false;
@@ -731,6 +799,8 @@ static __forceinline__ __device__ bool coat(MatOutput& mat,float3 point,float3 n
         n=normalize((n*(1.f-smooth)+wetBase*smooth)*(1.f-.84f*pool)+filmNormal*(.84f*pool));
         changed=wet>0.f;
     }
+    mat.nrm=vec3(n);
+#ifdef ZENO_MESH_SNOW
     if(snow) {
         const float retention=ledge ? fade((depth-below)*72.f) : 1.f;
         // Resolve the feathered edge in world space, independently of the
@@ -763,8 +833,10 @@ static __forceinline__ __device__ bool coat(MatOutput& mat,float3 point,float3 n
         mat.clearcoat=mat.clearcoat*(1.f-cover);
         mat.anisotropic=mat.anisotropic*(1.f-cover);
         changed|=cover>0.f;
+        mat.nrm=vec3(n);
+        snowFinish(mat,response,powderPoint,skin,depth,rise,cut,cover,footprint,clumps,fine,attrs,movingSnow!=0);
     }
-    mat.nrm=vec3(n);
+#endif
     return changed;
 }
 }
@@ -1159,6 +1231,7 @@ extern "C" __global__ void __closesthit__radiance()
             return;
         }
     }
+    DisneyBSDF::SnowResponse snowResponse{};
 #if defined(ZENO_MESH_WEATHER)
     // The physical deposit already has a bound snow material. Projecting
     // another coat over it would feed its changing height back into shading.
@@ -1175,7 +1248,7 @@ extern "C" __global__ void __closesthit__radiance()
 #endif
     const bool coated=weather::coat(mats,wldPos,prd->geometryNormal,attrs.N,wldOffset,
         prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread,
-        snowLayer && params.meshWeather.snowCover>0.f && params.meshWeather.wetness<=0.f,attrs,movingSnow);
+        snowLayer && params.meshWeather.snowCover>0.f && params.meshWeather.wetness<=0.f,attrs,movingSnow,snowResponse);
 #else
     constexpr bool coated=false;
 #endif
@@ -1679,7 +1752,7 @@ extern "C" __global__ void __closesthit__radiance()
                 isTrans,
                 prd->minSpecRough,
                 oceanInterface ? reflectionFloor * fminf(mats.specTrans,1.f) : 0.f,
-                branchWeight
+                branchWeight,snowResponse
                 )  == false)
         {
             isSS = false;
@@ -1901,7 +1974,7 @@ extern "C" __global__ void __closesthit__radiance()
         auto& rt = reinterpret_cast<vec3&>(prd->aov[2]);
         float3 lbrdf = DisneyBSDF::EvaluateDisney3(vec3(1.0f), mats, L, V, T, B, N,prd->geometryNormal,
             mats.thin, flag == DisneyBSDF::transmissionEvent ? inToOut : next_ray_is_going_inside, thisPDF, rrPdf,
-            dot(N, L), rd, rs, rt);
+            dot(N, L), rd, rs, rt,snowResponse);
 
         return lbrdf;
     };
@@ -2027,7 +2100,7 @@ extern "C" __global__ void __closesthit__radiance()
                 float pdf=0.f,reverse=0.f;
                 vec3 diffuse{},specular{},transmission{};
                 const auto bsdf=DisneyBSDF::EvaluateDisney3(vec3(1.f),mats,beam.wi,-ray_dir,T,B,N,
-                    prd->geometryNormal,mats.thin,false,pdf,reverse,dot(N,beam.wi),diffuse,specular,transmission);
+                    prd->geometryNormal,mats.thin,false,pdf,reverse,dot(N,beam.wi),diffuse,specular,transmission,snowResponse);
                 focused+=beam.energy*bsdf;
             }
             shadowPRD.radiance=direct+focused;
