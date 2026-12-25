@@ -3315,6 +3315,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         state.dlssMaxBounce=state.params.max_bounce;
     }
     // Contact, precipitation projection and lighting all use this frame's IAS.
+    defaultScene.publishMovingSnow();
     if(!debugView && !state.params.physical_camera_panorama_camera &&
        state.params.cam.pitch==0.f && state.params.cam.yaw==0.f) {
         const auto& p=state.params;

@@ -29,6 +29,13 @@ struct SnowSource {
            coatReceiver==b.coatReceiver && terrainMaterial==b.terrainMaterial;
   }
 };
+// Swept contact in receiver space. Kept out of SnowSource so a step never
+// invalidates the topology, limit patches or undisturbed deposition.
+using SnowContacts = std::vector<std::array<float,12>>;
+inline bool sameContacts(const std::shared_ptr<const SnowContacts>& a,
+                         const std::shared_ptr<const SnowContacts>& b) {
+  return a==b || (a && b && *a==*b);
+}
 struct SurfaceSettings {
   std::string source;
   float frame = 0, edgePixels = 2;
@@ -38,6 +45,7 @@ struct SurfaceSettings {
   std::vector<InstancePlacement> instances;
   std::vector<Matrix> placements;
   std::shared_ptr<const SnowSource> snow;
+  std::shared_ptr<const SnowContacts> contacts;
   unsigned terrainSbt = 0;
   bool operator==(const SurfaceSettings &b) const;
 };

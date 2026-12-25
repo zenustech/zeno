@@ -26,7 +26,8 @@ namespace zeno::mega {
 using namespace surface;
 using namespace zeno_mega_surface;
 bool SurfaceSettings::operator==(const SurfaceSettings &b) const {
-  return std::tie(source, frame, edgePixels, budgetMiB, sbt, terrainSbt, subdivision,
+  return sameContacts(contacts,b.contacts) &&
+         std::tie(source, frame, edgePixels, budgetMiB, sbt, terrainSbt, subdivision,
                   sourceMaterials, playback, instances, placements, snow) ==
          std::tie(b.source, b.frame, b.edgePixels, b.budgetMiB, b.sbt, b.terrainSbt,
                   b.subdivision, b.sourceMaterials, b.playback, b.instances, b.placements, b.snow);
@@ -308,7 +309,7 @@ __global__ void stencils(unsigned count, const int *offsets, const int *indices,
 }
 __device__ __forceinline__ unsigned selectRate(unsigned i, unsigned rate,
     const CornerSample *corners, const float *transforms, unsigned placements,
-    float3 eye, float projection, float pixels,float sampleDensity) {
+    float3 eye, float projection, float pixels,float sampleDensity,SnowTracks tracks) {
   if (!rate)
     return 0;
   float3 center{};
@@ -334,6 +335,18 @@ __device__ __forceinline__ unsigned selectRate(unsigned i, unsigned rate,
   }
   // A near-plane crossing should not tessellate a snow patch many orders
   // of magnitude beyond the resolution of its physical height samples.
+  if(tracks.tiles) {
+    const float scale=tracks.scale/snow::TileCells;
+    const int x0=max(0,int(floorf((center.x-radius-tracks.left)*scale)));
+    const int z0=max(0,int(floorf((center.z-radius-tracks.back)*scale)));
+    const int x1=min(tracks.width-1,int(floorf((center.x+radius-tracks.left)*scale)));
+    const int z1=min(tracks.height-1,int(floorf((center.z+radius-tracks.back)*scale)));
+    for(int z=z0;z<=z1 && sampleDensity<tracks.scale;++z)
+      for(int x=x0;x<=x1;++x)if(tracks.tiles[z*tracks.width+x]){
+        sampleDensity=tracks.scale;
+        break;
+      }
+  }
   if(sampleDensity>0.f)demand=fminf(demand,edge*sampleDensity);
   while (float(rate) < demand && rate < MaxSegmentRate)
     rate *= 2;
@@ -364,14 +377,14 @@ __device__ __forceinline__ Counts faceCounts(unsigned rate,
 __global__ void selectFaces(const unsigned char *minimumRates, const CornerSample *corners,
     const float *transforms, unsigned placements, float3 eye, float projection,
     float pixels, unsigned *rates, const unsigned *templateSizes, unsigned count,
-    FaceOffset *offsets, Counts *blocks, const unsigned *previousRates,float sampleDensity) {
+    FaceOffset *offsets, Counts *blocks, const unsigned *previousRates,float sampleDensity,SnowTracks tracks) {
   using Scan = cub::BlockScan<Counts, ScanFaces>;
   __shared__ Scan::TempStorage temp;
   const unsigned i = blockIdx.x * ScanFaces + threadIdx.x;
   Counts item{};
   if (i < count) {
     const unsigned rate = selectRate(i, minimumRates[i], corners, transforms, placements,
-                                     eye, projection, pixels,sampleDensity);
+                                     eye, projection, pixels,sampleDensity,tracks);
     rates[i] = rate;
     item = faceCounts(rate, templateSizes, i, previousRates);
   }
@@ -775,6 +788,7 @@ struct SurfaceRuntime::Impl {
     std::unique_ptr<MotionPose> motion;
   };
   struct ModelBank {
+    snow::TrackMap tracks;
     Buffer control, quad, refined, rates, offsets, prefix, transforms, storage;
     struct Span {
       CUdeviceptr p = 0;
@@ -1230,7 +1244,8 @@ void SurfaceRuntime::Impl::queueSelection() {
         make_float3(view.eye[0], view.eye[1], view.eye[2]), view.projection,
         effective, ptr<unsigned>(m.rates.p), ptr<unsigned>(p.templateSizes.p), count,
         ptr<FaceOffset>(m.offsets.p), prefix, p.active >= 0
-            ? ptr<unsigned>(p.banks[p.active].models[i]->rates.p) : nullptr,p.models[i].mesh->deposit.scale);
+            ? ptr<unsigned>(p.banks[p.active].models[i]->rates.p) : nullptr,
+        p.models[i].mesh->deposit.scale,m.tracks.field);
     receipt.prefix = prefix;
     receipt.blocks = blocks;
     receipt.paired = p.models[i].mesh->paired;
@@ -1472,8 +1487,10 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
             ptr<Cluster>(m.clusters.p),
             ptr<float3>(positions), ptr<Vertex>(m.attributes.p));
         if(mesh.deposit.layer && !terrainOnly) {
+          auto deposit=mesh.deposit;
+          deposit.tracks=m.tracks.field;
           snow::displace<<<(vertices+127)/128,128,0,p.stream>>>(
-              mesh.deposit,vertices,ptr<float3>(positions),ptr<Vertex>(m.attributes.p),mesh.paired);
+              deposit,vertices,ptr<float3>(positions),ptr<Vertex>(m.attributes.p),mesh.paired);
           check(cudaGetLastError());
         }
       }
@@ -1607,7 +1624,8 @@ bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
   if (impl->source.frameCount <= 1)
     settings.frame = 0;
   auto &p = *impl;
-  bool newPose = p.updates == 0;
+  const bool contactChange=!sameContacts(settings.contacts,p.planned.contacts);
+  bool newPose = p.updates == 0 || contactChange;
   for (const auto &model : p.models) {
     const auto frames = unsigned(model.mesh->mesh->frames.size());
     const auto a = animationSample(double(settings.frame) + model.offset, frames, settings.playback);
@@ -1622,7 +1640,7 @@ bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
   p.buildPool.maintain();
   p.outputPool.maintain();
   bool changed = false;
-  const bool blocking = !interactive || p.active < 0 ||
+  const bool blocking = !interactive || p.active < 0 || contactChange ||
                         settings.sbt != p.planned.sbt ||
                         settings.terrainSbt != p.planned.terrainSbt ||
                         settings.sourceMaterials != p.planned.sourceMaterials ||
@@ -1714,7 +1732,7 @@ bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
   b.stats.pending = true;
   b.begin.record(p.stream);
   const bool compatible =
-      p.havePlan && settings.edgePixels == p.planned.edgePixels &&
+      p.havePlan && !contactChange && settings.edgePixels == p.planned.edgePixels &&
       settings.budgetMiB == p.planned.budgetMiB &&
       settings.sbt == p.planned.sbt &&
       settings.terrainSbt == p.planned.terrainSbt &&
@@ -1793,6 +1811,8 @@ bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
     // pose before rays, retaining overlap rather than adding display latency.
     if (mesh.linear || !cached)
       p.evaluatePose(b, i, settings, !mesh.linear);
+    if(mesh.deposit.layer && (!mesh.terrain || mesh.paired))
+      m.tracks.update(mesh.deposit,settings.contacts,p.stream);
     if (mesh.linear)
       continue;
     const auto faces = unsigned(t.faces.size());
@@ -2000,9 +2020,11 @@ const std::vector<Object> &SurfaceRuntime::objects() const {
 void SurfaceRuntime::appendSnowFields(const std::vector<Matrix> &placements,
                                       std::vector<SnowPlacement> &fields) const {
   if (impl->active < 0) return;
-  for (const auto &model : impl->models) {
-    const auto &field = model.mesh->deposit;
+  for (size_t i=0;i<impl->models.size();++i) {
+    const auto &model=impl->models[i];
+    auto field=model.mesh->deposit;
     if (!field.layer) continue;
+    field.tracks=impl->banks[impl->active].models[i]->tracks.field;
     for (const auto &local : model.transforms) {
       auto append = [&](const Matrix &world) {
         if (!visible(world)) return;
@@ -2066,7 +2088,7 @@ SurfaceStats SurfaceRuntime::statistics() const {
       if (m)
         s.bytes += m->control.bytes + m->quad.bytes + m->refined.bytes +
                    m->rates.bytes + m->offsets.bytes + m->prefix.bytes +
-                   m->transforms.bytes +
+                   m->transforms.bytes + m->tracks.directory.bytes + m->tracks.depths.bytes +
                    m->storage.bytes + m->gasHandle.bytes;
   }
   return s;

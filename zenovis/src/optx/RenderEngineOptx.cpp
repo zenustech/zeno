@@ -454,6 +454,11 @@ struct GraphicsManager {
                                                     ud.get2<std::string>("clusterRevision",""),settings,ud.get2<std::string>("ObjectName",key));
                     return;
                 }
+                if(prim_in0->userData().has("movingSnow")) {
+                    const auto& ud=prim_in0->userData();
+                    defaultScene.setMovingSnow(ud.get2<std::string>("ObjectName",key),ud.get2<int>("movingSnow"));
+                    if(std::get<1>(stamp_work(ud))=="unchanged")return;
+                }
                 // vvv deepcopy to cihou following inplace ops vvv
                 auto prim_in_lslislSp = std::make_shared<zeno::PrimitiveObject>(*prim_in0);
                 // ^^^ Don't wuhui, I mean: Literial Synthetic Lazy internal static Local Shared Pointer

@@ -1,5 +1,7 @@
 #pragma once
 #include "SnowAccumulation.h"
+#include <map>
+#include <cmath>
 
 namespace zeno::mega::snow {
 using namespace zeno_water_device::accumulation;
@@ -139,22 +141,10 @@ __global__ void settle(Map m,Field field,float depthScale,bool coatReceiver,Cell
   const float inv=rsqrtf(.32f+field.windX*field.windX+field.windZ*field.windZ);
   const auto shelter=terrain(field.map,wx,y,wz,plane.x,plane.y,plane.z,field.windX*inv,field.windZ*inv);
   const float supply=depth(field,wx,wz,n.x,n.y,n.z,shelter);
-  const float h=depthScale*supply;
-  // Thin dust stays in the underlying material. The sheet intersects it
-  // slightly at the transition so no coplanar surfaces compete for a hit.
-  const float fine=Buried+(h-Buried)*smooth((h-.012f)/.012f)*smooth(rim);
-  // At terrain scale a texel may span several clumps. Give the exposed
-  // fringe to the continuous material, and reserve relief for deeper snow.
-  // A signed depth avoids stretching a high sample across an entire dry
-  // triangle when the camera switches to a coarser subdivision.
-  // Standalone layers have no matching material on the receiver.
-  const float fringe=coatReceiver ? smooth((1.f/m.scale-.0625f)*8.f) : 0.f;
-  const float body=depthScale*(supply-.015f);
-  const float bank=body<0.f ? fmaxf(-.022f,body)+Buried :
-      Buried+(body-Buried)*smooth(body/.012f)*smooth(rim);
+  const float rise=layerRise(supply,depthScale,m.scale,rim,coatReceiver);
   // depth is the unscaled supply used for powder coverage.
   // rise is the signed physical displacement (including the buried fringe).
-  layer[i]={y,short(__float2int_rn((fine+fringe*(bank-fine))*RiseUnits)),
+  layer[i]={y,short(__float2int_rn(rise*RiseUnits)),
             static_cast<unsigned short>(__float2int_rn(supply*DepthUnits)),
             short(__float2int_rn(dx*SlopeUnits)),short(__float2int_rn(dz*SlopeUnits)),
             short(__float2int_rn(-n.x/n.y*SlopeUnits)),short(__float2int_rn(-n.z/n.y*SlopeUnits))};
@@ -222,7 +212,7 @@ inline Deposit prepareField(const SnowSource& settings,const MeshSource& mesh,Bu
   finishNormals<<<(n*n+255)/256,256,0,stream>>>(ptr<Cell>(layer.p),n,fine.scale);
   check(cudaGetLastError());
   high.release(stream);low.release(stream);closed.release(stream);hits.release(stream);
-  return {ptr<Cell>(layer.p),left,back,fine.scale,n};
+  return {ptr<Cell>(layer.p),left,back,fine.scale,n,{}};
 }
 
 inline Deposit prepare(const SnowSource& settings,const MeshSource& mesh,Buffer& layer,
@@ -231,6 +221,155 @@ inline Deposit prepare(const SnowSource& settings,const MeshSource& mesh,Buffer&
     projectReceivers<<<count,128,0,stream>>>(map,hits,ptr<float3>(points.p),ptr<zeno_mega_surface::Face>(faces.p));
   });
 }
+
+using Stamp=Contact<float3>;
+struct TileJob {
+  int x,z,slot;
+  unsigned first,count;
+};
+
+__global__ void carve(Deposit d,const TileJob* jobs,const Stamp* stamps,short* cuts) {
+  const auto t=d.tracks;
+  const int id=blockIdx.y;
+  const auto job=jobs[id];
+  const int k=blockIdx.x*blockDim.x+threadIdx.x;
+  if(k>=TilePitch*TilePitch)return;
+  const float x=t.left+(job.x*TileCells+k%TilePitch-1)/t.scale;
+  const float z=t.back+(job.z*TileCells+k/TilePitch-1)/t.scale;
+  const int ix=__float2int_rn((x-d.left)*d.scale);
+  const int iz=__float2int_rn((z-d.back)*d.scale);
+  float cut=0.f;
+  if(unsigned(ix)<unsigned(d.side) && unsigned(iz)<unsigned(d.side)) {
+    const auto& a=d.layer[iz*d.side+ix];
+    if(a.height!=Empty) {
+      const float y=a.height+((x-d.left-ix/d.scale)*a.dx+(z-d.back-iz/d.scale)*a.dz)/SlopeUnits;
+      const auto s=lookup(d,x,y,z);
+      if(s.rise>.002f)for(unsigned i=0;i<job.count;++i)
+        cut=combine(cut,impression(stamps[job.first+i],x,z,s.height,s.rise,1.5f/t.scale));
+    }
+  }
+  cuts[job.slot*TilePitch*TilePitch+k]=short(__float2int_rn(cut*CutUnits));
+}
+
+// Per ray bank. Reuse the tile field on camera-only cuts and publish it
+// together with the geometry, after the bank's previous readers have retired.
+struct TrackMap {
+  using Tracks=zeno_mega_surface::SnowTracks;
+  struct Tile {
+    int slot=-1;
+    std::vector<unsigned> spans;
+  };
+  using Tiles=std::map<std::pair<int,int>,Tile>;
+  Tiles cached;
+  Buffer directory,depths;
+  Tracks field{};
+  std::shared_ptr<const SnowContacts> history;
+  void update(Deposit d,const std::shared_ptr<const SnowContacts>& contacts,cudaStream_t stream) {
+    if(sameContacts(history,contacts))return;
+    if(!contacts) {
+      history.reset(); field={}; cached.clear();
+      directory.release(stream); depths.release(stream);
+      return;
+    }
+    // Keep full 7.8 mm samples only where needed. If the track spans a very
+    // large area, coarsen the whole map instead of dropping older prints.
+    Tiles bins;
+    std::vector<Stamp> shapes;
+    shapes.reserve(contacts->size());
+    int x0=0,x1=0,z0=0,z1=0;
+    float scale=128.f;
+    for(;;scale*=.5f) {
+      bins.clear();
+      shapes.clear();
+      const float perMetre=scale/TileCells;
+      bool retry=false;
+      for(const auto& s:*contacts) {
+        const float a=s[8]*.01745329252f;
+        const auto start=make_float3(s[0],s[1],s[2]);
+        const auto step=make_float3(s[3],s[4],s[5])-start;
+        const float l2=step.x*step.x+step.z*step.z;
+        const Stamp stamp{start,step,l2>1.e-12f?1.f/l2:0.f,.5f*s[6],.5f*s[7],
+            sinf(a),cosf(a),tanf(s[9]*.01745329252f),s[10],int(s[11])};
+        shapes.push_back(stamp);
+        const float pad=.6f*(s[6]+s[7])+4.f/scale;
+        const float span=d.side/d.scale;
+        const float l=fmaxf(0.f,fminf(s[0],s[3])-d.left-pad);
+        const float r=fminf(span,fmaxf(s[0],s[3])-d.left+pad);
+        const float b=fmaxf(0.f,fminf(s[2],s[5])-d.back-pad);
+        const float f=fminf(span,fmaxf(s[2],s[5])-d.back+pad);
+        if(l>r || b>f)continue;
+        const int left=int(l*perMetre),right=int(r*perMetre);
+        const int back=int(b*perMetre),front=int(f*perMetre);
+        if(bins.empty()){x0=left;x1=right;z0=back;z1=front;}
+        x0=std::min(x0,left);x1=std::max(x1,right);
+        z0=std::min(z0,back);z1=std::max(z1,front);
+        if(int64_t(x1-x0+1)*(z1-z0+1)>1048576){retry=true;break;}
+        // A diagonal wheel run should touch a strip of tiles, not its
+        // entire bounding box. Include the halo on both sides of a seam.
+        const float reach=pad+.71f/perMetre;
+        for(int j=back;j<=front && !retry;++j)for(int i=left;i<=right;++i) {
+          const float x=d.left+(i+.5f)/perMetre-start.x,z=d.back+(j+.5f)/perMetre-start.z;
+          const float t=fminf(1.f,fmaxf(0.f,(x*step.x+z*step.z)*stamp.invLength2));
+          const float dx=x-t*step.x,dz=z-t*step.z;
+          if(dx*dx+dz*dz>reach*reach)continue;
+          bins[{i,j}].spans.push_back(unsigned(shapes.size()-1));
+          if(bins.size()>1536){retry=true;break;}
+        }
+        if(retry)break;
+      }
+      if(!retry)break;
+    }
+    if(bins.empty()){field={};cached.clear();history=contacts;return;}
+    const int w=x1-x0+1,h=z1-z0+1;
+    std::vector<unsigned short> pages(w*h);
+    std::vector<TileJob> jobs;
+    std::vector<Stamp> stamps;
+    // Preserve unchanged tile slots on this bank. Rewinds, a changed
+    // resolution, and buffer growth reconstruct the affected tiles from
+    // the frame's contact list, without relying on presentation order.
+    const size_t bytes=bins.size()*TilePitch*TilePitch*sizeof(short);
+    std::vector<bool> used(bins.size());
+    if(history && field.scale==scale && depths.bytes>=bytes) {
+      for(auto& [coord,tile]:bins) {
+        const auto old=cached.find(coord);
+        if(old==cached.end() || size_t(old->second.slot)>=used.size())continue;
+        const auto& prev=old->second.spans;
+        if(prev.size()==tile.spans.size() && std::equal(prev.begin(),prev.end(),tile.spans.begin(),
+            [&](unsigned a,unsigned b){return (*history)[a]==(*contacts)[b];})) {
+          tile.slot=old->second.slot;
+          used[tile.slot]=true;
+        }
+      }
+    }
+    unsigned next=0;
+    for(auto& [coord,tile]:bins) {
+      const int x=coord.first-x0,z=coord.second-z0;
+      if(tile.slot<0) {
+        while(used[next])++next;
+        tile.slot=int(next++);
+        jobs.push_back({x,z,tile.slot,unsigned(stamps.size()),unsigned(tile.spans.size())});
+        for(auto i:tile.spans)stamps.push_back(shapes[i]);
+      }
+      pages[z*w+x]=static_cast<unsigned short>(1+tile.slot);
+    }
+    Buffer work,source;
+    work.upload(jobs,stream);
+    source.upload(stamps,stream);
+    directory.upload(pages,stream);
+    depths.reserve(bytes,stream);
+    d.tracks={ptr<unsigned short>(directory.p),ptr<short>(depths.p),
+              d.left+x0*TileCells/scale,d.back+z0*TileCells/scale,scale,w,h};
+    if(!jobs.empty()) {
+      carve<<<dim3((TilePitch*TilePitch+127)/128,unsigned(jobs.size())),128,0,stream>>>(
+          d,ptr<TileJob>(work.p),ptr<Stamp>(source.p),ptr<short>(depths.p));
+      check(cudaGetLastError());
+    }
+    work.release(stream); source.release(stream);
+    cached.swap(bins);
+    field=d.tracks;
+    history=contacts;
+  }
+};
 
 __global__ void displace(Deposit d,unsigned count,float3* positions,zeno_mega_surface::Vertex* attrs,
                          bool includeTerrain=false) {
@@ -242,7 +381,7 @@ __global__ void displace(Deposit d,unsigned count,float3* positions,zeno_mega_su
     positions[id+count]=p;
     attrs[id+count].normal=normal;
   }
-  const auto center=lookup(d,p.x,p.y,p.z);
+  const auto center=surfaceSample(d,p.x,p.y,p.z);
   p.y+=center.rise;
   if(center.weight>0.f)normal=normalize(make_float3(-center.dx,1.f,-center.dz));
 }

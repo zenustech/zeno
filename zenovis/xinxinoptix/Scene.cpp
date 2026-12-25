@@ -69,6 +69,7 @@ void OptixScene::preload_mesh(const std::string &key, const std::string &mtlid,
     auto& mesh = *ptr;
 
     if (change & GeoChange::AttrChange) {
+        mesh.movingSnow=0;
         mesh.alternativeAttributes=alternatives;
 
         auto get_attr = [&](const char* name) -> const float* {

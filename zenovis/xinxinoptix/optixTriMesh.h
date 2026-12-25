@@ -57,6 +57,7 @@ struct MeshObject {
     zeno::AlternativeAttributes alternativeAttributes;
     std::vector<zeno::AlternativeAttributeView> alternativeViews;
     unsigned alternativeMask{};
+    unsigned movingSnow{};
 
 template<class T, class E=uint8_t>
 using raii = xinxinoptix::raii<T, E>;
@@ -148,19 +149,29 @@ using raii = xinxinoptix::raii<T, E>;
         auto gas_ptr = node->buffer.handle + offset;
 
         auto buffers = this->aux();
-        if (0) {
-            upload(mat_idx, d_mat);
-            buffers[0] = d_mat.handle;
-        }
         auto byte_size = sizeof(buffers[0]) * buffers.size();
         cudaMemcpyAsync((void*)(gas_ptr-byte_size), buffers.data(), byte_size, cudaMemcpyHostToDevice);
+    }
+
+    void updateMovingSnow(unsigned state) {
+        if(movingSnow==state)return;
+        if(node->buffer.handle) {
+            // Only update the low word of slot -9, in stream order with
+            // geometry uploads and ray launches. No vertex data changes.
+            constexpr size_t bytes=9*sizeof(CUdeviceptr);
+            const auto address=node->buffer.handle+roundUp<size_t>(bytes,128u)-bytes;
+            if(cuMemsetD32Async(address,state,1,nullptr)!=CUDA_SUCCESS)
+                throw std::runtime_error("Failed to update moving snow");
+        }
+        movingSnow=state;
     }
 
     std::vector<CUdeviceptr, CudaPinnedAllocator<CUdeviceptr>> aux() {
         //return { d_idx.handle, d_uv.handle, d_clr.handle, d_nrm.handle, d_tan.handle };
         // Original slots -1 through -6 stay in their original order and format.
         // Slots -8/-7 hold the presence mask and compact descriptor pointer.
-        return { CUdeviceptr(alternativeMask), d_alternativeViews.handle,
+        // -9 fits in the same 128 byte aligned prefix as the attributes.
+        return { CUdeviceptr(movingSnow), CUdeviceptr(alternativeMask), d_alternativeViews.handle,
                  0, d_tan.handle, d_nrm.handle, d_clr.handle, d_uv.handle, d_idx.handle };
     }
 

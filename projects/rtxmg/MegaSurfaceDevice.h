@@ -81,10 +81,19 @@ struct alignas(16) SnowCell {
   short skinX, skinZ;    // Smooth surface derivatives including snow relief.
 };
 static_assert(sizeof(SnowCell)==16);
+// Sparse receiver-local compression. Each 64-cell tile has duplicate edge
+// samples and a one-sample halo for continuous centred differences.
+struct SnowTracks {
+  const unsigned short *tiles;
+  const short *cuts; // Positive compression, negative piled snow.
+  float left, back, scale;
+  int width, height;
+};
 struct SnowDeposit {
   const SnowCell *layer;
   float left, back, scale;
   int side;
+  SnowTracks tracks;
 };
 struct SnowPlacement {
   SnowDeposit field;

@@ -217,7 +217,11 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
   };
   const bool fieldsChanged = fields.size() != p.fields.size() ||
       !std::equal(fields.begin(), fields.end(), p.fields.begin(), [](const auto &a, const auto &b) {
-        return a.field.layer == b.field.layer && a.field.side == b.field.side &&
+        const auto& u=a.field.tracks;
+        const auto& v=b.field.tracks;
+        return u.tiles==v.tiles && u.cuts==v.cuts && u.left==v.left && u.back==v.back &&
+               u.scale==v.scale && u.width==v.width && u.height==v.height &&
+               a.field.layer == b.field.layer && a.field.side == b.field.side &&
                a.field.left == b.field.left && a.field.back == b.field.back &&
                a.field.scale == b.field.scale &&
                std::equal(a.worldToField, a.worldToField + 12, b.worldToField);

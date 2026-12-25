@@ -1222,6 +1222,16 @@ struct MakeSceneNode_v2 : zeno::INode {
 
         if (has_input("xforms")) {
             auto instances = get_input2<PrimitiveObject>("xforms");
+            // SnowInteractor drives one animated rigid mesh. Keep the tag off
+            // the shared source primitive and off static placements.
+            if (scene_tree->matrixMode == "TotalChange" && instances->size() == 1 &&
+                instances->userData().has("movingSnow")) {
+                auto copy = std::make_shared<PrimitiveObject>(*prim);
+                copy->userData().set2("movingSnow", instances->userData().get2<int>("movingSnow"));
+                if (instances->userData().has("animatedMetadata"))
+                    copy->userData().set2("animatedMetadata", 1);
+                scene_tree->prim_list[obj_name] = std::move(copy);
+            }
             if (instances->userData().get2<int>("packedInstanceTransforms", 0)) {
                 auto copy = std::make_shared<PrimitiveObject>(*prim);
                 copy->userData().set2("packedInstanceTransforms", 1);

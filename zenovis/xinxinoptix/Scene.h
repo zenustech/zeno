@@ -161,6 +161,7 @@ private:
     phmap::parallel_node_hash_map_m<std::string, std::shared_ptr<VolumeWrapper>> _vboxs_;
 
     phmap::parallel_node_hash_map_m<std::string, std::shared_ptr<MeshObject>> _meshes_;
+    phmap::parallel_flat_hash_map_m<std::string,unsigned> pendingMovingSnow;
 
     phmap::parallel_node_hash_set_m<std::string> meshesDirty;
     phmap::parallel_flat_hash_set_m<std::string> uniqueMatsForMesh;
@@ -221,6 +222,10 @@ public:
             s.instances.push_back({instance.at("transform").get<zeno::mega::Matrix>(),instance.value("frameOffset",0.f)});
         const std::lock_guard<std::mutex> guard(registrationMutex());
         if (snow) {
+            const auto& field=json.at("snow");
+            if (field.contains("contacts") && !field.at("contacts").empty())
+                s.contacts=std::make_shared<const zeno::mega::SnowContacts>(
+                    field.at("contacts").get<zeno::mega::SnowContacts>());
             // Frame keys change during playback. Resolve metadata-only cache
             // deltas against the same stable object used by SurfaceScene.
             for (const auto& [owner, objectName] : megaSurfaceNames) {
@@ -1317,6 +1322,18 @@ public:
     std::unordered_map<std::string, Candidate> candidates {};
     bool volume_scene_bindings_dirty {};
 
+    void setMovingSnow(const std::string& name,unsigned state) {
+        pendingMovingSnow.insert_or_assign(name,state);
+    }
+    void publishMovingSnow() {
+        if(pendingMovingSnow.empty())return;
+        for(const auto& [name,state]:pendingMovingSnow) {
+            const auto it=_meshes_.find(name);
+            if(it==_meshes_.end() || !it->second)continue;
+            it->second->updateMovingSnow(state);
+        }
+        pendingMovingSnow.clear();
+    }
     void preload_mesh(const std::string &key, const std::string &mtlid,
         const std::vector<std::string> &matNames, const int *matIds,
         const float *verts, size_t numverts, const uint *tris, size_t numtris,

@@ -368,6 +368,12 @@ void GlobalComm::toDisk(std::string cachedir, int frameid, GlobalComm::ViewObjec
             writer.String(stamptag.c_str());
             writer.Key("stamp-base");
             writer.Int(baseframe);
+            // A static mesh can still carry per-frame procedural inputs.
+            // Keep the cached geometry, but read this frame's descriptor.
+            if (stamptag == "UnChanged" && obj->userData().has("animatedMetadata")) {
+                writer.Key("animatedMetadata");
+                writer.Bool(true);
+            }
 
             writer.Key("objRunType");
             writer.Int(idx);
@@ -803,7 +809,7 @@ bool GlobalComm::fromDiskByStampinfo(std::string cachedir, int frameid, GlobalCo
                 std::make_tuple(change, base, type, key, hint, offset, length));
             if (!inserted) continue;
 
-            if (change == "UnChanged" && previousStamps) {
+            if (change == "UnChanged" && previousStamps && !value.HasMember("animatedMetadata")) {
                 const auto old = previousStamps->find(nodeid);
                 if (old != previousStamps->end() && std::get<0>(old->second) == "UnChanged" &&
                     std::get<1>(old->second) == base && std::get<2>(old->second) == type) {
