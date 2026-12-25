@@ -395,7 +395,39 @@ struct GraphicsManager {
                 if(prim_in0->userData().get2<std::string>("ResourceType","")=="MegaGeometrySurface") {
                     const auto& ud=prim_in0->userData();auto material=ud.get2<std::string>("mtlid","");
                     if(material.empty())material=ud.get2<std::string>("Material_0","");
-                    defaultScene.preloadMegaSurface(key,Json::parse(ud.get2<std::string>("megaSurfaceSettings")),material,ud.get2<std::string>("ObjectName",key));return;
+                    const auto settings=Json::parse(ud.get2<std::string>("megaSurfaceSettings"));
+                    std::shared_ptr<zeno::mega::SnowSource> snow;
+                    if(settings.contains("snow")) {
+                        const auto& field=settings.at("snow");
+                        snow=std::make_shared<zeno::mega::SnowSource>();
+                        snow->wind=field.at("wind").get<std::array<float,2>>();
+                        snow->cover=field.at("cover");
+                        snow->seed=unsigned(field.at("seed").get<int>());
+                        snow->depthScale=field.at("depthScale");
+                        snow->coatReceiver=field.value("coatReceiver",false);
+                        snow->terrainMaterial=ud.get2<std::string>("terrainMaterial","");
+                        snow->positions.reserve(prim_in0->size());
+                        snow->triangles.reserve(prim_in0->tris.size());
+                        for(const auto& v:prim_in0->verts)snow->positions.push_back({v[0],v[1],v[2]});
+                        for(const auto& f:prim_in0->tris)snow->triangles.push_back({f[0],f[1],f[2]});
+                        if(snow->terrain()) {
+                            const auto& tris=prim_in0->tris;
+                            if(tris.has_attr("uv0") && tris.has_attr("uv1") && tris.has_attr("uv2")) {
+                                snow->cornerUVs.resize(3*tris.size());
+                                for(int k=0;k<3;++k) {
+                                    const auto& uv=tris.attr<zeno::vec3f>("uv"+std::to_string(k));
+                                    for(size_t j=0;j<tris.size();++j)snow->cornerUVs[3*j+k]={uv[j][0],uv[j][1]};
+                                }
+                            } else if(prim_in0->has_attr("uv")) {
+                                const auto& uv=prim_in0->attr<zeno::vec3f>("uv");
+                                for(const auto& tri:snow->triangles)for(int v:tri) {
+                                    const auto& t=uv.at(v);
+                                    snow->cornerUVs.push_back({t[0],t[1]});
+                                }
+                            }
+                        }
+                    }
+                    defaultScene.preloadMegaSurface(key,settings,material,ud.get2<std::string>("ObjectName",key),std::move(snow));return;
                 }
                 if(prim_in0->userData().get2<std::string>("ResourceType","")=="Precipitation") {
                     defaultScene.preloadPrecipitation(key,Json::parse(prim_in0->userData().get2<std::string>("precipitationSettings")));
@@ -1662,7 +1694,8 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
     uint64_t resourceGeneration=0;
     bool placementNeedUpdate=false;
     std::map<std::string,std::string> waterShaderBindings;
-    std::map<std::string,std::string> megaSurfaceShaderBindings;
+    using SurfaceBinding = std::pair<std::string,std::string>;
+    std::map<std::string,SurfaceBinding> megaSurfaceShaderBindings;
     bool hadWaterDescriptors = false;
     bool hadClusterDescriptors = false;
     SceneEditorMetadata editorMetadata;
@@ -2371,7 +2404,9 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
             for(const auto& change:changes.changed)if(change.kind==SceneChanges::MegaSurface) {
                 const auto& ud=change.object->userData();auto material=ud.get2<std::string>("mtlid","");if(material.empty())material=ud.get2<std::string>("Material_0","");
                 const auto name=ud.get2<std::string>("ObjectName",GraphicsManager::stable_object_key(change.key));
-                const auto previous=megaSurfaceShaderBindings.find(name);if(previous==megaSurfaceShaderBindings.end()||previous->second!=material)return false;
+                const auto previous=megaSurfaceShaderBindings.find(name);
+                if(previous==megaSurfaceShaderBindings.end() ||
+                   previous->second!=SurfaceBinding{material,ud.get2<std::string>("terrainMaterial","")})return false;
             }
         }
         if(changes.mask&(1u<<SceneChanges::Water)) {
@@ -2482,12 +2517,14 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 zeno::log_error("{}",message);throw std::runtime_error(message);
             }
         }
-        std::map<std::string,std::string> nextWaterShaderBindings,nextMegaSurfaceShaderBindings;
+        std::map<std::string,std::string> nextWaterShaderBindings;
+        std::map<std::string,SurfaceBinding> nextMegaSurfaceShaderBindings;
         for(const auto& [key,object]:registeredObjects) {
             const auto* primitive=dynamic_cast<const zeno::PrimitiveObject*>(object);
             if(primitive && primitive->userData().get2<std::string>("ResourceType","")=="MegaGeometrySurface") {
                 const auto& ud=primitive->userData();auto material=ud.get2<std::string>("mtlid","");if(material.empty())material=ud.get2<std::string>("Material_0","");
-                nextMegaSurfaceShaderBindings[ud.get2<std::string>("ObjectName",GraphicsManager::stable_object_key(key))]=material;
+                nextMegaSurfaceShaderBindings[ud.get2<std::string>("ObjectName",GraphicsManager::stable_object_key(key))]=
+                    {material,ud.get2<std::string>("terrainMaterial","")};
             }
             if(!primitive || primitive->userData().get2<std::string>("ResourceType","")!="WaterSurface")continue;
             const auto& ud=primitive->userData();auto material=ud.get2<std::string>("mtlid","");
@@ -3070,7 +3107,11 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
             requireTriangObj|=!variants.empty();
             };
             prepareStructuredShaders(defaultScene.waterMaterialNames,zeno::water::shaderKey,MegaGeometryKind::Water);
-            prepareStructuredShaders(defaultScene.megaSurfaceMaterials,zeno::mega::surfaceShaderKey,MegaGeometryKind::Surface);
+            std::multimap<std::string,std::string> surfaceMaterials(defaultScene.megaSurfaceMaterials.begin(),
+                                                                   defaultScene.megaSurfaceMaterials.end());
+            for(const auto& [key,s]:defaultScene.megaSurfaceSettings)
+                if(s.snow && s.snow->terrain())surfaceMaterials.emplace(key,s.snow->terrainMaterial);
+            prepareStructuredShaders(surfaceMaterials,zeno::mega::surfaceShaderKey,MegaGeometryKind::Surface);
             ShaderDirty |= cached_shaders.size() != shaderCount;
 
             std::vector<std::shared_ptr<ShaderPrepared>> allShaders{};
@@ -3133,8 +3174,16 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 if (usesCurveTypeFlags)
                     usesPrimitiveTypeFlags |= usesCurveTypeFlags;
 
+                // A snow layer only uses graph materials. It needs structured
+                // traversal, but has no imported texture library to link.
+                const auto& surfaces = defaultScene.megaSurfaceSettings;
+                const bool importedOrWater = bool(defaultScene.clusterAsset) || !defaultScene.waterSettings.empty();
+                const bool boundOnly = !importedOrWater && !surfaces.empty() &&
+                    std::all_of(surfaces.begin(), surfaces.end(), [](const auto& entry) {
+                        return entry.second.snow && !entry.second.sourceMaterials;
+                    });
                 auto refresh = OptixUtil::configPipeline((OptixPrimitiveTypeFlags)usesPrimitiveTypeFlags,
-                    bool(defaultScene.clusterAsset)||!defaultScene.waterSettings.empty()||!defaultScene.megaSurfaceSettings.empty());
+                    importedOrWater || !surfaces.empty(), boundOnly);
                 ShaderDirty |= refresh;
 
                 if (ShaderDirty) {

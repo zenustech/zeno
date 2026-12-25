@@ -212,13 +212,36 @@ public:
     std::set<std::string> megaSurfaceUnloadPending;
     std::unique_ptr<zeno::mega::SurfaceScene> megaSurfaces;
     bool megaSurfaceRootDirty=false;
-    void preloadMegaSurface(const std::string& key,const Json& json,const std::string& material,const std::string& name) {
+    void preloadMegaSurface(const std::string& key,const Json& json,const std::string& material,const std::string& name,
+                            std::shared_ptr<zeno::mega::SnowSource> snow={}) {
         zeno::mega::SurfaceSettings s;s.source=json.at("source");s.frame=json.at("frame");s.edgePixels=json.at("edgePixels");
         s.budgetMiB=json.at("budgetMiB");s.subdivision=json.at("subdivision");s.sourceMaterials=json.at("sourceMaterials").get<bool>()&&material.empty();
         s.playback=zeno::mega::playbackMode(json.value("playback",json.value("loop",true)?"Loop":"Hold"));
         if(json.contains("instances"))for(const auto& instance:json.at("instances"))
             s.instances.push_back({instance.at("transform").get<zeno::mega::Matrix>(),instance.value("frameOffset",0.f)});
         const std::lock_guard<std::mutex> guard(registrationMutex());
+        if (snow) {
+            // Frame keys change during playback. Resolve metadata-only cache
+            // deltas against the same stable object used by SurfaceScene.
+            for (const auto& [owner, objectName] : megaSurfaceNames) {
+                if (objectName != name) continue;
+                const auto& prev = megaSurfaceSettings.at(owner).snow;
+                if (!prev) continue;
+                const bool reusePositions = snow->positions.empty();
+                const bool reuseFaces = snow->triangles.empty();
+                if (reuseFaces && snow->terrain()) snow->cornerUVs=prev->cornerUVs;
+                if (snow->sameField(*prev) && snow->cornerUVs==prev->cornerUVs &&
+                    (reusePositions || snow->positions == prev->positions) &&
+                    (reuseFaces || snow->triangles == prev->triangles)) {
+                    s.snow = prev;
+                } else {
+                    if (reusePositions) snow->positions = prev->positions;
+                    if (reuseFaces) snow->triangles = prev->triangles;
+                }
+                break;
+            }
+            if (!s.snow) s.snow = std::move(snow);
+        }
         if(!megaSurfaceNames.count(key)||megaSurfaceNames.at(key)!=name)placementsDirty=true;
         megaSurfaceSettings[key]=std::move(s);megaSurfaceNames[key]=name;megaSurfaceMaterials[key]=material;megaSurfaceUnloadPending.erase(key);
     }
@@ -350,7 +373,19 @@ public:
     bool updateMegaSurfaces(const Params& params,bool interactive,bool deferBuild=false) {
         if(megaSurfaceSettings.empty())return false;resolveStreamPlacements();
         std::vector<zeno::mega::SceneSurface> settings;unsigned maxSbt=0;
-        for(const auto& [key,value]:megaSurfaceSettings){auto s=value;s.sbt=shader_indice_table.at(std::make_tuple(zeno::mega::surfaceShaderKey(megaSurfaceMaterials.at(key)),ShaderMark::Mesh));maxSbt=std::max(maxSbt,s.sbt);s.placements=megaSurfacePlacements.at(key);settings.push_back({megaSurfaceNames.at(key),std::move(s),!megaSurfacePlacements.at(key).empty()});}
+        for (const auto& [key,value] : megaSurfaceSettings) {
+            auto s=value;
+            s.sbt=shader_indice_table.at(std::make_tuple(zeno::mega::surfaceShaderKey(megaSurfaceMaterials.at(key)),ShaderMark::Mesh));
+            maxSbt=std::max(maxSbt,s.sbt);
+            if(s.snow && s.snow->terrain()) {
+                s.terrainSbt=shader_indice_table.at(std::make_tuple(zeno::mega::surfaceShaderKey(s.snow->terrainMaterial),ShaderMark::Mesh));
+                maxSbt=std::max(maxSbt,s.terrainSbt);
+            }
+            s.placements=megaSurfacePlacements.at(key);
+            const bool enabled=!s.snow || ((s.snow->terrain() || (s.snow->cover>0 && s.snow->depthScale>0)) &&
+                                           !s.snow->positions.empty() && !s.snow->triangles.empty());
+            settings.push_back({megaSurfaceNames.at(key),std::move(s),enabled && !megaSurfacePlacements.at(key).empty()});
+        }
         if(!megaSurfaces) {
             zeno::mega::ShadingTextureLoader textures;
             textures=[this](const auto& path,bool srgb,bool clamp) {
@@ -1352,6 +1387,9 @@ public:
             shader_key_set[material].insert(ShaderMark::Mesh);
         for(const auto& [_,material]:megaSurfaceMaterials)
             shader_key_set[material].insert(ShaderMark::Mesh);
+        for(const auto& [_,s]:megaSurfaceSettings)
+            if(s.snow && s.snow->terrain())
+                shader_key_set[s.snow->terrainMaterial].insert(ShaderMark::Mesh);
 
         if (sceneJson.contains(brikey)) {
             auto& bri = sceneJson[brikey];

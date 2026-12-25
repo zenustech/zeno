@@ -1855,16 +1855,17 @@ inline std::optional<bool> compiledShaderSharcSupport;
 inline std::optional<unsigned> compiledWaterFeatures;
 
 // The same emitter may be shared with water or published on its own.
-static bool usesMeshWeather() {
-    const auto enabled=[](const zeno::water::Precipitation& f) {
-        return f.meshInteraction && f.rate>0.f && f.visibility>0.f;
+static unsigned meshWeatherFeatures() {
+    unsigned features=0;
+    const auto include=[&](const zeno::water::Precipitation& f) {
+        if(f.meshInteraction && f.rate>0.f && f.visibility>0.f)
+            features |= f.snow ? OptixUtil::ShaderFeatureMeshSnow : OptixUtil::ShaderFeatureMeshRain;
     };
-    for(const auto& field:defaultScene.weatherFields)
-        if(enabled(field.second))return true;
-    for(const auto& water:defaultScene.waterSettings)
-        if(enabled(water.second.weather))return true;
-    return false;
+    for(const auto& field:defaultScene.weatherFields)include(field.second);
+    for(const auto& water:defaultScene.waterSettings)include(water.second.weather);
+    return features;
 }
+static bool usesMeshWeather() { return meshWeatherFeatures()!=0; }
 
 static unsigned waterFeatures()
 {
@@ -1878,8 +1879,7 @@ static unsigned waterFeatures()
         if (water.choppiness > 0.f) features |= OptixUtil::ShaderFeatureHorizontalWater;
         if (!water.wakes.empty()) features |= OptixUtil::ShaderFeatureWaterWake;
     }
-    if(usesMeshWeather())features|=OptixUtil::ShaderFeatureMeshWeather;
-    return features;
+    return features | meshWeatherFeatures();
 }
 
 // Keep the larger OptiX continuation stack and extra compilation out of
@@ -1994,7 +1994,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         program = surface::prepare(shader.callable);
         // MNEE evaluates caster materials directly, using the full callable ABI.
         if (program.layout.empty() || (shader.mark != ShaderMark::Mesh && shader.mark != ShaderMark::Sphere) ||
-            (shader.megaGeometry != MegaGeometryKind::None && shader.megaGeometry != MegaGeometryKind::Water) ||
+            (shader.megaGeometry != MegaGeometryKind::None && shader.megaGeometry != MegaGeometryKind::Water &&
+             !(OptixUtil::BoundSurfacesOnly && shader.megaGeometry == MegaGeometryKind::Surface)) ||
             (!shader.parameters.empty() &&
              nlohmann::json::parse(shader.parameters).value("causticCaster", false))) {
             program.layout.clear();
@@ -2149,6 +2150,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     }
     auto queueSurface = [&](ShaderCoreKey key, unsigned index, std::vector<std::string> macros) {
         if (!refresh && (pendingSurfacePrograms.count(key) || findShaderCore(key))) return;
+        if (OptixUtil::BoundSurfacesOnly)
+            macros.emplace_back("--define-macro=ZENO_GRAPH_MATERIALS_ONLY=1");
         auto enqueue = [&](unsigned feature, std::string layout) {
             auto variant = key;
             variant.second |= feature;
@@ -2256,8 +2259,10 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         if (!selectedShaderFeatures.count(key.first)) continue;
         std::vector<std::string> macros{"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=0"};
         if (variant.define) macros.emplace_back(variant.define);
-        if (key.second & OptixUtil::ShaderFeatureMeshWeather)
-            macros.emplace_back("--define-macro=ZENO_MESH_WEATHER=1");
+        if (key.second & OptixUtil::ShaderFeatureMeshRain)
+            macros.emplace_back("--define-macro=ZENO_MESH_RAIN=1");
+        if (key.second & OptixUtil::ShaderFeatureMeshSnow)
+            macros.emplace_back("--define-macro=ZENO_MESH_SNOW=1");
         if (variant.kind == MegaGeometryKind::Water && (key.second & OptixUtil::ShaderFeatureOpenOcean))
             macros.emplace_back("--define-macro=ZENO_WATER_OPEN_OCEAN=1");
         if (variant.kind == MegaGeometryKind::Water && !(key.second & OptixUtil::ShaderFeatureHorizontalWater))
@@ -2291,7 +2296,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         });
     }
 
-    if (OptixUtil::pipeline_compile_options.allowClusteredGeometry &&
+    if (OptixUtil::pipeline_compile_options.allowClusteredGeometry && !OptixUtil::BoundSurfacesOnly &&
         (refresh || !OptixUtil::cluster_texture_module.handle)) {
         OptixUtil::_compile_group.run([] {
             if (!OptixUtil::createModule(OptixUtil::cluster_texture_module.reset(), OptixUtil::context,

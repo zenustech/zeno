@@ -21,7 +21,8 @@
 #include "SharcDevice.h"
 #include "ClusterMaterialShader.h"
 #include "WaterGeometry.h"
-#ifdef ZENO_MESH_WEATHER
+#if defined(ZENO_MESH_RAIN) || defined(ZENO_MESH_SNOW)
+#define ZENO_MESH_WEATHER 1
 #include "SnowAccumulation.h"
 #endif
 #ifdef ZENO_WATER_CAUSTICS
@@ -160,9 +161,11 @@ static __forceinline__ __device__ MatOutput surfaceMaterial(
 #ifdef ZENO_MATERIAL_RESOLVE
     return resolveMaterial(data, attrs);
 #else
+#ifndef ZENO_GRAPH_MATERIALS_ONLY
     if (structuredHit && !structuredGeometry::water && megaSurfaceGeometry::sourceMaterial()) {
         return megaSurfaceGeometry::evaluate(attrs, coneWidth + optixGetRayTmax() * coneSpread, missing);
     }
+#endif
     return optixDirectCall<MatOutput, cudaTextureObject_t[], MatInput&>(
         data->dc_index, data->textures, attrs);
 #endif
@@ -172,7 +175,7 @@ static __forceinline__ __device__ bool indexedClusterHit()
 {
 #if defined(ZENO_CLAS_ONLY)
     return true;
-#elif _P_TYPE_ != 0 || defined(ZENO_WATER_ONLY) || defined(ZENO_MEGA_SURFACE_ONLY)
+#elif _P_TYPE_ != 0 || defined(ZENO_WATER_ONLY) || defined(ZENO_MEGA_SURFACE_ONLY) || defined(ZENO_GRAPH_MATERIALS_ONLY)
     return false;
 #else
     return params.cluster_data && optixGetClusterId() != OPTIX_CLUSTER_ID_INVALID;
@@ -508,6 +511,9 @@ static __forceinline__ __device__ float3 drape(const zeno_water_device::WeatherM
     if(i<2 || j<2 || i>=Map::side-2 || j>=Map::side-2)return normal;
     float2 slope={};
     float xx=0.f,xz=0.f,zz=0.f;
+    // Fit departures from the triangle plane. A straight incline can span
+    // several cells in height and must not be clamped like a vertical drop.
+    const float2 plane=make_float2(normal.x,normal.z)/fmaxf(.22f,normal.y);
     #pragma unroll 1
     for(int row=-2;row<=2;++row) {
         const auto* h=map.heights+i+(j+row)*Map::side;
@@ -515,9 +521,10 @@ static __forceinline__ __device__ float3 drape(const zeno_water_device::WeatherM
         for(int col=-2;col<=2;++col) {
             const float dx=i+col-x,dz=j+row-z;
             const float a=fmaxf(0.f,1.f-.16f*(dx*dx+dz*dz));
-            const float delta=(h[col]-point.y)*Map::scale;
+            const float expected=-plane.x*dx-plane.y*dz;
+            const float delta=(h[col]-point.y)*Map::scale-expected;
             const float rim=zeno_water_device::rain::fade((2.7f-fabsf(delta))*.58f);
-            const float dh=blend(-1.25f,fminf(1.35f,fmaxf(-1.35f,delta)),rim);
+            const float dh=expected+blend(-1.25f,fminf(1.35f,fmaxf(-1.35f,delta)),rim);
             const float w=a*a*a;
             slope.x+=dx*dh*w;
             slope.y+=dz*dh*w;
@@ -557,36 +564,68 @@ static __forceinline__ __device__ float2 rings(const zeno_water_device::Rain& ev
     return slope;
 }
 
+// The deposited field belongs to the receiver, not to the camera-visible
+// cut. Transform both the support test and the fitted normal for instances.
+static __forceinline__ __device__ bool deposit(float3 world,bool raised,float3& base,
+                                               float& depth,float& below,float& shelter) {
+    const auto& scene=params.megaSurfaces;
+    float best=0.f;
+    for(unsigned i=0;i<scene.snowCount;++i) {
+        const auto& placement=scene.snow[i];
+        const auto* m=placement.worldToField;
+        auto coord=[&](int k) {
+            return m[k]*world.x+m[k+1]*world.y+m[k+2]*world.z+m[k+3];
+        };
+        const float y=coord(4);
+        const auto s=zeno_water_device::accumulation::lookup(
+            placement.field,coord(0),y,coord(8),raised);
+        shelter=fmaxf(shelter,s.shelter);
+        if(s.weight<=best)continue;
+        best=s.weight;
+        below=s.height-y;
+        depth=s.depth;
+        base=normalize(make_float3(m[4]-s.dx*m[0]-s.dz*m[8],
+                                   m[5]-s.dx*m[1]-s.dz*m[9],
+                                   m[6]-s.dx*m[2]-s.dz*m[10]));
+        if(best>=.9999f)break;
+    }
+    return best>0.f;
+}
+
 static __forceinline__ __device__ bool coat(MatOutput& mat,float3 point,float3 normal,
-                                           float3 smoothNormal,float offset) {
+                                           float3 smoothNormal,float offset,float footprint,bool snowLayer) {
     using zeno_water_device::rain::fade;
     const auto& field=params.meshWeather;
-    if(!field.map.heights || (field.wetness<=0.f && field.snowCover<=0.f) ||
+#ifdef ZENO_MESH_RAIN
+    const bool rain=field.map.heights && field.wetness>0.f;
+#else
+    constexpr bool rain=false;
+#endif
+#ifdef ZENO_MESH_SNOW
+    const bool snow=field.snowCover>0.f;
+#else
+    constexpr bool snow=false;
+#endif
+    if((!rain && !snow) ||
        normal.y<-.05f || mat.specTrans>0.f || mat.opacity>0.f ||
        mat.shadowReceiver || mat.isHair || mat.emissionOnly)return false;
-    // Only contact and the local slope fit are range limited. Above a
-    // receiver the map remains valid even with a high aerial camera.
+    const auto w=point+params.cam.eye;
+    float3 base=dot(normal,smoothNormal)>.5f?smoothNormal:normal;
+    float depth=0.f,below=0.f,shelter=0.f;
+    const bool wall=normal.y<=.08f;
+    const bool mapped=snow && deposit(w-(wall?.02f:0.f)*normal,snowLayer,base,depth,below,shelter);
+    const bool ledge=wall && mapped && below>=-.006f && below<.10f;
+    if(wall && !ledge)return false;
+    // Only rain contact and falling particles use the moving map. The dry
+    // receiver and its raised snow read the same immutable deposition.
     const float d2=dot(point,point);
-    const float local=fade((256.f-point.x*point.x-point.z*point.z)/112.f)*
-                      fade((255.f-fabsf(point.y))*.1f);
-    // On a steep face look just behind its rim for the exposed top.
-    // The short return of snow over a ledge shades the existing wall,
-    // without treating the entire vertical face as a landing surface.
-    float below=1.f;
-    if(local>0.f && normal.y<.38f && field.snowCover>0.f) {
-        float top;
-        float2 slope;
-        const auto inside=point-normal*(1.25f/zeno_water_device::WeatherMap::scale);
-        if(zeno_water_device::weatherSurface(field.map,inside.x,inside.z,top,slope))
-            below=top-point.y+dot(slope,make_float2(point.x-inside.x,point.z-inside.z));
-    }
-    const bool ledge=below>=-.006f && below<.10f;
-    if(!ledge && normal.y<=.08f)return false;
-    float exposed=ledge?1.f:(local>0.f?exposure(field.map,point,normal):0.f);
+    const float local=rain?fade((256.f-point.x*point.x-point.z*point.z)/112.f)*
+                      fade((255.f-fabsf(point.y))*.1f):0.f;
+    float exposed=local>0.f?exposure(field.map,point,normal):0.f;
     float distant=1.f;
-    if(local<1.f) {
-        // Ask the same scene about shelter outside the map. Avoid both a
-        // dry ring around the viewer and rain leaking through distant roofs.
+    const bool analytic=snow && !mapped && !snowLayer && normal.y>.22f && shelter<.9999f;
+    if(analytic || (rain && local<1.f)) {
+        // Ordinary receivers without a deposit still need a stable sky test.
         const auto origin=point+normal*fmaxf(offset,.0005f);
         optixTraverse(params.handle,origin,make_float3(0.f,1.f,0.f),1.e-4f,1.e16f,0.f,
                       DefaultMatMask,OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT|OPTIX_RAY_FLAG_DISABLE_ANYHIT,
@@ -594,8 +633,10 @@ static __forceinline__ __device__ bool coat(MatOutput& mat,float3 point,float3 n
         distant=optixHitObjectIsHit()?0.f:1.f;
         exposed=blend(distant,exposed,local);
     }
-    if(exposed==0.f && (field.snowCover<=0.f || local==0.f))return false;
-    const auto w=point+params.cam.eye;
+    if(analytic)
+        depth=zeno_water_device::accumulation::depth(field,w.x,w.z,base.x,base.y,base.z,
+                                                    {distant*(1.f-shelter),0.f});
+    if(!snowLayer && depth<=0.f && (!rain || exposed==0.f))return false;
     const auto broad=relief(w.x,w.z,1.28f,.57f);
     const auto folds=relief(w.x+.087f*broad.x,w.z-.09f*broad.x,-2.4f,4.14f);
     const auto clumps=relief(w.x,w.z,19.f,14.f);
@@ -603,16 +644,27 @@ static __forceinline__ __device__ bool coat(MatOutput& mat,float3 point,float3 n
     const float variation=.45f*broad.x+.30f*folds.x+.17f*clumps.x+.08f*fine.x;
     const float detail=fade((49.f-d2)/45.f);
     float3 n=mat.nrm;
-    // Beyond the local fit, respect interpolated vertex normals. Falling
-    // back to face normals would bring the triangulation back into view.
-    float3 base=dot(normal,smoothNormal)>.5f?smoothNormal:normal;
-    if(local>0.f)base=normalize(base*(1.f-local)+drape(field.map,point,normal)*local);
+    const float3 bumps=broad*.20f+folds*.118f+clumps*.054f+fine*(.061f*detail);
+    const float frost=.80f+.145f*fine.x+.075f*clumps.x;
+    const float roughnessDetail=.14f*(clumps.x-.5f);
+    if(snowLayer) {
+        // Keep authored normal detail relative to the interpolated normal.
+        if(mapped && dot(n,smoothNormal)>.5f)
+            n=normalize(n+(base-smoothNormal));
+        mat.nrm=vec3(normalize(n+make_float3(bumps.y,0.f,bumps.z)));
+        mat.basecolor=vec3(mat.basecolor)*(frost/.91f);
+        mat.roughness=mat.roughness+roughnessDetail;
+        return true;
+    }
     bool changed=false;
-    if(field.wetness>0.f && exposed>0.f) {
+    if(rain && exposed>0.f) {
         // Damp pores darken first. Only a continuous film flattens the
         // surface, sharpens reflections and carries expanding impact rings.
         const float wet=field.wetness*exposed*fade((normal.y-.08f)*2.f);
-        const float level=fade((base.y-.80f)*5.5f);
+        float3 wetBase=dot(normal,smoothNormal)>.5f?smoothNormal:normal;
+        if(local>0.f)
+            wetBase=normalize(wetBase*(1.f-local)+drape(field.map,point,make_float3(0.f,1.f,0.f))*local);
+        const float level=fade((wetBase.y-.80f)*5.5f);
         const float pool=level*fade(wet*3.5f)*fade(4.5f*(.32f+.52f*wet-variation));
         const float film=blend(.54f*wet,1.f,pool);
         mat.basecolor=vec3(mat.basecolor)*(1.f-(.51f*wet+.39f*film)*(1.f-mat.metallic));
@@ -622,28 +674,29 @@ static __forceinline__ __device__ bool coat(MatOutput& mat,float3 point,float3 n
         const float3 filmNormal=make_float3(-.036f*clumps.y-detail*ripple.x,1.f,
                                            -.036f*clumps.z-detail*ripple.y);
         const float smooth=wet*fade((normal.y-.55f)*3.f)*.84f;
-        n=normalize((n*(1.f-smooth)+base*smooth)*(1.f-.84f*pool)+filmNormal*(.84f*pool));
+        n=normalize((n*(1.f-smooth)+wetBase*smooth)*(1.f-.84f*pool)+filmNormal*(.84f*pool));
         changed=wet>0.f;
     }
-    if(field.snowCover>0.f) {
-        const float3 surface=ledge?make_float3(0.f,1.f,0.f):
-            (dot(smoothNormal,normal)>.5f?smoothNormal:normal);
-        const float depth=zeno_water_device::accumulation::depth(field,point.x,point.y+(ledge?below:0.f),
-            point.z,w.x,w.z,surface.x,surface.y,surface.z,local,distant);
-        const float retention=ledge ? local*fade((depth-below)*72.f) : 1.f;
-        const float cover=retention*fade(depth/.018f);
+    if(snow) {
+        const float retention=ledge ? fade((depth-below)*72.f) : 1.f;
+        // Resolve the feathered edge in world space, independently of the
+        // triangles used for relief. Filter clumps smaller than a ray cone
+        // by widening the transition instead of reducing distant coverage.
+        const float cluster=fade(1.4f-32.f*footprint);
+        const float grain=fade(1.35f-175.f*footprint);
+        const float roughEdge=.005f*(clumps.x-.5f)*cluster+.0035f*(fine.x-.5f)*grain;
+        const float width=.009f-.002f*cluster-.001f*grain;
+        const float cover=retention*fade(.5f+(depth-.0045f+roughEdge)/width)*fade(depth/.0025f);
         if(cover<=0.f && !changed)return false;
-        const float edge=cover*fade((.024f-depth)/.017f);
-        const float3 bumps=broad*.20f+folds*.118f+clumps*.054f+fine*(.061f*detail);
-        const float3 skin=ledge?normalize(base*(1.f-local)+
-            (normal+make_float3(0.f,.92f*retention,0.f))*local):base;
+        const float edge=cover*fade((.013f-depth)/.009f);
+        const float3 skin=ledge?normalize(normal+make_float3(0.f,.92f*retention,0.f)):base;
         const float3 powder=normalize(skin+make_float3(bumps.y,0.f,bumps.z)*(1.f+1.5f*edge));
         n=normalize(n*(1.f-cover)+powder*cover);
-        const float frost=.80f+.145f*fine.x+.075f*clumps.x-.13f*edge;
-        const float tint=blend(.96f+.04f*base.y,.79f,ledge?local:0.f);
-        mat.basecolor=vec3(mat.basecolor)*(1.f-cover)+vec3(.75f*tint,.82f*tint,.92f)*(cover*frost);
-        mat.roughness=blend(mat.roughness,.73f+.14f*clumps.x,cover);
-        mat.sheen=blend(mat.sheen,.23f,cover);
+        const float tint=ledge?.79f:1.f;
+        mat.basecolor=vec3(mat.basecolor)*(1.f-cover)+vec3(.68f*tint,.749f*tint,.839f)*(cover*(frost-.13f*edge)/.91f);
+        mat.roughness=blend(mat.roughness,.805f+roughnessDetail,cover);
+        mat.specular=blend(mat.specular,.75f,cover);
+        mat.sheen=blend(mat.sheen,.22f,cover);
         mat.metallic=mat.metallic*(1.f-cover);
         mat.clearcoat=mat.clearcoat*(1.f-cover);
         mat.anisotropic=mat.anisotropic*(1.f-cover);
@@ -1045,7 +1098,17 @@ extern "C" __global__ void __closesthit__radiance()
         }
     }
 #if defined(ZENO_MESH_WEATHER)
-    const bool coated=weather::coat(mats,wldPos,prd->geometryNormal,attrs.N,wldOffset);
+    // The physical deposit already has a bound snow material. Projecting
+    // another coat over it would feed its changing height back into shading.
+    bool snowLayer=false;
+#if defined(ZENO_MEGA_SURFACE_ONLY) && defined(ZENO_MESH_SNOW)
+    const zeno_mega_surface::Object* surface;
+    snowLayer=megaSurfaceGeometry::cluster(surface) &&
+        (optixGetClusterId() & (zeno_mega_surface::ObjectSpan-1)) < surface->snowClusters;
+#endif
+    const bool coated=weather::coat(mats,wldPos,prd->geometryNormal,attrs.N,wldOffset,
+        prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread,
+        snowLayer && params.meshWeather.snowCover>0.f && params.meshWeather.wetness<=0.f);
 #else
     constexpr bool coated=false;
 #endif

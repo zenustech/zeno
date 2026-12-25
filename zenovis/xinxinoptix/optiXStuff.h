@@ -103,7 +103,9 @@ enum ShaderCompileFeature : unsigned int {
     ShaderFeatureWaterReflection = 1024u,
     ShaderFeatureWaterCrest = 4096u,
     ShaderFeatureWaterRain = 8192u,
-    ShaderFeatureMeshWeather = 16384u,
+    ShaderFeatureMeshRain = 16384u,
+    ShaderFeatureMeshSnow = 32768u,
+    ShaderFeatureMeshWeather = ShaderFeatureMeshRain | ShaderFeatureMeshSnow,
     ShaderFeaturesAll = ShaderFeatureSharc | ShaderFeatureCaustics | ShaderFeatureLocalLights | ShaderFeatureHorizontalWater | ShaderFeatureWaterWake
 };
 ////these are all material independent stuffs;
@@ -299,14 +301,18 @@ inline void maintainAllocatorBudgets(zeno::cluster::Runtime* residency)
 }
 
 inline bool CachedClusteredGeometry = false;
-inline bool configPipeline(OptixPrimitiveTypeFlags usesPrimitiveTypeFlags, bool clusteredGeometry=false) {
+inline bool BoundSurfacesOnly = false;
+inline bool configPipeline(OptixPrimitiveTypeFlags usesPrimitiveTypeFlags, bool clusteredGeometry=false,
+                           bool boundSurfacesOnly=false) {
 
     auto enough = (usesPrimitiveTypeFlags&CachedPrimitiveTypeFlags) == usesPrimitiveTypeFlags;
-    if (CachedPrimitiveTypeFlags != UINT_MAX && enough && CachedClusteredGeometry==clusteredGeometry) { return false; }
+    if (CachedPrimitiveTypeFlags != UINT_MAX && enough && CachedClusteredGeometry==clusteredGeometry &&
+        BoundSurfacesOnly==boundSurfacesOnly) { return false; }
     // Spare hit programs read the pipeline options and built-in IS modules.
     discardPendingSurfacePrograms();
     CachedPrimitiveTypeFlags = usesPrimitiveTypeFlags;
     CachedClusteredGeometry=clusteredGeometry;
+    BoundSurfacesOnly=boundSurfacesOnly;
 
     pipeline_compile_options = {};
     pipeline_compile_options.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY; //OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING | OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_GAS;
@@ -757,7 +763,7 @@ inline bool createModule(
         compilerOptions.push_back(option);
         flat_macros += std::string(option) + "\n";
     }
-    if (pipeline_compile_options.allowClusteredGeometry) {
+    if (pipeline_compile_options.allowClusteredGeometry && !BoundSurfacesOnly) {
         const char* option = "--define-macro=ZENO_CLUSTER_TEXTURE_LIBRARY=1";
         compilerOptions.push_back(option);
         flat_macros += std::string(option) + "\n";

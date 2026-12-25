@@ -68,10 +68,32 @@ struct Object {
   const Face *faces;
   const unsigned *rates;
   const Material *materials;
-  unsigned clusterCount, materialCount, sourceMaterials, opaqueShadows;
+  // The snow prefix and optional terrain suffix share a single GAS and grid cut.
+  unsigned clusterCount, materialCount, sourceMaterials, opaqueShadows, snowClusters;
+};
+// Fixed in receiver coordinates. One copy of the field serves all LOD cuts,
+// both acceleration banks and every world placement of the receiver.
+struct alignas(16) SnowCell {
+  float height;
+  short rise;
+  unsigned short depth;
+  short dx, dz;          // Support triangle derivatives for height rejection.
+  short skinX, skinZ;    // Smooth surface derivatives including snow relief.
+};
+static_assert(sizeof(SnowCell)==16);
+struct SnowDeposit {
+  const SnowCell *layer;
+  float left, back, scale;
+  int side;
+};
+struct SnowPlacement {
+  SnowDeposit field;
+  float worldToField[12];
 };
 struct Launch {
   const Object *objects;
   unsigned count, opaqueShadows;
+  const SnowPlacement *snow;
+  unsigned snowCount;
 };
 } // namespace zeno_mega_surface

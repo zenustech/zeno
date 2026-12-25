@@ -1,5 +1,7 @@
 #include <zeno/zeno.h>
 #include <zeno/types/PrimitiveObject.h>
+#include <zeno/types/ListObject.h>
+#include <zeno/funcs/PrimitiveUtils.h>
 #include <zeno/types/UserData.h>
 #include <zeno/extra/GlobalState.h>
 #include <tinygltf/json.hpp>
@@ -90,6 +92,97 @@ ZENDEFNODE(MakePrecipitation,{
 });
 
 
+
+// A snow layer is a separately shaded surface. Keep the original primitives
+// intact, including when a receiver also feeds another scene branch.
+struct MakeSnowSurface : INode {
+    void apply() override {
+        const auto name=get_input2<std::string>("objectName");
+        const float edge=get_input2<float>("edgePixels");
+        const float thickness=get_input2<float>("depthScale");
+        const int budget=get_input2<int>("geometryBudgetMiB");
+        if(name.empty() || !(edge>=.5f && edge<=256.f) ||
+           !(thickness>=0.f && thickness<=10.f) || budget<64)
+            throw std::runtime_error("Invalid snow surface name, depth, screen-space error or memory budget");
+        auto cover=get_input2<float>("snowCover");
+        auto wind=get_input2<vec2f>("wind");
+        int seed=get_input2<int>("seed");
+        bool coatReceiver=false;
+        if(has_input("precipitation")) {
+            const auto field=get_input<PrimitiveObject>("precipitation");
+            const auto settings=nlohmann::json::parse(field->userData().get2<std::string>("precipitationSettings"));
+            if(settings.at("type")!="Snow")throw std::runtime_error("MakeSnowSurface requires a Snow field");
+            cover=settings.at("snowCover").get<float>();
+            wind={settings.at("wind")[0].get<float>(),settings.at("wind")[1].get<float>()};
+            seed=settings.at("seed").get<int>();
+            coatReceiver=settings.value("meshInteraction",false) && settings.at("visibility").get<float>()>0.f &&
+                         settings.at("rate").get<float>()>0.f;
+        }
+        if(!(cover>=0.f && cover<=1.f && std::abs(wind[0])<=20.f && std::abs(wind[1])<=20.f))
+            throw std::runtime_error("Invalid snow surface cover or wind");
+        auto layer=std::make_shared<PrimitiveObject>();
+        auto append=[&](const std::shared_ptr<IObject>& object) {
+            auto prim=std::dynamic_pointer_cast<PrimitiveObject>(object);
+            if(!prim)throw std::runtime_error("Snow receivers must be mesh primitives");
+            if(prim->polys.size() || prim->quads.size()) {
+                prim=std::make_shared<PrimitiveObject>(*prim);
+                if(prim->polys.size())primTriangulate(prim.get(),false,false,false);
+                if(prim->quads.size())primTriangulateQuads(prim.get());
+            }
+            if(layer->size()+prim->size()>size_t(INT_MAX))throw std::runtime_error("Snow receiver vertex limit exceeded");
+            const int offset=int(layer->size());
+            for(const auto& v:prim->verts)layer->verts.push_back(v);
+            for(const auto& tri:prim->tris) {
+                for(int k=0;k<3;++k)if(size_t(tri[k])>=prim->size())
+                    throw std::runtime_error("Invalid snow receiver triangle");
+                layer->tris.push_back(tri+offset);
+            }
+        };
+        auto input=get_input("receivers");
+        if(get_input2<bool>("smoothTerrain")) {
+            auto prim=std::dynamic_pointer_cast<PrimitiveObject>(input);
+            if(!prim)throw std::runtime_error("Smooth terrain needs a single +Y terrain mesh");
+            const auto& source=prim->userData();
+            auto material=source.get2<std::string>("mtlid","");
+            if(material.empty())material=source.get2<std::string>("Material_0","");
+            if(material.empty() || source.get2<int>("matNum",0)>1)
+                throw std::runtime_error("Bind one terrain material before MakeSnowSurface");
+            // Preserve the cage's face-varying UVs. The usual downstream BindMaterial
+            // binds the snow independently, without modifying the receiver branch.
+            layer=std::make_shared<PrimitiveObject>(*prim);
+            if(layer->polys.size())primTriangulate(layer.get(),true,false,false);
+            if(layer->quads.size())primTriangulateQuads(layer.get());
+            layer->userData().set2("terrainMaterial",material);
+            layer->userData().erase("mtlid");
+            layer->userData().erase("Material_0");
+            layer->userData().set2("matNum",0);
+        }else if(auto list=std::dynamic_pointer_cast<ListObject>(input)) {
+            for(const auto& item:list->arr)append(item);
+        }else append(input);
+        if(!layer->tris.size())throw std::runtime_error("Snow requires at least one receiver triangle");
+        nlohmann::json settings{{"source",""},{"frame",0},{"edgePixels",edge},{"budgetMiB",budget},
+            {"subdivision",true},{"sourceMaterials",false},{"playback","Hold"},
+            {"snow",{{"cover",cover},{"wind",{wind[0],wind[1]}},{"seed",seed},{"depthScale",thickness},
+                     {"coatReceiver",coatReceiver}}}};
+        auto& ud=layer->userData();
+        ud.set2("ResourceType",std::string("MegaGeometrySurface"));
+        ud.set2("ObjectName",name);
+        ud.set2("megaSurfaceSettings",settings.dump());
+        set_output("prim",std::move(layer));
+    }
+};
+ZENDEFNODE(MakeSnowSurface,{
+    {{"string","objectName","SnowLayer"},
+     {"","receivers","","Mesh or list of meshes in a shared local space (+Y up, metres). Include shelter meshes."},
+     {"primitive","precipitation","","Optional MakePrecipitation snow field overrides snowCover, wind and seed."},
+     {"float","depthScale","1","Multiplier for deposited snow thickness."},
+     {"float","edgePixels","10","Target projected edge length of snow triangles."},
+     {"int","geometryBudgetMiB","64","Budget for both adaptive grid banks, minimum 64 MiB."},
+     {"bool","smoothTerrain","0","Include the smooth +Y terrain in this output. Bind its material before this node and the snow material after it. Do not add the input mesh separately."},
+     {"group-line","Standalone snow"},
+     {"float","snowCover","0.65"},{"vec2f","wind","0.54,0.43"},{"int","seed","42"}},
+    {{"primitive","prim"}},{},{"primitive"},
+});
 
 struct MakeWaterSurface : INode {
     void apply() override {

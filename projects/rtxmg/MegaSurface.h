@@ -14,6 +14,21 @@ using ShadingTextureLoader = std::function<zeno_mega_surface::TextureTile(
 inline std::string surfaceShaderKey(const std::string &material) {
   return "__mega_surface__/" + material;
 }
+struct SnowSource {
+  std::vector<Point> positions;
+  std::vector<std::array<int,3>> triangles;
+  std::string terrainMaterial;
+  std::vector<UV> cornerUVs;
+  bool terrain() const { return !terrainMaterial.empty(); }
+  std::array<float,2> wind{};
+  float cover = 0, depthScale = 1;
+  unsigned seed = 0;
+  bool coatReceiver = false;
+  bool sameField(const SnowSource& b) const {
+    return wind==b.wind && cover==b.cover && depthScale==b.depthScale && seed==b.seed &&
+           coatReceiver==b.coatReceiver && terrainMaterial==b.terrainMaterial;
+  }
+};
 struct SurfaceSettings {
   std::string source;
   float frame = 0, edgePixels = 2;
@@ -22,6 +37,8 @@ struct SurfaceSettings {
   Playback playback = Playback::Loop;
   std::vector<InstancePlacement> instances;
   std::vector<Matrix> placements;
+  std::shared_ptr<const SnowSource> snow;
+  unsigned terrainSbt = 0;
   bool operator==(const SurfaceSettings &b) const;
 };
 struct SurfaceStats {
@@ -48,7 +65,8 @@ public:
   SurfaceRuntime(const std::string &source, bool subdivision,
                  unsigned firstSlot = 0,
                  const std::vector<InstancePlacement> &instances = {},
-                 ShadingTextureLoader textures = {});
+                 ShadingTextureLoader textures = {},
+                 const SnowSource* snow = nullptr);
   ~SurfaceRuntime();
   // Deferred interactive updates enqueue selection. Pair them with prepare()
   // after rendered(); initialization, offline and binding changes block.
@@ -69,6 +87,8 @@ public:
   unsigned objectCount() const;
   void setFirstSlot(unsigned);
   const std::vector<zeno_mega_surface::Object> &objects() const;
+  void appendSnowFields(const std::vector<Matrix> &placements,
+                        std::vector<zeno_mega_surface::SnowPlacement> &fields) const;
   SurfaceStats statistics() const;
 };
 struct SceneSurface {

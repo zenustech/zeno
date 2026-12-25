@@ -4,8 +4,8 @@
 #include <cmath>
 #endif
 
-// The surface material and the static snow mesh sample the same depth in
-// metres. The map lives in camera space, the drift pattern in world space.
+// Shared by CUDA tessellation and the OptiX material. Coordinates stay in
+// the receiver's frame, independent of the camera and of the current LOD.
 namespace zeno_water_device::accumulation {
 #if defined(__CUDACC__)
 #define ZENO_SNOW_FN __forceinline__ __device__
@@ -44,30 +44,74 @@ ZENO_SNOW_FN float drift(float x,float z,float windX,float windZ,unsigned seed) 
     return .25f*bank+.13f*fold+.056f*grain;
 }
 
+constexpr float Buried=-.003f;
+constexpr float RiseUnits=16384.f,DepthUnits=262144.f,SlopeUnits=4096.f;
+struct Sample {
+    float rise, depth, dx, dz, height, weight, shelter;
+};
+
+// Filter on one support surface. Compare the hit to the tangent plane at
+// each tap. A steep plane can span several texels vertically, while a step
+// of the same height must not join two unrelated surfaces.
+template<class Deposit>
+ZENO_SNOW_FN Sample lookup(const Deposit& d,float x,float y,float z,bool raised=false) {
+    const float gx=(x-d.left)*d.scale,gz=(z-d.back)*d.scale;
+    Sample s{Buried,0.f,0.f,0.f,0.f,0.f,0.f};
+    if(!(gx>=0.f && gz>=0.f && gx<d.side-1 && gz<d.side-1))return s;
+    const int ix=int(gx),iz=int(gz);
+    const float u=gx-ix,v=gz-iz;
+    const auto* p=d.layer+iz*d.side+ix;
+    for(int j=0;j<2;++j)for(int i=0;i<2;++i) {
+        const auto a=p[j*d.side+i];
+        const float dx=a.dx/SlopeUnits,dz=a.dz/SlopeUnits;
+        const float h=a.height+(dx*(u-i)+dz*(v-j))/d.scale;
+        const float rise=a.rise/RiseUnits;
+        const float error=fabsf(y-h-(raised?rise:0.f));
+        const float tap=(i?u:1.f-u)*(j?v:1.f-v);
+        const float tolerance=.012f+.55f/d.scale;
+        const float w=tap*smooth(2.f-error/tolerance);
+        s.shelter+=tap*smooth((h-y)/tolerance-1.f);
+        s.rise+=w*(rise-Buried);
+        s.depth+=w*(a.depth/DepthUnits);
+        s.dx+=w*(a.skinX/SlopeUnits);
+        s.dz+=w*(a.skinZ/SlopeUnits);
+        s.height+=w*h;
+        s.weight+=w;
+    }
+    // Uncovered taps taper the relief into the support. Preserve the
+    // deposited depth and normal up to the edge of the actual receiver.
+    if(s.weight>0.f) {
+        const float inv=1.f/s.weight;
+        s.depth*=inv*(1.f-s.shelter); s.dx*=inv; s.dz*=inv; s.height*=inv;
+    }
+    return s;
+}
+
 // Filter visibility rather than height across a discontinuity. A high roof
 // shelters the ground, but cannot become part of its slope or curvature.
 struct Terrain {float exposure, hollow;};
-ZENO_SNOW_FN Terrain terrain(const WeatherMap& map,float x,float y,float z,
-                           float wx,float wz,float nx,float ny,float nz,
+template<class Map>
+ZENO_SNOW_FN Terrain terrain(const Map& map,float x,float y,float z,
+                           float nx,float ny,float nz,
                            float windX,float windZ) {
-    constexpr float scale=WeatherMap::scale;
-    // Keep the two-cell sampling lattice stable when the camera slides by
-    // a single texel. Look upwind for snow blowing in under an overhang.
+    const float scale=map.scale;
+    // Measure actual departures from the receiver plane. A sloping plane
+    // must have zero curvature even on a coarse grid or in a crosswind.
     const float shiftX=.19f*windX,shiftZ=.19f*windZ;
-    const float gx=(wx-shiftX)*(.5f*scale),gz=(wz-shiftZ)*(.5f*scale);
-    const float fx=2.f*(floorf(gx+.5f)-gx),fz=2.f*(floorf(gz+.5f)-gz);
-    const int ix=int(floorf((x-shiftX-map.left)*scale+fx+.5f));
-    const int iz=int(floorf((z-shiftZ-map.back)*scale+fz+.5f));
-    if(ix<4 || iz<4 || ix>=WeatherMap::side-4 || iz>=WeatherMap::side-4)return {1.f,0.f};
+    const float gx=(x-map.left)*scale,gz=(z-map.back)*scale;
+    const int ix=int(floorf(gx-shiftX*scale+.5f));
+    const int iz=int(floorf(gz-shiftZ*scale+.5f));
+    if(ix<4 || iz<4 || ix>=map.side-4 || iz>=map.side-4)return {1.f,0.f};
     float sky=0.f,total=0.f,curve=0.f;
-    const float invY=1.f/fmaxf(.55f,ny);
+    const float invY=1.f/fmaxf(.22f,ny);
     for(int j=-2;j<=2;++j) {
-        const float dz=fz+2.f*j;
-        const auto* row=map.heights+ix+(iz+2*j)*WeatherMap::side;
+        const float dz=iz+2*j-gz;
+        const auto* row=map.heights+ix+(iz+2*j)*map.side;
         for(int i=-2;i<=2;++i) {
-            const float dx=fx+2.f*i;
-            const float w=fmaxf(0.f,1.f-.04f*(dx*dx+dz*dz));
-            const float delta=row[2*i]-y+invY*(nx*(dx/scale-shiftX)+nz*(dz/scale-shiftZ));
+            const float dx=ix+2*i-gx;
+            const float a=dx+shiftX*scale,b=dz+shiftZ*scale;
+            const float w=fmaxf(0.f,1.f-.04f*(a*a+b*b));
+            const float delta=row[2*i]-y+invY*(nx*dx+nz*dz)/scale;
             const float visible=1.f-smooth((delta-.095f)*6.f);
             const float weight=w*w;
             sky+=weight*visible;
@@ -78,16 +122,11 @@ ZENO_SNOW_FN Terrain terrain(const WeatherMap& map,float x,float y,float z,
     return {sky/total,curve/total};
 }
 
-ZENO_SNOW_FN float depth(const MeshWeather& field,float x,float y,float z,float wx,float wz,
-                         float nx,float ny,float nz,float local,float visibility) {
+template<class Field>
+ZENO_SNOW_FN float depth(const Field& field,float wx,float wz,
+                         float nx,float ny,float nz,Terrain t) {
     const float inv=1.f/sqrtf(.32f+field.windX*field.windX+field.windZ*field.windZ);
     const float windX=field.windX*inv,windZ=field.windZ*inv;
-    Terrain t={visibility,0.f};
-    if(local>0.f && field.map.heights) {
-        t=terrain(field.map,x,y,z,wx,wz,nx,ny,nz,windX,windZ);
-        t.exposure=visibility+(t.exposure-visibility)*local;
-        t.hollow*=local;
-    }
     if(t.exposure<=0.f || ny<=.22f)return 0.f;
     const float lee=nx*windX+nz*windZ;
     const float supply=field.snowCover-.39f+drift(wx,wz,windX,windZ,field.snowSeed)

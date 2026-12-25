@@ -12,6 +12,7 @@ struct SurfaceScene::Impl {
   ShadingTextureLoader textures;
   struct Source {
     std::unique_ptr<SurfaceRuntime> runtime;
+    std::shared_ptr<const SnowSource> snow;
     std::string path;
     bool subdivision = true, visible = false;
     std::vector<InstancePlacement> instances;
@@ -22,6 +23,9 @@ struct SurfaceScene::Impl {
   std::array<bool, zeno_mega_surface::MaxObjects> used{};
   std::vector<SurfacePublication> publications;
   std::vector<zeno_mega_surface::Object> directory;
+  std::vector<zeno_mega_surface::SnowPlacement> fields;
+  Buffer fieldDevice;
+  Pinned<zeno_mega_surface::SnowPlacement> fieldUpload;
   bool opaqueShadows = false;
   Buffer device;
   Pinned<zeno_mega_surface::Object> upload;
@@ -52,6 +56,7 @@ struct SurfaceScene::Impl {
     std::fill(used.begin() + source.slot,
               used.begin() + source.slot + source.count, false);
     source.runtime.reset();
+    source.snow.reset();
     source.count = 0;
   }
 };
@@ -96,6 +101,7 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
       const auto source = p.sources.find(input.key);
       if (source == p.sources.end() || !source->second.runtime ||
           source->second.path != input.settings.source ||
+          source->second.snow != input.settings.snow ||
           source->second.subdivision != input.settings.subdivision ||
           !sameInstancePoses(source->second.instances, input.settings.instances)) {
         measured = false;
@@ -120,6 +126,7 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
     bool sourceChanged = source.visible != input.visible;
     bool contentChanged = sourceChanged;
     if (source.runtime && (source.path != input.settings.source ||
+                           source.snow != input.settings.snow ||
                            source.subdivision != input.settings.subdivision ||
                            !sameInstancePoses(source.instances, input.settings.instances))) {
       p.release(source);
@@ -128,13 +135,15 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
     }
     if (!source.runtime && input.visible) {
       auto runtime = std::make_unique<SurfaceRuntime>(
-          input.settings.source, input.settings.subdivision, 0, input.settings.instances, p.textures);
+          input.settings.source, input.settings.subdivision, 0, input.settings.instances, p.textures,
+          input.settings.snow.get());
       const auto count = runtime->objectCount();
       source.slot = p.allocate(count);
       runtime->setFirstSlot(source.slot);
       source.count = count;
       source.runtime = std::move(runtime);
       source.path = input.settings.source;
+      source.snow = input.settings.snow;
       source.subdivision = input.settings.subdivision;
       sourceChanged = true;
       contentChanged = true;
@@ -178,6 +187,11 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
     if (contentChanged) source.contentVersion = ++p.contentVersion;
   }
   std::vector<zeno_mega_surface::Object> directory;
+  // Use scene order, independent of the cost-based order of async builds.
+  std::vector<zeno_mega_surface::SnowPlacement> fields;
+  for (const auto &input : settings)
+    if (input.visible && input.settings.snow && input.settings.snow->coatReceiver)
+      p.sources.at(input.key).runtime->appendSnowFields(input.settings.placements, fields);
   p.publications.clear();
   for (const auto &[key, source] : p.sources) {
     if (source.visible && source.runtime) {
@@ -198,9 +212,17 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
            a.faces == b.faces && a.rates == b.rates && a.materials == b.materials &&
            a.clusterCount == b.clusterCount &&
            a.materialCount == b.materialCount &&
-           a.sourceMaterials == b.sourceMaterials && a.opaqueShadows == b.opaqueShadows;
+           a.sourceMaterials == b.sourceMaterials && a.opaqueShadows == b.opaqueShadows &&
+           a.snowClusters == b.snowClusters;
   };
-  if (directory.size() != p.directory.size() ||
+  const bool fieldsChanged = fields.size() != p.fields.size() ||
+      !std::equal(fields.begin(), fields.end(), p.fields.begin(), [](const auto &a, const auto &b) {
+        return a.field.layer == b.field.layer && a.field.side == b.field.side &&
+               a.field.left == b.field.left && a.field.back == b.field.back &&
+               a.field.scale == b.field.scale &&
+               std::equal(a.worldToField, a.worldToField + 12, b.worldToField);
+      });
+  if (fieldsChanged || directory.size() != p.directory.size() ||
       !std::equal(directory.begin(), directory.end(), p.directory.begin(),
                   equal)) {
     if (p.wasRead)
@@ -209,6 +231,18 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
       check(cudaStreamWaitEvent(0, p.auxiliary.event, 0));
     if (p.copyPending)
       check(cudaEventSynchronize(p.copied.event));
+    if (fieldsChanged) {
+      if (!fields.empty()) {
+        const auto bytes = fields.size() * sizeof(fields.front());
+        p.fieldUpload.reserve(fields.size());
+        std::copy(fields.begin(), fields.end(), p.fieldUpload.data);
+        p.fieldDevice.reserve(bytes, 0);
+        check(cudaMemcpyAsync(ptr<void>(p.fieldDevice.p), p.fieldUpload.data, bytes,
+                              cudaMemcpyHostToDevice, 0));
+      }
+      p.fields = std::move(fields);
+      changed = true;
+    }
     p.upload.reserve(directory.size());
     std::copy(directory.begin(), directory.end(), p.upload.data);
     p.device.reserve(directory.size() * sizeof(directory[0]), 0);
@@ -224,6 +258,7 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
         [](const auto &object) { return !object.clusters || object.opaqueShadows; });
     p.directory = std::move(directory);
   }
+  stats.bytes += p.fieldDevice.bytes;
   stats.version = p.version;
   stats.contentRevision = p.contentVersion;
   p.stats = stats;
@@ -289,7 +324,8 @@ void SurfaceScene::clearMotion() {
 }
 zeno_mega_surface::Launch SurfaceScene::launch() const {
   return {ptr<zeno_mega_surface::Object>(impl->device.p),
-          unsigned(impl->directory.size()), unsigned(impl->opaqueShadows)};
+          unsigned(impl->directory.size()), unsigned(impl->opaqueShadows),
+          ptr<zeno_mega_surface::SnowPlacement>(impl->fieldDevice.p), unsigned(impl->fields.size())};
 }
 const std::vector<SurfacePublication> &SurfaceScene::publications() const {
   return impl->publications;

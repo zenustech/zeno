@@ -17,6 +17,9 @@ struct SurfaceTopology {
   std::vector<int> patchIndices;
   unsigned controlCount = 0, refinedCount = 0;
 };
+struct SnowSource;
+SourceScene snowReceivers(const SnowSource&);
+SurfaceTopology snowTopology(const MeshSource&);
 // Builds immutable sparse stencils and the patch lookup once. Animated
 // positions, patch evaluation and screen-space tessellation remain on CUDA.
 SurfaceTopology makeSurfaceTopology(const MeshSource &source);
