@@ -244,8 +244,10 @@ __global__ void carve(Deposit d,const TileJob* jobs,const Stamp* stamps,short* c
     if(a.height!=Empty) {
       const float y=a.height+((x-d.left-ix/d.scale)*a.dx+(z-d.back-iz/d.scale)*a.dz)/SlopeUnits;
       const auto s=lookup(d,x,y,z);
+      float room=BankReach;
       if(s.rise>.002f)for(unsigned i=0;i<job.count;++i)
-        cut=combine(cut,impression(stamps[job.first+i],x,z,s.height,s.rise,1.5f/t.scale));
+        cut=combine(cut,impression(stamps[job.first+i],x,z,s.height,s.rise,1.5f/t.scale,&room));
+      cut=fmaxf(cut,-room);
     }
   }
   cuts[job.slot*TilePitch*TilePitch+k]=short(__float2int_rn(cut*CutUnits));
@@ -309,13 +311,14 @@ struct TrackMap {
           stamp.roll=s[13];
         }
         shapes.push_back(stamp);
-        const float pad=.6f*(s[6]+s[7])+4.f/scale;
+        const float pad=.6f*(s[6]+s[7])+4.f/scale+BankReach;
         const float span=d.side/d.scale;
-        const float extent=stamp.halfWidth+(stamp.shape==2 ? wheelShoulder(stamp.halfWidth) : 0.f);
+        const float extent=stamp.halfWidth+BankReach+(stamp.shape==2 ? wheelShoulder(stamp.halfWidth) : 0.f);
+        const float length=stamp.halfLength+(stamp.shape==2 ? 0.f : BankReach);
         const float px=stamp.relief.samples ?
-            fabsf(stamp.fz)*extent+fabsf(stamp.fx)*stamp.halfLength+4.f/scale:pad;
+            fabsf(stamp.fz)*extent+fabsf(stamp.fx)*length+4.f/scale:pad;
         const float pz=stamp.relief.samples ?
-            fabsf(stamp.fx)*extent+fabsf(stamp.fz)*stamp.halfLength+4.f/scale:pad;
+            fabsf(stamp.fx)*extent+fabsf(stamp.fz)*length+4.f/scale:pad;
         const float l=fmaxf(0.f,fminf(s[0],s[3])-d.left-px);
         const float r=fminf(span,fmaxf(s[0],s[3])-d.left+px);
         const float b=fmaxf(0.f,fminf(s[2],s[5])-d.back-pz);
@@ -330,8 +333,16 @@ struct TrackMap {
         // A diagonal wheel run should touch a strip of tiles, not its
         // entire bounding box. Include the halo on both sides of a seam.
         const float reach=pad+.71f/perMetre;
+        // Reject corners of the axis-aligned box on curved paths. Project
+        // the entire swept interval and the tile, including the filter halo.
+        const float margin=(.5f*TileCells+2.f)*(fabsf(stamp.fx)+fabsf(stamp.fz))/scale;
+        const float cross=step.x*stamp.fz-step.z*stamp.fx;
+        const float along=step.x*stamp.fx+step.z*stamp.fz;
         for(int j=back;j<=front && !retry;++j)for(int i=left;i<=right;++i) {
           const float x=d.left+(i+.5f)/perMetre-start.x,z=d.back+(j+.5f)/perMetre-start.z;
+          if(stamp.relief.samples &&
+             (fabsf(x*stamp.fz-z*stamp.fx-.5f*cross)>extent+margin+.5f*fabsf(cross) ||
+              fabsf(x*stamp.fx+z*stamp.fz-.5f*along)>length+margin+.5f*fabsf(along)))continue;
           const float t=fminf(1.f,fmaxf(0.f,(x*step.x+z*step.z)*stamp.invLength2));
           const float dx=x-t*step.x,dz=z-t*step.z;
           if(dx*dx+dz*dz>reach*reach)continue;

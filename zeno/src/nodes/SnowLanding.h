@@ -56,7 +56,8 @@ public:
     }
 
     template<class Vertices,class Faces>
-    void project(const Vertices& points,const Faces& triangles,const std::vector<Launch>& launches) {
+    void project(const Vertices& points,const Faces& triangles,const std::vector<Launch>& launches,
+                 glm::vec2 lower=glm::vec2(1.e30f),glm::vec2 upper=glm::vec2(-1.e30f)) {
         auto point=[&](int i) {
             if(size_t(i)>=points.size())throw std::runtime_error("Invalid snow receiver vertex");
             const auto& v=points[i];
@@ -74,7 +75,6 @@ public:
         while(fine>coarse && (span*16.f+35.f)*(fine/coarse)>1536.f)fine*=.5f;
         // Bin only near potential landings. The margins include sliding and
         // upwind samples for shelter, including at low field resolutions.
-        glm::vec2 lower(1.e30f),upper(-1.e30f);
         for(const auto& l:launches) {
             const glm::vec2 o(l.origin.x,l.origin.z),d(l.velocity.x,l.velocity.z);
             lower=glm::min(lower,glm::min(o,o+2.f*d));
@@ -83,6 +83,18 @@ public:
         const float pad=.65f+5.f/coarse;
         corner=lower-pad;
         width=upper+pad-corner;
+        // A spray samples only the nearby portion of the path. Keep each
+        // cell in time order so a new excavation can stop at its own stamp.
+        for(size_t i=0;i<contacts.size();++i) {
+            const auto& c=contacts[i];
+            const float r=c.halfWidth+c.halfLength+field::BankReach+
+                          (c.shape==1?.12f:field::wheelShoulder(c.halfWidth));
+            const glm::vec2 a(c.start.x,c.start.z),b=a+glm::vec2(c.step.x,c.step.z);
+            const auto lo=glm::min(a,b)-r,hi=glm::max(a,b)+r;
+            const auto first=cell(lo.x,lo.y),last=cell(hi.x,hi.y);
+            for(int z=first.y;z<=last.y;++z)for(int x=first.x;x<=last.x;++x)
+                local[z*side+x].push_back(i);
+        }
         for(const auto& tri:triangles) {
             const auto a=point(tri[0]),b=point(tri[1]),c=point(tri[2]);
             const auto mn=glm::min(a,glm::min(b,c)),mx=glm::max(a,glm::max(b,c));
@@ -118,6 +130,23 @@ public:
         glm::vec3 normal{0,1,0};
         float cut=0,deposit=0;
     };
+    // Both airborne impacts and new displacement use the same sweep relief
+    // as the CUDA track map. Ranges allow an earlier contact to be compared
+    // with a new one without re-evaluating the terrain and wind shelter.
+    float cut(float x,float z,float ground,float rise,size_t first,size_t end) const {
+        float result=0.f,room=field::BankReach;
+        const auto bin=cell(x,z);
+        const auto& indices=local[bin.y*side+bin.x];
+        auto it=first?std::lower_bound(indices.begin(),indices.end(),first):indices.begin();
+        for(;it!=indices.end() && *it<end;++it) {
+            const auto i=*it;
+            const auto& c=contacts[i];
+            result=field::combine(result,field::impression(c,x,z,ground,rise,
+                1.5f/(c.relief.samples?512.f:128.f),&room));
+        }
+        return fmaxf(result,-room);
+    }
+    void reserveContacts(size_t n) {contacts.reserve(n);}
     Support sample(float x,float z,float ceiling,bool compacted=true) const {
         auto s=ground(x,z,ceiling);
         if(s.y<-1.e19f || s.normal.y<=.22f || !depthScale)return s;
@@ -127,17 +156,24 @@ public:
         // The wind-dependent shelter stencil is just 25 taps. Place it
         // on the CUDA lattice, including when the source is off-centre.
         float h[81];
-        const float left=(floorf((x-.19f*wx)*coarse+.5f)-4.f)/coarse;
-        const float back=(floorf((z-.19f*wz)*coarse+.5f)-4.f)/coarse;
-        for(int j=0;j<9;j+=2)for(int i=0;i<9;i+=2)
-            h[j*9+i]=ground(left+i/coarse,back+j/coarse,1.e30f).y;
+        const float ix=floorf((x-.19f*wx)*coarse+.5f)-4.f;
+        const float iz=floorf((z-.19f*wz)*coarse+.5f)-4.f;
+        const float left=ix/coarse,back=iz/coarse;
+        for(int j=0;j<9;j+=2)for(int i=0;i<9;i+=2) {
+            // Adjacent launches share most shelter taps. Tag every tap
+            // with its exact lattice coordinate, even on a hash collision.
+            const float u=ix+i,v=iz+j;
+            const unsigned key=unsigned(int(u))*0x85ebca6bu+unsigned(int(v))*0xc2b2ae35u;
+            auto& tap=taps[key%taps.size()];
+            if(tap.x!=u || tap.z!=v)tap={u,v,ground(u/coarse,v/coarse,1.e30f).y};
+            h[j*9+i]=tap.y;
+        }
         struct Stencil { float* heights; float left,back,scale; int side; };
         auto shelter=field::terrain(Stencil{h,left,back,coarse,9},x,s.y,z,n.x,n.y,n.z,wx,wz);
         const float supply=field::depth(climate,x,z,n.x,n.y,n.z,shelter);
         const float rise=field::layerRise(supply,depthScale,fine,1.f,true);
         if(rise>.002f) {
-            if(compacted)for(const auto& c:contacts)
-                s.cut=field::combine(s.cut,field::impression(c,x,z,s.y,rise,1.5f/(c.relief.samples?512.f:128.f)));
+            if(compacted)s.cut=cut(x,z,s.y,rise,0,contacts.size());
             s.deposit=rise-s.cut;
             s.y+=s.deposit;
         }
@@ -360,7 +396,7 @@ private:
     }
 
     History* history=nullptr;
-    static constexpr int side=16;
+    static constexpr int side=24;
     glm::ivec2 cell(float x,float z) const {
         return glm::ivec2(glm::clamp((glm::vec2(x,z)-corner)/width*float(side),0.f,float(side-1)));
     }
@@ -384,7 +420,9 @@ private:
     std::vector<field::Contact<glm::vec3>> contacts;
     std::vector<Profile> profiles;
     std::vector<Face> faces;
-    std::array<std::vector<size_t>,side*side> buckets;
+    std::array<std::vector<size_t>,side*side> buckets,local;
+    struct Tap {float x=1.e30f,z=1.e30f,y=0.f;};
+    mutable std::vector<Tap> taps=std::vector<Tap>(4093);
 };
 
 } // namespace zeno::snow

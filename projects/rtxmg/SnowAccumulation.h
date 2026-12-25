@@ -245,10 +245,28 @@ ZENO_SNOW_FN float wheelShoulder(float halfWidth) {
   return fminf(.025f,.2f*halfWidth);
 }
 
+// Negative cuts are loose snow outside the compressed footprint. Keep the
+// break-up fixed in receiver coordinates, including where sweeps overlap.
+constexpr float BankReach=.060f;
+ZENO_SNOW_FN float bank(float x,float z,float gap,float push,float width,float* room) {
+  // Limit every overlapping lip, including the bank from an earlier step.
+  // Otherwise the deepest cut wins abruptly at a heel/toe intersection.
+  if(room)*room=fminf(*room,1.25f*gap);
+  if(push<=.002f || gap<=0.f || gap>=BankReach)return 0.f;
+  const float reach=fminf(BankReach,fminf(.58f*width,1.1f*push));
+  if(gap>=reach)return 0.f;
+  const float fold=noise(12.f*x+8.f*z,12.f*z-8.f*x,151u);
+  const float crust=noise(34.f*x-21.f*z,34.f*z+21.f*x,853u);
+  const float q=gap/reach;
+  const float lobe=smooth(q*3.5f)*smooth((.88f+.12f*fold-q)*1.8f);
+  return -lobe*reach*(.32f+.15f*fold+.11f*crust);
+}
+
 // Depth is a maximum over swept contacts, not a sum over viewport frames.
 // Work against the original deposit so a held foot cannot dig a deeper hole.
 template<class Point>
-ZENO_SNOW_FN float impression(const Contact<Point>& a,float x,float z,float ground,float rise,float filter) {
+ZENO_SNOW_FN float impression(const Contact<Point>& a,float x,float z,float ground,float rise,float filter,
+                              float* room=nullptr) {
   const float px=x-a.start.x,pz=z-a.start.z;
   const float t=a.invLength2>0.f ?
       fminf(1.f,fmaxf(0.f,(px*a.step.x+pz*a.step.z)*a.invLength2)) : float(a.step.y<0.f);
@@ -260,12 +278,13 @@ ZENO_SNOW_FN float impression(const Contact<Point>& a,float x,float z,float grou
   const float w=a.halfWidth,h=a.halfLength;
   if(a.relief.samples) {
     const float shoulder=a.shape==2 ? fminf(wheelShoulder(w),.4f*rise) : 0.f;
-    if(across>w+shoulder || fabsf(along)>h)return 0.f;
+    if(across>w+shoulder+BankReach || fabsf(along)>h+BankReach)return 0.f;
     const float u=.5f+.5f*lateral/w;
     float coverage;
     if(a.shape==2) {
       // Evaluate a continuous roll even if one frame spans several lugs.
       // Clamp the contact to the circular end caps outside the sweep.
+      if(fabsf(along)>=h)return 0.f;
       const float advance=t*(a.step.x*a.fx+a.step.z*a.fz);
       const float angle=a.roll+advance/h+asinf(along/h);
       const float inset=.5f/a.relief.columns;
@@ -273,17 +292,36 @@ ZENO_SNOW_FN float impression(const Contact<Point>& a,float x,float z,float grou
                                     angle*.15915494309f,true,coverage);
       if(r<=fabsf(along))return 0.f;
       bottom+=h-sqrtf(fmaxf(0.f,r*r-along*along));
+      if(across>=w+shoulder || bottom>=rise)
+        return a.pressure*coverage*bank(x,z,fmaxf(across-w-shoulder,bottom-rise),
+                                        rise-fmaxf(.002f,bottom),w,room);
       coverage*=smooth((w+shoulder-across)/fmaxf(filter,2.f*shoulder));
     } else {
       // Undo the pitched sole's projection. A point on a recessed part
       // moves forward by its local height times sin(pitch).
       const float sec=sqrtf(1.f+a.tilt*a.tilt);
       const float soleZ=along*sec;
-      if(bottom+a.tilt*along>rise)return 0.f;
-      float y=profileHeight(a.relief,u,.5f+.5f*soleZ/h,false,coverage);
-      if(a.tilt!=0.f && coverage>0.f)
-        y=profileHeight(a.relief,u,.5f+.5f*(soleZ-y*a.tilt)/h,false,coverage);
-      bottom+=a.tilt*along+y*sec;
+      if(bottom+a.tilt*along>rise+BankReach*2.f*sec)return 0.f;
+      // bakeProfile bounds the slope of the outsole wall to 2:1.
+      // Continue that wall beyond the texture margin for the loose lip.
+      const float ex=w-w/a.relief.columns,ez=h-h/a.relief.rows;
+      const float sx=fminf(ex,fmaxf(-ex,lateral));
+      float sz=fminf(ez,fmaxf(-ez,soleZ));
+      const float su=.5f+.5f*sx/w;
+      float y=profileHeight(a.relief,su,.5f+.5f*sz/h,false,coverage);
+      float projected=soleZ;
+      if(a.tilt!=0.f && coverage>0.f) {
+        projected-=y*a.tilt;
+        sz=fminf(ez,fmaxf(-ez,projected));
+        y=profileHeight(a.relief,su,.5f+.5f*sz/h,false,coverage);
+      }
+      const float base=bottom+a.tilt*along;
+      bottom=base+y*sec;
+      const float outside=fmaxf(fabsf(lateral-sx),fabsf(projected-sz));
+      if(bottom>=rise || outside>0.f) {
+        const float gap=.5f*fmaxf(0.f,bottom-rise)/sec+outside;
+        return a.pressure*coverage*bank(x,z,gap,rise-fmaxf(.002f,base),w,room);
+      }
     }
     return a.pressure*coverage*fmaxf(0.f,rise-fmaxf(.002f,bottom));
   }
@@ -309,8 +347,9 @@ ZENO_SNOW_FN float impression(const Contact<Point>& a,float x,float z,float grou
         const float lobe=smooth(q*2.3f)*smooth((1.32f+.21f*fold-q)*1.27f);
         const float lift=fminf(.50f*push,.36f*width)*(.75f+.41f*fold+.32f*seam);
         // The inner shoulder must fit beneath the rolling surface.
-        const float room=radius-sqrtf(fmaxf(0.f,radius*radius-r2))+bottom-rise;
-        return -a.pressure*fmaxf(0.f,fminf(room,lobe*lift));
+        const float clearance=radius-sqrtf(fmaxf(0.f,radius*radius-r2))+bottom-rise;
+        if(room)*room=fminf(*room,fmaxf(0.f,clearance));
+        return -a.pressure*fmaxf(0.f,fminf(clearance,lobe*lift));
       }
     }
     if(r2>=radius*radius)return 0.f;
@@ -332,6 +371,8 @@ ZENO_SNOW_FN float impression(const Contact<Point>& a,float x,float z,float grou
     distance=sqrtf(du*du+dv*dv)+fminf(0.f,fmaxf(u,v))-r;
   }
   const float edge=fmaxf(filter,fminf(.35f*w,.32f*rise));
+  if(distance>=edge && a.shape!=1)
+    return a.pressure*bank(x,z,distance-edge,rise-fmaxf(.002f,bottom),w,room);
   const float inside=smooth(.5f-.5f*distance/edge);
   return a.pressure*inside*fmaxf(0.f,rise-fmaxf(.002f,bottom));
 }

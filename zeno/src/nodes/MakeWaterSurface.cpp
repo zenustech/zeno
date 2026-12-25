@@ -9,7 +9,7 @@
 #include <cmath>
 #include <algorithm>
 #include <glm/gtc/quaternion.hpp>
-#include "SnowLanding.h"
+#include "SnowDisturbance.h"
 #include "SnowContactMesh.h"
 
 namespace zeno {
@@ -154,6 +154,7 @@ struct SnowInteractor : INode {
                                             PrimitiveObject& contact,int frame,float dt,bool detailed) const {
         const bool rolling=pose.shape==1 || pose.shape==2;
         const bool shed=rolling && mode=="Auto";
+        contact.userData().set2("snowSheds",int(shed));
         const float radius=rolling ? .5f*pose.size[pose.shape==1?0:1] : 0.f;
         const glm::vec3 up(0,1,0);
         auto heading=glm::angleAxis(glm::radians(pose.heading),up);
@@ -284,6 +285,7 @@ struct SnowInteractor : INode {
         // Leave a little space outside the actual sole for the snow wall.
         const vec2f footprint=detailed && shape==0?size+vec2f(2.f*snow::soleMargin):size;
         std::vector<Segment> segments;
+        std::vector<int> frames;
         const Pose* previous=nullptr;
         const Pose* lastPose=nullptr;
         float roll=0.f;
@@ -324,31 +326,20 @@ struct SnowInteractor : INode {
                 if(shape==0) {
                     // Preserve the intermediate poses for heel and toe contact.
                     s[6]=footprint[0];s[7]=footprint[1];
-                    if(segments.empty() || segments.back()!=s)segments.push_back(s);
-                    previous=&b;
-                    continue;
                 }
             }
             previous=&b;
-            if(connected && !segments.empty()) {
-                auto& last=segments.back();
-                if(std::equal(s.begin()+6,s.begin()+13,last.begin()+6)) {
-                    if(std::equal(s.begin()+3,s.begin()+6,last.begin()+3))continue;
-                    // Coalesce straight level runs without bridging a lifted
-                    // foot or merging turns. Keep the initial contact cap.
-                    const float x=s[0]-last[0],z=s[2]-last[2],u=s[3]-s[0],v=s[5]-s[2];
-                    if(last[1]==s[1] && s[1]==s[4] && x*u+z*v>=0.f && x*v==z*u) {
-                        last[3]=s[3]; last[5]=s[5];
-                        continue;
-                    }
-                }
-            }
+            if(!segments.empty() && segments.back()==s)continue;
+            // Keep the emission clock until the receiver has measured the
+            // work of each step. Only the persistent map coalesces runs.
             segments.push_back(s);
+            frames.push_back(b.frame);
         }
         auto result=std::make_shared<PrimitiveObject>();
         if(detailed && !segments.empty())
             result->userData().set("snowProfile",bake(get_input<PrimitiveObject>("contactMesh"),footprint,shape==2));
         result->userData().set2("snowContacts",nlohmann::json(segments).dump());
+        result->userData().set2("snowFrames",nlohmann::json(frames).dump());
         set_output("xform",motion(pose,get_input2<std::string>("snowRetention"),
                                   *result,frame,getGlobalState()->frame_time,detailed));
         set_output("contact",std::move(result));
@@ -414,13 +405,16 @@ struct MakeSnowSurface : INode {
         };
         for(unsigned i=0;i<30;++i) {
             const unsigned k=883u+64u*i;
-            const auto center=direction(k)*(.10f+.91f*snow::random01(k+2));
+            // The broken core has overlapping grains. Leave open gaps in
+            // the outer spray, including when the camera crosses a packet.
+            const bool core=i<9;
+            const auto center=direction(k)*(core?.19f*snow::random01(k+2):.19f+.82f*snow::random01(k+2));
             for(int j=0;j<6;++j) {
                 const unsigned h=k+4+4*j;
                 const float spread=snow::random01(h+2);
-                const auto point=center+direction(h)*(.16f+.48f*spread);
-                const float r=(.031f+.039f*snow::random01(h+3))*(1.f-.40f*spread);
-                addGrain(*mesh,point,r,5,1);
+                const auto point=center+direction(h)*(core?.04f+.16f*spread:.16f+.48f*spread);
+                const float r=(.03f+.048f*snow::random01(h+3))*(1.f-.40f*spread);
+                addGrain(*mesh,point,core?1.48f*r:r,core?6:5,core?2:1);
             }
         }
         mesh->userData().set2("movingSnow",1);
@@ -504,7 +498,8 @@ struct MakeSnowSurface : INode {
         for(auto key:{"r0","r1","r2"})clumps->verts.add_attr<vec3f>(key)[0]=vec3f(0);
         if(has_input("interactors")) {
             layer->userData().set2("animatedMetadata",1);
-            size_t baseId=0;
+            size_t baseId=0,source=0;
+            snow::Disturbance disturbed(getGlobalState()->frameid,getGlobalState()->frame_time);
             std::vector<snow::Launch> launches;
             std::vector<std::shared_ptr<StringObject>> profiles;
             auto xyz=[](const vec3f& v){return glm::vec3(v[0],v[1],v[2]);};
@@ -524,10 +519,17 @@ struct MakeSnowSurface : INode {
                     }
                     ++id;
                 }
+                std::vector<int> frames;
+                if(prim->userData().has("snowFrames"))
+                    frames=nlohmann::json::parse(prim->userData().get2<std::string>("snowFrames")).get<std::vector<int>>();
+                std::vector<snow::Sweep> path;
                 for(auto& span:spans) {
-                    if(span.size()==14 && span[12]!=0)span[12]=id;
-                    settings["snow"]["contacts"].push_back(std::move(span));
+                    auto s=span.get<snow::Sweep>();
+                    if(s[12]!=0)s[12]=float(id);
+                    path.push_back(s);
                 }
+                disturbed.add(path,frames,source++);
+                for(const auto& span:path)settings["snow"]["contacts"].push_back(span);
                 if(coatReceiver && cover>0 && thickness>0 && prim->size()) {
                     const auto& ids=prim->verts.attr<int>("id");
                     const auto& velocity=prim->verts.attr<vec3f>("velocity");
@@ -545,23 +547,22 @@ struct MakeSnowSurface : INode {
                             ageSize[k][0],size,int(baseId)+ids[k],normal,{unsigned(cap[0]),unsigned(cap[1])}});
                     }
                 }
-                baseId+=snow::clumpCount;
+                if(prim->size() || prim->userData().get2<int>("snowSheds",0))baseId+=snow::clumpCount;
             };
             auto inputContacts=get_input("interactors");
             if(auto list=std::dynamic_pointer_cast<ListObject>(inputContacts))
                 for(const auto& item:list->arr)add(item);
             else add(inputContacts);
-            if(!launches.empty()) {
+            if(!launches.empty() || (cover>0.f && thickness>0.f && disturbed.active())) {
                 snow::LandingSurface surface({wind[0],wind[1],cover,unsigned(seed)},thickness);
                 for(const auto& profile:profiles)surface.addProfile(profile->value);
-                std::vector<snow::Sweep> stamps;
-                for(const auto& span:settings["snow"]["contacts"])
-                    snow::appendSweep(stamps,span.get<snow::Sweep>());
-                for(const auto& stamp:stamps)surface.stamp(stamp);
-                surface.project(layer->verts,layer->tris,launches);
+                disturbed.prepare(surface);
+                surface.project(layer->verts,layer->tris,launches,disturbed.lower,disturbed.upper);
                 surface.reuse(landings);
                 std::vector<snow::Piece> pieces;
-                for(const auto& launch:launches)surface.scatter(launch,baseId,pieces);
+                const size_t fragments=baseId+disturbed.capacity(source);
+                for(const auto& launch:launches)surface.scatter(launch,fragments,pieces);
+                disturbed.emit(surface,baseId,seed,pieces);
                 size_t count=1;
                 for(const auto& piece:pieces)count=std::max(count,size_t(piece.id)+1);
                 clumps->resize(count);
@@ -601,7 +602,7 @@ ZENDEFNODE(MakeSnowSurface,{
      {"bool","smoothTerrain","0","Include the smooth +Y terrain in this output. Bind its material before this node and the snow material after it. Do not add the input mesh separately."},
      {"group-line","Standalone snow"},
      {"float","snowCover","0.65"},{"vec2f","wind","0.54,0.43"},{"int","seed","42"}},
-    {{"primitive","prim"},{"primitive","clumpMesh","","Bind the snow material to this shared mesh for shedding spheres and wheels. Requires snow mesh interaction."},
+    {{"primitive","prim"},{"primitive","clumpMesh","","Bind the snow material to this shared mesh for kicked-up powder and snow shed from rolling objects."},
      {"primitive","clumpXforms","","Connect to xforms on the dynamic scene node for clumpMesh. Keep its mesh unchanged and animate the matrices."}},{},{"primitive"},
 });
 
