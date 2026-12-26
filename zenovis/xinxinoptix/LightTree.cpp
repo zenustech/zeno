@@ -31,12 +31,12 @@ LightTreeSampler::LightTreeSampler(std::vector<GenericLight> &lights) {
     }
     if (!bvhLights.empty()) {
         nodes.resize(2 * bvhLights.size() - 1);
-        buildTree(bvhLights, 0, bvhLights.size(), 0, UINT_MAX);
+        buildTree(lights.data(), bvhLights, 0, bvhLights.size(), 0, UINT_MAX);
     }
 }
 
 std::pair<int, LightBounds> LightTreeSampler::buildTree(
-            std::vector<std::pair<int, LightBounds>> &bvhLights, 
+            const GenericLight* lights, std::vector<std::pair<int, LightBounds>> &bvhLights,
             int start, int end, int nodeIndex, uint32_t parentIndex) {
         
     DCHECK(start < end);
@@ -44,7 +44,7 @@ std::pair<int, LightBounds> LightTreeSampler::buildTree(
     if (end - start == 1) {
         CompactLightBounds cb(bvhLights[start].second, rootBounds);
         int lightIndex = bvhLights[start].first;
-        nodes[nodeIndex] = LightTreeNode::MakeLeaf(lightIndex, cb);
+        nodes[nodeIndex] = LightTreeNode::MakeLeaf(lightIndex, cb, lights[lightIndex]);
         nodes[nodeIndex].parentOffset = parentIndex == UINT_MAX ? 0 : uint32_t(nodeIndex) - parentIndex;
 
         lightLeafIndices.at(lightIndex) = nodeIndex;
@@ -133,8 +133,8 @@ std::pair<int, LightBounds> LightTreeSampler::buildTree(
     // so sibling tasks write the same indices as the serial builder.
     const int rightIndex = nodeIndex + 2 * (mid - start);
     std::pair<int, LightBounds> child0, child1;
-    auto buildLeft = [&] { child0 = buildTree(bvhLights, start, mid, nodeIndex + 1, nodeIndex); };
-    auto buildRight = [&] { child1 = buildTree(bvhLights, mid, end, rightIndex, nodeIndex); };
+    auto buildLeft = [&] { child0 = buildTree(lights, bvhLights, start, mid, nodeIndex + 1, nodeIndex); };
+    auto buildRight = [&] { child1 = buildTree(lights, bvhLights, mid, end, rightIndex, nodeIndex); };
     if (end - start >= 4096) {
         // Propagate the caller's FP controls; never publish a cancelled partial tree.
         tbb::task_group_context context(tbb::task_group_context::isolated,

@@ -508,6 +508,8 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
 
         if (shadowPRD.fog_tmax > 0) {
 
+            const float side = copysignf(1.0f, pick.sidePMF);
+            const float sideProbability = fabsf(pick.sidePMF);
             float t0 = 0;
             float t1 = shadowPRD.fog_tmax;
 
@@ -555,10 +557,11 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             else if (zeno::LightShape::Plane == light.shape || zeno::LightShape::Ellipse == light.shape) 
             {
                 const auto rect = light.planar.frame(light.N);
+                const float3 normal = side * rect.normal;
                 
                 auto angle = light.spreadMajor * 0.5f * M_PIf;
                 Interval I = intersectFrustum(shadowPRD.origin, ray_dir, rect.geometry.corner-params.cam.eye,
-                    rect.axisX, rect.lenX, rect.axisY, rect.lenY, angle, angle, rect.normal, shadowPRD.fog_tmax);
+                    rect.axisX, rect.lenX, rect.axisY, rect.lenY, angle, angle, normal, shadowPRD.fog_tmax);
                 if (!I.hit) return;
                 t0 = I.t_in;
                 t1 = I.t_out;
@@ -595,15 +598,23 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
 
                 auto scale = fmaxf(lenX, lenY) * 0.5f;
                 lightPos = mix(p0, p1, prd->rndf());
-                lightPos -= rect.normal * scale;
+                lightPos -= normal * scale;
             } 
             else if (zeno::LightShape::TriangleMesh == light.shape) {
                 lightPos = light.triangle.center() - params.cam.eye;
+                // Only a flat, one-sided emitter is dark everywhere behind its plane.
+                if (!(light.config & zeno::LightConfigDoubleside) && light.triangle.normalBufferOffset == UINT_MAX &&
+                    !light.triangle.clipVolumeRay(shadowPRD.origin, ray_dir, params.cam.eye, 1.0f, t0, t1)) return;
+                // A ray through the centroid still sees a finite emitter. Half the
+                // equal-area disk radius is a heuristic floor for the angular guide.
+                guideWidth = 0.5f * sqrtf(light.triangle.area / M_PIf);
             }
 
+            // An empty selected side contributes zero. Retrying would change its probability.
             if (!(t1 > t0)) return;
+            const float lineU = sideProbability < 1.0f ? pick.u : shadowPRD.rndf();
 #if 0 // Equiangular-only reference for local lights.
-            sampleEquiAngular(shadowPRD.origin, ray_dir, t0, t1, shadowPRD.rndf(), lightPos, line_dt, line_pdf);
+            sampleEquiAngular(shadowPRD.origin, ray_dir, t0, t1, lineU, lightPos, line_dt, line_pdf);
             line_dt = clamp(line_dt, t0, t1); // The uniform fallback can round outside the interval.
 #else
             const float delta = dot(lightPos - shadowPRD.origin, ray_dir);
@@ -612,14 +623,15 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
                 ? light.sphere.radius : 0.0f;
             line_dt = shadowPRD.fog_dt;
             line_pdf = sampleVolumeLine(*fogExtinction, shadowPRD.fog_tmax, t0, t1,
-                delta, D, radius, (light.config & zeno::LightConfigDoubleside) != 0, shadowPRD.rndf(), line_dt);
+                delta, D, radius, (light.config & zeno::LightConfigDoubleside) != 0, lineU, line_dt);
 #endif
             if (!(line_pdf > 0.0f) || !isfinite(line_pdf)) return;
 
             shadingP         += ray_dir * line_dt; // wolrd space
             shadowPRD.origin += ray_dir * line_dt; // camera space
 
-            lightPickProb *= line_pdf;
+            // Both distance proposals share q(side | light). Include it once in the joint PDF.
+            lightPickProb *= sideProbability * line_pdf;
             shadowPRD.fog_dt = line_dt;
         }
 
@@ -742,7 +754,11 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
                 case zeno::LightShape::TriangleMesh: {
                     float3* normalBuffer = reinterpret_cast<float3*>(params.triangleLightNormalBuffer);
                     float2* coordsBuffer = reinterpret_cast<float2*>(params.triangleLightCoordsBuffer);
-                    light.triangle.SampleAsLight(&lsr, uu, shadingP, *(float3*)&SN, normalBuffer, coordsBuffer); break;
+                    // Homogeneous fog uses ShadowNormal for the tree's ray direction.
+                    const float3 shadingN = fogExtinction ? make_float3(0.0f) : shadowPRD.ShadowNormal;
+                    light.triangle.SampleAsLight(&lsr, uu, shadingP, shadingN, normalBuffer, coordsBuffer);
+                    if (lsr.PDF <= 0.0f) return;
+                    break;
                 }
                 default: break;
             }

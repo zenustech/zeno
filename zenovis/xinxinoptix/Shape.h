@@ -143,8 +143,10 @@ struct TriangleShape {
         slope=orientation*planeAdd(planeAdd(s.x,s.y),s.z);
     }
 
-    bool clipVolumeRay(const float3& origin,const float3& direction,
-                       const float3& cameraEye,float side,float& t0,float& t1) const {
+    bool clipVolumeRay(const float3& origin,const float3& direction, const float3& cameraEye, float side, float& t0, float& t1) const {
+#if 0 // Full-ray reference for single-sided triangles. The emission test rejects back-facing samples.
+        return t1>t0;
+#else
         float height, slope;
         volumePlaneRay(origin,direction,cameraEye,height,slope);
         height*=side; slope*=side;
@@ -153,6 +155,7 @@ struct TriangleShape {
         if (slope>0) t0=fmaxf(t0,crossing);
         else t1=fminf(t1,crossing);
         return t1>t0;
+#endif
     }
 
     inline float areaPDF() {
@@ -336,7 +339,8 @@ struct TriangleShape {
         bool spherical;
         float solidAngle = SolidAngle(shadingP, &spherical);
         if (!spherical) {
-
+#if 0 // Original area fallback. Switch the matching PDF in EvalAfterHit too.
+            constexpr bool hemisphere = false;
             auto bary3 = UniformSampleTriangle(uu);
             lsr->p = bary3.x * p0 + bary3.y * p1 + bary3.z * p2;
             lsr->n = faceNormal;
@@ -346,6 +350,36 @@ struct TriangleShape {
 
             if (lsr->dist == 0.0f) return;
             lsr->dir = lsr->dir / lsr->dist;
+#else
+            float3 bary3;
+            const bool hemisphere = solidAngle > MaxSphericalSampleArea && dot(shadingN, shadingN) == 0.0f;
+            if (hemisphere) {
+                // Near the plane an area sample can have arbitrarily small p(w).
+                // Fold a uniform sphere direction toward the plane using the sign
+                // of the line intersection. Misses contribute zero, so p(w)=1/(2*pi).
+                const float z = 1.0f - 2.0f * uu.x, phi = 2.0f * M_PIf * uu.y;
+                const float r = pbrt::SafeSqrt(1.0f - z*z);
+                const float3 w = make_float3(r*cosf(phi), r*sinf(phi), z);
+                const float3 e1 = p1-p0, e2 = p2-p0, s = shadingP-p0;
+                const float3 h = cross(w, e2), q = cross(s, e1);
+                const float det = dot(h, e1);
+                if (det == 0.0f) return;
+                const float u = dot(s, h)/det, v = dot(w, q)/det, t = dot(e2, q)/det;
+                if (!(u >= 0 && v >= 0 && u+v <= 1 && fabsf(t) > 0 && isfinite(t))) return;
+                bary3 = make_float3(1-u-v, u, v);
+                lsr->dir = t > 0 ? w : -w;
+                lsr->dist = fabsf(t);
+                lsr->p = shadingP + lsr->dist * lsr->dir;
+            } else {
+                bary3 = UniformSampleTriangle(uu);
+                lsr->p = bary3.x * p0 + bary3.y * p1 + bary3.z * p2;
+                lsr->dir = lsr->p - shadingP;
+                lsr->dist = length(lsr->dir);
+                if (lsr->dist == 0.0f) return;
+                lsr->dir = lsr->dir / lsr->dist;
+            }
+            lsr->n = faceNormal;
+#endif
 
             if (coordsBufferOffset != UINT_MAX && vertexCoordsBuffer != nullptr) { // has vertex UV coord
                 auto& uv0 = vertexCoordsBuffer[coordsBufferOffset + 0];
@@ -366,12 +400,14 @@ struct TriangleShape {
             lsr->NoL = dot(-lsr->dir, lsr->n);
             lsr->PDF = 0.0f;
 
-            if (fabsf(lsr->NoL) > __FLT_EPSILON__) {
+            if (hemisphere) {
+                lsr->PDF = 1.0f / (2.0f * M_PIf);
+            } else if (fabsf(lsr->NoL) > __FLT_EPSILON__) {
                 const float geometricCos = fabsf(dot(-lsr->dir,faceNormal));
                 lsr->PDF = geometricCos > 0 ? lsr->dist * lsr->dist * areaPDF() / geometricCos : 0;
             }
             return;
-        } // uniform area sampling
+        }
 
         float pdf = 1.0f;
 
@@ -502,7 +538,13 @@ struct TriangleShape {
             // Compute PDF in solid angle measure from shape intersection point
 
             float lightNoL = dot(-dir, lsr->n);
+#if 0 // Original area fallback in SampleAsLight.
             float lightPDF = ( dist * dist / Area()) / fabsf(dot(-dir,faceNormal));
+#else
+            float lightPDF = solidAngle > MaxSphericalSampleArea && dot(shadingN, shadingN) == 0.0f
+                ? 1.0f / (2.0f * M_PIf)
+                : ( dist * dist / Area()) / fabsf(dot(-dir,faceNormal));
+#endif
 
             if (isinf(lightPDF) || isnan(lightPDF))
                 lightPDF = 0;
