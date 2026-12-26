@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 440" width="920" height="440">
+  <title>Closest approach and best angular alignment on one volume segment</title>
+  <desc>The ray runs from zero to ten. The node is three units below t equals four. Its axis reaches the ray at t equals eight. The projection of the start relative to the center is negative along both the ray and the axis.</desc>
+  <rect width="920" height="440" rx="10" fill="#f7f9fc"/>
+  <g font-family="Segoe UI, sans-serif" font-size="16" fill="#192f49">
+    <circle cx="380" cy="321" r="76" fill="#e2ebf5" stroke="#98aec5" stroke-dasharray="5 4"/>
+    <path d="M76 93V321H380V93M380 106H393V93" fill="none" stroke="#71869a" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <path d="M76 93L294.88 384.84M284.08 370.44l14.4 -10.8l10.8 14.4" fill="none" stroke="#8495a7" stroke-width="1.5" stroke-dasharray="5 4"/>
+    <path d="M380 321L76 93" stroke="#315fac" stroke-width="2.5"/>
+    <path d="M380 321L294.88 384.84M380 321H76" stroke="#92533d" stroke-width="2.5" fill="none"/>
+    <path d="M76 321l11 -5v10zM294.88 384.84l6 -11l6 8z" fill="#92533d"/>
+    <path d="M380 321L684 93" stroke="#087c6a" stroke-width="3"/>
+    <path d="M684 93l-16 4l8 10z" fill="#087c6a"/>
+    <path d="M76 93H871" stroke="#192f49" stroke-width="2.5"/>
+    <path d="M871 93l-13 -6v12z" fill="#192f49"/>
+    <g fill="#192f49"><circle cx="76" cy="93" r="5"/><circle cx="836" cy="93" r="5"/><circle cx="380" cy="321" r="6"/></g>
+    <circle cx="380" cy="93" r="6" fill="#315fac"/>
+    <circle cx="684" cy="93" r="6" fill="#087c6a"/>
+    <g text-anchor="middle" font-weight="600">
+      <text x="76" y="68">ro</text><text x="836" y="68">end</text>
+      <text x="380" y="41" fill="#315fac">Closest point</text><text x="380" y="68">t = 4</text>
+      <text x="684" y="41" fill="#087c6a">Best alignment</text><text x="684" y="68">t = 8</text>
+      <text x="76" y="124">0</text><text x="836" y="124">10</text><text x="888" y="99">rd</text>
+      <text x="532" y="123" fill="#087c6a">4 more units</text>
+    </g>
+    <text transform="translate(156 137) rotate(36.87)" fill="#315fac">v0, length = 5</text>
+    <text x="392" y="192" fill="#315fac">height = 3</text>
+    <text x="396" y="332" font-weight="600">centroid</text>
+    <text x="100" y="349" fill="#92533d">startAlongRay = −4</text>
+    <text x="168" y="411" fill="#92533d">startAlongAxis = −1.4</text>
+    <text transform="translate(507 249) rotate(-36.87)" fill="#087c6a" font-weight="600">axis = (0.8, 0.6)</text>
+    <g transform="translate(599 278)">
+      <path d="M0 0H266" stroke="#b1bfd1"/>
+      <text y="30" fill="#087c6a">axisRayCos = 0.8</text>
+      <text y="60" fill="#315fac">startDistance2 = 5² = 25</text>
+      <text y="98" fill="#4c6077">Dashed circle · node bound</text>
+    </g>
+  </g>
+</svg>

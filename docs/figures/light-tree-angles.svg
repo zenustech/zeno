@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="360" viewBox="0 0 920 360">
+  <title>From the apparent size of the bound to the remaining angle</title>
+  <desc>Left, a tangent to a bounding sphere forms a right triangle with its radius and the distance to its center. Right, the light axis to the best direction is 80 degrees. The normal spread covers 20 degrees and the apparent size covers another 15. The residual angle is 45 degrees.</desc>
+  <rect width="920" height="360" rx="10" fill="#f7f9fc"/>
+  <g font-family="Segoe UI, sans-serif" font-size="16" fill="#192f49">
+    <g font-weight="600" font-size="18">
+      <text x="30" y="38">1   Find the apparent half-angle</text>
+      <text x="472" y="38">2   Subtract the two allowances</text>
+    </g>
+    <path d="M445 22V336" stroke="#cdd9e6"/>
+    <circle cx="336" cy="205" r="75.06" fill="#e2ebf5" stroke="#98aec5" stroke-width="1.5"/>
+    <path d="M46 205L316.57 277.5" stroke="#98aec5" stroke-dasharray="5 4"/>
+    <path d="M46 205H336" stroke="#192f49" stroke-width="2"/>
+    <path d="M46 205L316.57 132.5M316.57 132.5L336 205" stroke="#087c6a" stroke-width="2.2" fill="none"/>
+    <path d="M302.08 136.38l3.88 14.49l14.49 -3.88" stroke="#087c6a" stroke-width="1.4" fill="none"/>
+    <path d="M46 205h80a80 80 0 0 0 -2.73 -20.71z" fill="#b6ddd6" stroke="#087c6a"/>
+    <g fill="#192f49"><circle cx="46" cy="205" r="4.5"/><circle cx="336" cy="205" r="4.5"/></g>
+    <circle cx="316.57" cy="132.5" r="4.5" fill="#087c6a"/>
+    <text x="245" y="108" fill="#087c6a">tangent point</text>
+    <text x="343" y="169" fill="#087c6a">radius</text>
+    <text x="279" y="233">centroid</text>
+    <text x="171" y="227">dmin</text>
+    <text x="25" y="248">ray point</text>
+    <text x="136" y="196" fill="#087c6a" font-weight="600">15°</text>
+    <text x="101" y="323" font-weight="600">sinU = radius / dmin</text>
+    <g transform="translate(500 274)">
+      <path d="M0 0h184 A184 184 0 0 0 172.90 -62.93z" fill="#c2d7ff"/>
+      <path d="M0 0L172.90 -62.93 A184 184 0 0 0 150.72 -105.54z" fill="#b6e1d7"/>
+      <path d="M0 0L150.72 -105.54 A184 184 0 0 0 31.95 -181.20z" fill="#f9debd"/>
+      <path d="M0 0H350M0 0L35.60 -201.89" stroke="#192f49" stroke-width="2"/>
+      <path d="M0 0L185.12 -67.38" stroke="#315fac" stroke-width="2"/>
+      <path d="M0 0L161.37 -112.99" stroke="#087c6a" stroke-width="2"/>
+      <circle r="4.5" fill="#192f49"/>
+      <text x="118" y="-14" fill="#174887" font-weight="600">20°</text>
+      <text x="121" y="-65" fill="#095649" font-weight="600">15°</text>
+      <text x="57" y="-109" fill="#804317" font-weight="600">45°</text>
+      <text x="47" y="-194">best direction · 80°</text>
+      <text x="146" y="-142" fill="#804317">remaining angle</text>
+      <text x="170" y="-100" fill="#087c6a">apparent size</text>
+      <text x="198" y="-52" fill="#315fac">normal spread</text>
+      <text x="358" y="5">axis</text>
+      <text x="18" y="49" font-weight="600">cos(80° − 20° − 15°) ≈ 0.7071</text>
+    </g>
+  </g>
+</svg>
