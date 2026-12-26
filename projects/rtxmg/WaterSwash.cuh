@@ -298,8 +298,10 @@ struct Swash {
         if(e!=cudaSuccess)throw std::runtime_error(std::string("WaterShore: ")+cudaGetErrorString(e));
     }
     template<class Allocate>
-    void prepare(const Settings& s,Allocate reserve,cudaStream_t stream) {
-        if(map.matches(s))return;
+    void prepare(const Settings& s,Allocate reserve,cudaStream_t stream,bool render=true) {
+        const bool carryFoam=render && s.shore.riverBlocks && s.shore.height>0.f &&
+                             s.shore.foam>0.f && s.shore.current>0.f;
+        if(map.matches(s) && (!carryFoam || bank.transport.buffers[0]))return;
         auto data=map.load(s);
         const unsigned n=unsigned(std::sqrt(data.size()));
         const auto& a=s.shore;
@@ -324,7 +326,10 @@ struct Swash {
             const auto k=c.texel;
             c.west=lookup[k-1];c.east=lookup[k+1];c.south=lookup[k-n];c.north=lookup[k+n];
         }
-        const size_t fieldSize=data.size()+map.river.size()+(tiles.size()+response.size()+3)/4;
+        // Two ushort4 histories share the solver workspace. Neither the
+        // published render banks nor the buoyancy query carry this state.
+        const size_t history=carryFoam?data.size():0;
+        const size_t fieldSize=data.size()+map.river.size()+(tiles.size()+response.size()+3)/4+history;
         const size_t bytes=fieldSize*sizeof(float4)+cells.size()*(sizeof(Cell)+3*sizeof(Sheet)+3*sizeof(float2));
         map.size=0;
         const size_t rootBytes=map.roots.size()*sizeof(Patch);
@@ -335,6 +340,10 @@ struct Swash {
         river=map.river.empty()?nullptr:terrain+data.size();
         if(river)check(cudaMemcpyAsync(river,map.river.data(),map.river.size()*sizeof(float4),cudaMemcpyHostToDevice,stream));
         if(river) {
+            if(history) {
+                bank.transport.buffers[0]=reinterpret_cast<ushort4*>(terrain+fieldSize-history);
+                bank.transport.buffers[1]=bank.transport.buffers[0]+history;
+            }
             bank.response=reinterpret_cast<riverbank::Response*>(river+map.river.size());
             check(cudaMemcpyAsync(bank.response,response.data(),response.size()*sizeof(response[0]),cudaMemcpyHostToDevice,stream));
             if(!tiles.empty()) {

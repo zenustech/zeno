@@ -3,6 +3,13 @@
 
 namespace zeno::water::shore::riverbank {
 
+using zeno_water_device::RiverFilm;
+
+struct FoamState {
+    const ushort4 *older,*newer;
+    float4 weights;
+};
+
 // The field is evaluated in the water object's local XZ plane. Store the
 // signed depth, fractional downstream velocity and aeration source at rest.
 // Only the narrow wet/dry band needs a finer foam solution.
@@ -10,10 +17,14 @@ struct Forcing {
     const float4* bed;
     unsigned n;
     float step,height,speed,strength;
-    float time,phase,cycle;
+    float time;
     float3 k;
     float amplitude;
     const Response* response;
+    FoamState state;
+    RiverFilm parcels;
+    float cycle,drift;
+    bool refined;
 };
 
 // Compute the source before backtracing, so a sample crossing multiple
@@ -45,23 +56,121 @@ __device__ inline float4 at(const Forcing& f,float x,float z) {
                        mix(l.z,r.z,s.z,t.z),mix(l.w,r.w,s.w,t.w));
 }
 
-// Trace the path back through the velocity field, integrating recent
-// aeration with exponential decay. This finite history also works on the
-// first frame, after an arbitrary seek, or when timeline frames are skipped.
-__device__ inline float history(const Forcing& f,float x,float z,float4 p) {
-    float result=0.f,weight=.30f;
-    constexpr float dt=.16f;
-    #pragma unroll 1
-    for(int i=0;i<6;++i) {
-        result+=weight*p.w;
-        if(i==5 || weight<.002f)break;
-        const float ds=dt*f.speed/f.step;
-        const auto mid=at(f,x-.5f*ds*p.y,z-.5f*ds*p.z);
-        x-=ds*mid.y;z-=ds*mid.z;
-        p=at(f,x,z);
-        weight*=.74f*ramp(-.12f*f.height,.18f*f.height,mid.x);
+// Each pair holds total and young foam in units of 1/16384. The two
+// histories restart alternately at zero weight, bounding work on seeks.
+__device__ inline float4 upstream(const ushort4* src,unsigned n,float x,float z) {
+    if(!src || x<0.f || z<0.f || x>=n-1 || z>=n-1)return {};
+    const unsigned i=unsigned(x),j=unsigned(z);
+    const float a=x-i,b=z-j;
+    src+=j*n+i;
+    const auto p=src[0],q=src[1],r=src[n],s=src[n+1];
+    const auto mix=[&](float u,float v,float l,float h) {
+        return ((1-b)*((1-a)*u+a*v)+b*((1-a)*l+a*h))*(1.f/16384.f);
+    };
+    return make_float4(mix(p.x,q.x,r.x,s.x),mix(p.y,q.y,r.y,s.y),
+                       mix(p.z,q.z,r.z,s.z),mix(p.w,q.w,r.w,s.w));
+}
+
+static __global__ void carry(Forcing f,const float4* coordinates,float t,float dt,float lifetime,
+                             const ushort4* previous,ushort4* next,int reset) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=f.n*f.n)return;
+    const auto p=f.bed[i];
+    if(p.x<=-.24f*f.height || (p.x>=2.9f*f.height && p.w<=0.f)) {
+        next[i]={};
+        return;
     }
-    return result;
+    const float x=float(i%f.n),z=float(i/f.n),ds=dt*f.speed/f.step;
+    const auto mid=at(f,x-.5f*ds*p.y,z-.5f*ds*p.z);
+    const auto old=upstream(previous,f.n,x-ds*mid.y,z-ds*mid.z);
+    const float wet=ramp(-.16f*f.height,.08f*f.height,mid.x);
+    const float turbulence=__saturatef(.6f*p.w+.28f*(p.y*p.y+p.z*p.z));
+    const float decay=expf(-dt/(lifetime*(1.12f-.54f*turbulence)));
+    const float survive=wet*decay,young=survive*decay*decay*decay;
+    // An obstruction stays fixed but aerates in bursts as crests pass.
+    // Use the same two travelling phases as the surface displacement.
+    const auto q=coordinates[i];
+    const float along=q.y-f.speed*t,bend=noise(.37f*q.y,.61f*q.z)-.5f;
+    const float wave=.56f*sinf(f.k.x*(along+.38f*q.z)+2.1f*bend)+
+                     .44f*sinf(f.k.y*(along-.73f*q.z)-2.8f*bend+1.2f);
+    const float source=p.w*(.09f+1.84f*ramp(-.59f,.62f,wave));
+    const float injection=(1.f-decay)*source;
+    const auto pack=[](float value){return (unsigned short)__float2uint_rn(fminf(65535.f,value*16384.f));};
+    const auto mass=[&](float value,bool seed){return pack(seed?p.w:survive*value+injection);};
+    const auto newMass=[&](float value,bool seed){return pack(seed?.26f*p.w:young*value+injection);};
+    next[i]=make_ushort4(mass(old.x,reset==0),newMass(old.y,reset==0),
+                         mass(old.z,reset==1),newMass(old.w,reset==1));
+}
+
+// Fixed simulation ticks allow fractional frames and reverse scrubbing.
+// Only consecutive forward playback reuses history. An arbitrary seek
+// needs at most two windows to reconstruct exactly the same pair.
+struct Transport {
+    ushort4* buffers[2]{};
+    int64_t last=0;
+    float speed=0.f,lifetime=0.f,loop=0.f;
+    bool ready=false;
+    FoamState advance(const Settings& s,const Forcing& f,const float4* coordinates,cudaStream_t stream) {
+        const float life=std::clamp(s.foamLifetime>0.f?s.foamLifetime:.55f,.18f,1.15f);
+        const double windows=s.loopDuration>0.f?std::max(1.,std::round(s.loopDuration/1.2)):0.;
+        const double window=windows?s.loopDuration/windows:1.2;
+        const int steps=std::max(1,int(std::round(24.*window)));
+        const double tick=double(s.time)*steps/window;
+        const int64_t lo=int64_t(std::floor(tick)),hi=lo+1;
+        const int64_t start=(int64_t(std::floor(tick/steps))-1)*steps;
+        bool cold=!ready || speed!=f.speed || loop!=s.loopDuration || lifetime!=life || last<start || last>hi;
+        if(cold)last=start-1;
+        const int64_t period=int64_t(windows)*steps;
+        for(int64_t t=last+1;t<=hi;++t) {
+            const int64_t k=period?((t%period)+period)%period:t;
+            const int reset=t%steps?-1:int((t/steps)&1);
+            carry<<<(f.n*f.n+255)/256,256,0,stream>>>(f,coordinates,float(k*window/steps),
+                float(window/steps),life,cold?nullptr:buffers[(t&1)^1],buffers[t&1],reset);
+            cold=false;
+        }
+        last=hi;ready=true;speed=f.speed;lifetime=life;loop=s.loopDuration;
+        const auto weight=[&](int64_t t) {
+            const auto offset=(t%steps+steps)%steps;
+            const float w=smooth(float(offset)/steps);
+            return ((t-offset)/steps)&1?1.f-w:w;
+        };
+        const float a=weight(lo),b=weight(hi),t=float(tick-lo);
+        return {buffers[lo&1],buffers[hi&1],make_float4((1.f-t)*a,(1.f-t)*(1.f-a),t*b,t*(1.f-b))};
+    }
+};
+
+__device__ inline float2 history(const Forcing& f,float x,float z,float4 p) {
+    if(!f.state.newer)return make_float2(p.w,.26f*p.w);
+    const auto a=upstream(f.state.older,f.n,x,z),b=upstream(f.state.newer,f.n,x,z);
+    const auto w=f.state.weights;
+    return make_float2(w.x*a.x+w.y*a.z+w.z*b.x+w.w*b.z,w.x*a.y+w.y*a.w+w.z*b.y+w.w*b.w);
+}
+
+// Reseed a parcel only while invisible. Loop with the animation, never
+// with the much shorter distortion cycle or the swash period.
+inline RiverFilm filmAt(const Settings& s,float& duration,unsigned salt) {
+    const int cycles=s.loopDuration>0.f?std::max(1,int(std::round(s.loopDuration/duration))):0;
+    const double period=cycles?double(s.loopDuration)/cycles:duration;
+    duration=float(period);
+    const double t=s.shore.current>0.f?s.time/period:0.;
+    auto offset=[&](int64_t i,unsigned stream) {
+        if(cycles)i=(i%cycles+cycles)%cycles;
+        unsigned h=unsigned(i)*0x9e3779b1u+salt+stream;
+        h=(h^(h>>16))*0x7feb352du;h=(h^(h>>15))*0x846ca68bu;h^=h>>16;
+        return make_float2((int(h&65535u)-32768)/2048.f,(int(h>>16)-32768)/2048.f);
+    };
+    return {offset(int64_t(std::floor(t)),0),offset(int64_t(std::floor(t+.5)),0x85ebca77u),
+            float(t-std::floor(t))};
+}
+
+// Abrupt shear at the stem of a rock would stretch one bubble across
+// several cells. Filter only the texture velocity, keeping the actual
+// aeration transport and the liquid velocity at native resolution.
+__device__ inline float2 filmVelocity(const Forcing& f,float x,float z,float4 p) {
+    const float d=fminf(2.5f,.13f/f.step);
+    const auto a=at(f,x-d,z),b=at(f,x+d,z),c=at(f,x,z-d),e=at(f,x,z+d);
+    return make_float2(.32f*p.y+.17f*(a.y+b.y+c.y+e.y),
+                       .32f*p.z+.17f*(a.z+b.z+c.z+e.z));
 }
 
 // Two overlapping parcels keep the distortion bounded as the current
@@ -73,21 +182,26 @@ __device__ inline float parcel(float x,float z,float u,float v,float t) {
            .31f*noise(5.6f*x+3.7f*z,5.6f*z-3.7f*x+curl)+.15f*noise(12.f*x,12.f*z);
 }
 
-__device__ inline float coverage(const Forcing& f,float x,float z,float4 p) {
+struct Foam { float amount,fresh,turbulence; };
+__device__ inline Foam coverage(const Forcing& f,float x,float z,float4 p,float2 flow) {
     const float h=f.height;
-    if(h<=0.f || f.strength<=0.f || p.x<=-.24f*h || (p.x>=2.9f*h && p.w<=0.f))return 0.f;
+    if(h<=0.f || f.strength<=0.f || p.x<=-.24f*h || (p.x>=2.9f*h && p.w<=0.f))return {};
     const float wet=ramp(-.24f*h,.17f*h,p.x);
     const float outer=1.f-ramp(1.25f*h,2.9f*h,p.x)*(1.f-ramp(0.f,.055f,p.w));
-    const float retained=history(f,x,z,p);
-    const float u=p.y*f.speed*f.cycle,v=p.z*f.speed*f.cycle;
+    const auto air=history(f,x,z,p);
+    const float fresh=ramp(.16f,.58f,air.y/fmaxf(.001f,air.x));
+    const float turbulence=__saturatef(.55f*p.w+.33f*(p.y*p.y+p.z*p.z));
+    const float u=flow.x*f.speed*f.cycle,v=flow.y*f.speed*f.cycle;
     x*=f.step;z*=f.step;
-    const float t=f.speed>0.f?f.phase:0.f;
-    const float a=parcel(x,z,u,v,t-.5f);
-    const float b=parcel(x+13.1f,z-6.7f,u,v,t-floorf(t+.5f));
-    const float noiseBand=a+(b-a)*ramp(0.f,1.f,fabsf(2.f*t-1.f));
-    const float lace=ramp(.38f,.74f,noiseBand+.052f*fminf(retained,1.f));
-    const float energy=.86f*retained+.14f*p.w;
-    return 1.f-expf(-f.strength*wet*outer*energy*(.022f+1.87f*lace));
+    const auto film=f.parcels;
+    const float t=film.phase;
+    const float a=parcel(x+film.a.x,z+film.a.y,u,v,t-.5f);
+    const float b=parcel(x+film.b.x,z+film.b.y,u,v,t-floorf(t+.5f));
+    const float w=ramp(0.f,1.f,fabsf(2.f*t-1.f));
+    // Preserve contrast during a crossfade between independent parcels.
+    const float variation=(a-.5f+(b-a)*w)*rsqrtf(1.f-2.f*w*(1.f-w));
+    const float bands=ramp(-.12f,.25f,variation+.061f*fresh+.036f*fminf(air.x,1.f));
+    return {1.f-expf(-f.strength*wet*outer*air.x*(.024f+1.84f*bands)),fresh,turbulence};
 }
 
 // A transition from a supercritical approach to a subcritical pool
@@ -152,14 +266,17 @@ static __global__ void surface(Forcing f,const float4* coordinates,float4* out,u
     }
     float wash=0.f;
     if(contact && H>0.f && p.x>-.52f*H && (p.x<2.9f*H || p.w>0.f)) {
-        const float c=coverage(f,float(i%f.n),float(i/f.n),p);
+        const float x=float(i%f.n),z=float(i/f.n);
+        const auto flow=filmVelocity(f,x,z,p);
+        const auto c=coverage(f,x,z,p,flow);
         // Wetness belongs to exposed sand and the draining film. The
         // submerged bed is already attenuated by water transmission.
         const float wet=ramp(-.48f*H,.02f*H,p.x)*(1.f-ramp(.12f*H,.74f*H,p.x));
         const float afloat=ramp(-.18f*H,.16f*H,p.x);
-        wash=c*afloat;
-        contact[i].x=byteCoverage(wet) | (byteCoverage(c-wash)<<8) |
-                     (byteCoverage(wet*(1.f-afloat))<<16);
+        wash=c.amount*afloat;
+        contact[i].x=byteCoverage(wet) | (byteCoverage(c.amount-wash)<<8) |
+                     (byteCoverage(wet*(1.f-afloat))<<16) | (byteCoverage(c.fresh)<<24);
+        if(!f.refined)contact[i].y=foamMotion(f.drift*flow.x,f.drift*flow.y,0.f).y;
     }
     out[i]=make_float4(level,gain,wash,contact?.66f*wash:rate);
 }
@@ -173,16 +290,17 @@ static __global__ void refine(Forcing f,const unsigned* tiles,unsigned count,uns
     if(!j)contact[k].y=base;
     const float x=float(k%f.n)+float(j%stride)/rate,z=float(k/f.n)+float(j/stride)/rate;
     const auto p=at(f,x,z);
-    const float amount=coverage(f,x,z,p)*ramp(-.18f*f.height,.16f*f.height,p.x);
-    // The envelope follows the current. The fine bubble layer is the
-    // slower film caught on the bed, with a much shorter excursion.
-    const float drift=.055f*fminf(3.f,f.speed*f.cycle);
-    auto q=foamMotion(drift*p.y,drift*p.z,0.f);
+    const auto flow=filmVelocity(f,x,z,p);
+    const auto c=coverage(f,x,z,p,flow);
+    const float amount=c.amount*ramp(-.18f*f.height,.16f*f.height,p.x);
+    auto q=foamMotion(f.drift*flow.x,f.drift*flow.y,0.f);
     q.x=__float2uint_rn(65535.f*__saturatef(amount));
+    if(q.x)q.x|=(byteCoverage(c.turbulence)<<16)|(byteCoverage(c.fresh)<<24);
     contact[base+j]=q;
 }
 
 struct Band {
+    Transport transport;
     Response* response=nullptr;
     unsigned* tiles=nullptr;
     unsigned count=0,rate=0;
@@ -210,11 +328,9 @@ struct Band {
     }
 
     ShoreField update(const Settings& s,unsigned n,float4* data,const float4* guide,
-                      float4* out,uint2* contact,cudaStream_t stream) const {
+                      float4* out,uint2* contact,cudaStream_t stream) {
         const auto& a=s.shore;
         const float dx=a.width/(n-1),speed=a.current,loop=s.loopDuration*speed;
-        const float cycle=wavePeriod(s);
-        const float phase=s.time/cycle;
         auto frequency=[&](float length) {
             return loop>=.5f*length?6.28318531f*std::round(loop/length)/loop:
                    (loop>0.f?0.f:6.28318531f/length);
@@ -222,17 +338,28 @@ struct Band {
         const float wavelength=std::max(5.f*dx,1.25f);
         const float3 k=make_float3(frequency(wavelength),frequency(1.41f*wavelength),frequency(2.25f*wavelength));
         const float drive=std::min(1.5f,.19f*speed*speed+1.9f*s.rmsHeight());
-        const Forcing f{data,n,dx,a.height,speed,a.foam*drive,s.time,phase-std::floor(phase),cycle,k,
-                        std::min(.65f*s.rmsHeight(),.006f*speed*speed),response};
+        Forcing f{data,n,dx,a.height,speed,a.foam*drive,s.time,k,
+                  std::min(.65f*s.rmsHeight(),.006f*speed*speed),response};
         const unsigned pixels=n*n;
         entrain<<<(pixels+255)/256,256,0,stream>>>(data,response,pixels,speed);
+        RiverFilm film{};
+        if(contact && a.height>0.f && f.strength>0.f) {
+            if(speed>0.f && transport.buffers[0])
+                f.state=transport.advance(s,f,guide+2*n,stream);
+            f.cycle=std::clamp(1.68f/std::max(speed,.1f),.32f,1.6f);
+            f.parcels=filmAt(s,f.cycle,s.seed);
+            float duration=std::clamp(.89f/std::max(speed,.1f),.22f,1.f);
+            film=filmAt(s,duration,s.seed+0x6a09e667u);
+            f.drift=std::min(3.1f,speed*duration);
+        }
+        f.refined=rate>0;
         auto* depth=contact?reinterpret_cast<float*>(contact+pixels+samples()):reinterpret_cast<float*>(out+pixels);
         surface<<<(pixels+255)/256,256,0,stream>>>(f,guide+2*n,out,contact,depth);
         if(contact && samples())
             refine<<<(samples()+255)/256,256,0,stream>>>(f,tiles,count,rate,contact);
         const float lift=contact && a.foam>0.f?.036f*std::min(1.f,a.height):0.f;
         return {out,a.center[0]-.5f*a.width,a.center[1]-.5f*a.width,1.f/dx,n,contact,lift,depth,
-                {guide,n,a.riverBlocks},contact?rate:0u};
+                {guide,n,a.riverBlocks},contact?rate:0u,film};
     }
 };
 } // namespace zeno::water::shore::riverbank

@@ -217,7 +217,7 @@ struct QueryField::Impl {
             swash.prepare(s,[&](size_t count) {
                 bathymetry.reserve(count);
                 return bathymetry.data;
-            },stream);
+            },stream,false);
             surf.reserve(swash.pixels()+(s.shore.bounded()?(swash.pixels()+3)/4:0));
             surface.shore=swash.update(s,surf.data,nullptr,stream);
             check(cudaGetLastError());

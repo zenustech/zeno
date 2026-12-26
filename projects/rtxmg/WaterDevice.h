@@ -63,6 +63,12 @@ __device__ __forceinline__ float3 riverPosition(const RiverGuide& g,float u,floa
                        z+t*(b.y+u*(b.w-b.y)-z));
 }
 #endif
+// Coordinates of two overlapping material parcels. The inactive parcel
+// can be reseeded without moving any visible bubbles.
+struct RiverFilm {
+    float2 a,b;
+    float phase;
+};
 struct ShoreField {
     // Height, incident wave gain, foam coverage, then submerged air for
     // render banks or vertical rate for the separate buoyancy query.
@@ -76,10 +82,11 @@ struct ShoreField {
     float foamLift;
     const float* lakeDepth; // Signed metres for bounded water.
     RiverGuide river;
-    // River contact.y indexes a (bankRate+1)^2 block in the same allocation.
-    // Zero offset marks open water. The coarse contact.x material channels
-    // stay available to the receiving terrain and caustic programs.
+    // On rivers the speed byte holds freshness. With refinement, contact.y
+    // points to a (bankRate+1)^2 block of coverage:16, turbulence:8,
+    // freshness:8 and X/Z drift. Zero offset marks open water.
     unsigned bankRate;
+    RiverFilm film;
 };
 constexpr int FlowSize=512;
 constexpr int FilmScale=4,FilmSize=FlowSize*FilmScale;
