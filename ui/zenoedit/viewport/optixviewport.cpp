@@ -1166,7 +1166,11 @@ ZOptixViewport::ZOptixViewport(QWidget* parent)
         //    emit mainWin->visObjectsUpdated(this, frameid);
     });
 
+    // The GUI can be waiting for this worker during a graph switch or close.
+    // Timeline notifications must never wait for the GUI to dispatch them.
     connect(m_zenovis, &Zenovis::frameUpdated, this, [=](int frameid) {
+        if (!m_thdOptix.isRunning())
+            return;
         auto mainWin = zenoApp->getMainWindow();
         if (mainWin) {
             bool hasglViewport = false;
@@ -1180,7 +1184,7 @@ ZOptixViewport::ZOptixViewport(QWidget* parent)
                 emit mainWin->visFrameUpdated(false, frameid);
             }
         }
-    }, Qt::BlockingQueuedConnection);
+    }, Qt::QueuedConnection);
     
     //初始化timeline置为起始帧
     auto mainWin = zenoApp->getMainWindow();
@@ -1392,7 +1396,8 @@ void ZOptixViewport::noteCameraInput(int kind)
 
 void ZOptixViewport::killThread()
 {
-    stopRender();
+    // Quitting the event loop also stops the worker's timer. A blocking
+    // stop request cannot be delivered once that loop has exited.
     m_thdOptix.quit();
     m_thdOptix.wait();
 }
