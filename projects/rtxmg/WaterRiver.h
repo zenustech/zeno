@@ -4,6 +4,7 @@
 namespace zeno::water::river {
 using lake::Point;
 using Four=std::array<float,4>;
+enum class Outlet { None, Lake, Ocean };
 struct Station {
     Point center;
     float width;
@@ -17,7 +18,8 @@ struct Guide {
 };
 
 inline Guide bake(const std::vector<Station>& path,bool paired,unsigned cells,
-                  const std::vector<Point>& terrain,const std::vector<lake::Face>& faces) {
+                  const std::vector<Point>& terrain,const std::vector<lake::Face>& faces,
+                  Outlet outlet=Outlet::None) {
     if(cells<32 || cells>1024 || (cells&(cells-1)))
         throw std::runtime_error("WaterRiver resolution must be a power of two from 32 through 1024");
     if(path.size()<2)throw std::runtime_error("WaterRiver requires at least two cross sections");
@@ -89,17 +91,28 @@ inline Guide bake(const std::vector<Station>& path,bool paired,unsigned cells,
     g.level=.5f*minY+.5f*maxY;g.relief=.5f*maxY-.5f*minY;
     b.x=.5f*(minX+maxX);b.z=.5f*(minZ+maxZ);
     b.width=std::max(1.f,std::max(maxX-minX,maxZ-minZ)*cells/(cells-8));
+    if(outlet!=Outlet::None) {
+        // The last cross section sets both the receiving level and a wet
+        // seed in the connected basin. Rasterize once in a common XZ frame.
+        const auto end=path.back().center;
+        g.level=end[1];
+        g.relief=std::max(maxY-g.level,g.level-minY);
+        const Four bounds{minX,minZ,maxX,maxZ};
+        b=lake::extract(terrain,faces,g.level,end[0],end[2],cells,&bounds,outlet==Outlet::Ocean);
+    }
     if(!(b.width<=100000.f && g.relief<=100000.f && std::isfinite(b.x) && std::isfinite(b.z)))
         throw std::runtime_error("WaterRiver guide exceeds the supported water extent");
     const float step=b.width/cells,x0=b.x-.5f*b.width,z0=b.z-.5f*b.width;
     if(!(minWidth>=3.f*step))throw std::runtime_error("WaterRiver width spans fewer than three cells. Increase resolution");
     while(g.blocks<cells && length>1.5f*g.blocks*meanWidth)g.blocks*=2;
-    b.depth.assign(n*n,std::numeric_limits<float>::infinity());
-    for(const auto& p:terrain)for(float q:p)
-        if(!std::isfinite(q))throw std::runtime_error("Nonfinite WaterRiver terrain");
-    for(const auto& f:faces)for(unsigned v:f)if(v>=terrain.size())
-        throw std::runtime_error("WaterRiver terrain index is out of range");
-    lake::raster(b,terrain,faces,g.level,[&](unsigned k,float d,const lake::Face&){b.depth[k]=std::min(b.depth[k],d);});
+    if(outlet==Outlet::None) {
+        b.depth.assign(n*n,std::numeric_limits<float>::infinity());
+        for(const auto& p:terrain)for(float q:p)
+            if(!std::isfinite(q))throw std::runtime_error("Nonfinite WaterRiver terrain");
+        for(const auto& f:faces)for(unsigned v:f)if(v>=terrain.size())
+            throw std::runtime_error("WaterRiver terrain index is out of range");
+        lake::raster(b,terrain,faces,g.level,[&](unsigned k,float d,const lake::Face&){b.depth[k]=std::min(b.depth[k],d);});
+    }
     for(unsigned i=0;i<n;++i)atlas[n+i][0]-=g.level;
 
     // Rasterize the channel and a small extension beyond each bank. The
@@ -139,6 +152,13 @@ inline Guide bake(const std::vector<Station>& path,bool paired,unsigned cells,
             atlas[2*n+k]={mix(l[0],r[0]),mix(l[1],r[1]),cross,edge};
             if(alongEnd>0.f)atlas[2*n+k][3]=-alongEnd;
         }
+    }
+    if(outlet!=Outlet::None) {
+        // Keep the receiving depth intact for incoming waves and run-up.
+        // The renderer reconstructs channel depth and the merged wet cut
+        // from this map and the station coordinates, even on a cold seek.
+        for(unsigned k=0;k<n*n;++k)if(owner[k]<0)atlas[2*n+k][3]=lake::ExcludedDepth;
+        return g;
     }
     for(unsigned k=0;k<n*n;++k) {
         auto& q=atlas[2*n+k];

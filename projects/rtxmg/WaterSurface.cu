@@ -627,6 +627,9 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         t.choppiness=p.spectra[i]->strength(s.choppiness);
         t.projection=view.projection;t.amplitude=s.rmsHeight()+.125f*s.wakeAmplitude();t.edgePixels=s.edgePixels;t.ellipse=s.ellipse;t.capacity=s.maxClusters;t.offset=offset;t.hashOffset=hashCapacity;
         t.amplitude+=s.rainExtent();
+        // The planar selector bounds displacement by eight amplitudes.
+        // A sloping feeder can still rise metres above a glassy receiver.
+        if(s.shore.outlet)t.amplitude+=.125f*s.shore.relief;
         if(s.shore.bounded())t.amplitude+=.25f*s.shore.height;
         if(s.infinite) {
             if(s.rainRate>0.f) {
@@ -647,9 +650,10 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             if(!s.shore.file.empty()) {
                 const auto& coast=s.shore;
                 const float radius=.5f*coast.width;
+                const float grade=coast.outlet?.125f*coast.relief:0.f;
                 const float h2=.09f*coast.height*coast.height;
                 auto& region=t.wakes[t.wakeCount++];
-                region.variance=make_float3(h2,h2*2.f,h2*12.f);
+                region.variance=make_float3(h2+grade*grade,h2*2.f+grade*grade,h2*12.f+grade*grade);
                 region.bounds=make_float4(coast.center[0]-radius,coast.center[1]-radius,
                                           coast.center[0]+radius,coast.center[1]+radius);
                 t.amplitude+=.25f*coast.height;

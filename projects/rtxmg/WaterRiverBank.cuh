@@ -205,11 +205,18 @@ __device__ inline float jump(const Forcing& f,unsigned i,float4 p) {
 
 // Evaluate the river directly, without the ocean breaker pulse. Preserve
 // the mean grade and the identical displacement in queries and rendering.
-static __global__ void surface(Forcing f,const float4* coordinates,float4* out,uint2* contact,float* depth) {
+template<bool Outlet>
+static __global__ void surface(Forcing f,const float4* coordinates,float4* out,uint2* contact,
+                              float* depth,const float* influence) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=f.n*f.n)return;
+    const float mix=Outlet?influence[i]:1.f;
+    if(Outlet && mix<=0.f)return;
     const auto p=f.bed[i],q=coordinates[i];
-    depth[i]=p.x;
+    if(!Outlet)depth[i]=p.x;
+    else if(depth)depth[i]=fmaxf(depth[i],fminf(depth[i]+q.x,q.w));
+    uint2 previous{};
+    if(Outlet && contact)previous=contact[i];
     if(contact)contact[i]={};
     const float H=f.height;
     const float edge=ramp(0.f,1.5f*f.step,q.w);
@@ -261,7 +268,28 @@ static __global__ void surface(Forcing f,const float4* coordinates,float4* out,u
                      (byteCoverage(wet*(1.f-afloat))<<16) | (byteCoverage(c.fresh)<<24);
         if(!f.refined)contact[i].y=foamMotion(f.drift*flow.x,f.drift*flow.y,0.f).y;
     }
-    out[i]=make_float4(level,gain,wash,contact?.66f*wash:rate);
+    const auto value=make_float4(level,gain,wash,contact?.66f*wash:rate);
+    if(!Outlet) {out[i]=value;return;}
+    // Both solvers write one surface. The grade in q.x already includes
+    // the blending weight, so only attenuate the unsteady displacement.
+    const auto coast=out[i];
+    const auto blend=[&](float a,float b){return a+mix*(b-a);};
+    out[i]=make_float4(q.x+blend(coast.x,level-q.x),blend(coast.y,gain),
+                       blend(coast.z,wash),blend(coast.w,value.w));
+    if(contact) {
+        const auto flow=contact[i];
+        const auto layer=[&](int shift) {
+            return unsigned(blend(float(previous.x>>shift&255),float(flow.x>>shift&255))+.5f)<<shift;
+        };
+        const auto offset=[&](int shift) {
+            return blend(float(short(previous.y>>shift)),float(short(flow.y>>shift)))/4096.f;
+        };
+        // Shore shading uses speed in the high byte, unlike river tiles.
+        const float speed=f.speed*sqrtf(p.y*p.y+p.z*p.z);
+        auto motion=foamMotion(offset(0),offset(16),blend(float(previous.x>>24)/64.f,speed));
+        motion.x|=layer(0)|layer(8)|layer(16);
+        contact[i]=motion;
+    }
 }
 
 static __global__ void refine(Forcing f,const unsigned* tiles,unsigned count,unsigned rate,uint2* contact) {
@@ -311,7 +339,7 @@ struct Band {
     }
 
     ShoreField update(const Settings& s,unsigned n,float4* data,const float4* guide,
-                      float4* out,uint2* contact,cudaStream_t stream) {
+                      float4* out,uint2* contact,cudaStream_t stream,const float* influence=nullptr) {
         const auto& a=s.shore;
         const float dx=a.width/(n-1),speed=a.current,loop=s.loopDuration*speed;
         auto frequency=[&](float length) {
@@ -337,7 +365,11 @@ struct Band {
         }
         f.refined=rate>0;
         auto* depth=contact?reinterpret_cast<float*>(contact+pixels+samples()):reinterpret_cast<float*>(out+pixels);
-        surface<<<(pixels+255)/256,256,0,stream>>>(f,guide+2*n,out,contact,depth);
+        if(influence && !a.lake)depth=nullptr;
+        if(influence)
+            surface<true><<<(pixels+255)/256,256,0,stream>>>(f,guide+2*n,out,contact,depth,influence);
+        else
+            surface<false><<<(pixels+255)/256,256,0,stream>>>(f,guide+2*n,out,contact,depth,nullptr);
         if(contact && samples())
             refine<<<(samples()+255)/256,256,0,stream>>>(f,tiles,count,rate,contact);
         const float lift=contact && a.foam>0.f?.036f*std::min(1.f,a.height):0.f;

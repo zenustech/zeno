@@ -49,7 +49,8 @@ __device__ bool contains(const Surface& s,float x,float z) {
 
 constexpr float rainStep=.0005f;
 __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact* contacts,unsigned n,bool rest,
-                      Rain before,Rain after,float current,const float4* riverBed) {
+                      Rain before,Rain after,float current,const float4* riverBed,const float4* river,
+                      const float* influence) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n)return;
     const auto target=probes[i];
@@ -108,27 +109,25 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
     d.slopes(wave.dx,wave.dz);
     const bool valid=best<=16.f*tol*tol && contains(s,x,z);
     float restY=s.center[1];
-    if(s.shore.river.banks && valid) {
+    if(river && valid) {
         // The query owns the entire solver atlas. Render banks retain only
         // the two rows of cross sections and never access these coordinates.
         const auto& g=s.shore;
         const unsigned m=g.size;
         const float u=(x-g.x)*g.scale,w=(z-g.z)*g.scale;
-        const unsigned j=unsigned(u),l=unsigned(w);
-        const auto* sections=g.river.banks+m;
-        const auto* p=sections+m+l*m+j;
-        const float f=u-j,b=w-l;
+        // An ocean extends beyond its river map. Perimeter cells have
+        // zero grade and flow, so clamping gives open-water probes zero.
+        const float cu=fminf(m-1.f,fmaxf(0.f,u)),cw=fminf(m-1.f,fmaxf(0.f,w));
+        const unsigned j=min(unsigned(cu),m-2),l=min(unsigned(cw),m-2);
+        const auto* p=river+2*m+l*m+j;
+        const float f=cu-j,b=cw-l;
         restY+=(1-b)*((1-f)*p[0].x+f*p[1].x)+b*((1-f)*p[m].x+f*p[m+1].x);
-        const float station=(1-b)*((1-f)*p[0].y+f*p[1].y)+b*((1-f)*p[m].y+f*p[m+1].y);
-        const float t=__saturatef(station/sections[m-1].y)*(m-1);
-        const unsigned k=min(unsigned(t),m-2);
-        const auto a=sections[k],c=sections[k+1];
-        const float dx=a.z+(t-k)*(c.z-a.z),dz=a.w+(t-k)*(c.w-a.w);
-        const float speed=current*rsqrtf(fmaxf(dx*dx+dz*dz,1.e-8f));
-        float vx=dx*speed,vz=dz*speed;
-        if(riverBed) {
-            const auto cell=shore::riverbank::at({riverBed,m},u,w);
-            vx=cell.y*current;vz=cell.z*current;
+        const auto cell=shore::riverbank::at({riverBed,m},cu,cw);
+        float vx=cell.y*current,vz=cell.z*current;
+        if(influence) {
+            const auto* a=influence+l*m+j;
+            const float weight=(1-b)*((1-f)*a[0]+f*a[1])+b*((1-f)*a[m]+f*a[m+1]);
+            vx*=weight;vz*=weight;
         }
         v.x+=vx;v.z+=vz;
         v.y+=vx*wave.dx+vz*wave.dz;
@@ -238,7 +237,7 @@ struct QueryField::Impl {
         check(cudaMemcpyAsync(input.data,probes,n*sizeof(Probe),cudaMemcpyHostToDevice,stream));
         query<<<(n+127)/128,128,0,stream>>>(surface,rates,input.data,output.data,n,rest,
                                            s.rainField(-rainStep),s.rainField(rainStep),s.shore.current,
-                                           s.shore.riverBlocks?swash.terrain:nullptr);
+                                           swash.riverBed,s.shore.file.empty()?nullptr:swash.river,swash.mix);
         check(cudaGetLastError());
         check(cudaMemcpyAsync(results,output.data,n*sizeof(Contact),cudaMemcpyDeviceToHost,stream));
         check(cudaStreamSynchronize(stream));

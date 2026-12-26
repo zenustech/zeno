@@ -24,14 +24,14 @@ struct SeaState {
 };
 struct ShoreSettings {
     std::string file;
-    bool lake=false;
+    bool lake=false,outlet=false;
     unsigned riverBlocks=0;
     float current=0,relief=0;
     bool bounded() const {return lake || riverBlocks;}
     std::array<float,2> center{0,0},direction{0,-1};
     float width=100, height=1, period=5, foam=1;
     bool operator==(const ShoreSettings& b) const {
-        return riverBlocks==b.riverBlocks && current==b.current && relief==b.relief &&
+        return riverBlocks==b.riverBlocks && outlet==b.outlet && current==b.current && relief==b.relief &&
                lake==b.lake && file==b.file && center==b.center && direction==b.direction &&
                width==b.width && height==b.height && period==b.period && foam==b.foam;
     }
@@ -208,7 +208,10 @@ struct Settings {
     float rainRate=0.f, rainDropSize=3.f;
     // Eight times the extent scale bounds the short-lived central rebound.
     float rainExtent() const { return rainRate>0.f?.0004f*rainDropSize:0.f; }
-    float extentScale() const { return rmsHeight()+wakeAmplitude()+rainExtent()+(shore.file.empty()?0.f:shore.height); }
+    float extentScale() const {
+        return rmsHeight()+wakeAmplitude()+rainExtent()+(shore.file.empty()?0.f:shore.height)+
+               (shore.outlet?.125f*shore.relief:0.f);
+    }
     zeno_water_device::Rain rainField(double offset=0.) const {
         auto r=weather.rainField(offset);
         if(r.density>0.f) {
@@ -281,10 +284,13 @@ Settings readSettings(const Json& json) {
         const auto& a=json.at("shore");
         auto& b=s.shore;
         b.lake=a.value("lake",false);
+        b.outlet=a.value("outlet",false);
         b.riverBlocks=a.value("riverBlocks",0u);
-        if(b.riverBlocks) {
+        if(b.outlet && (b.riverBlocks || b.lake==s.infinite || s.planetRadius>0.f))
+            throw std::runtime_error("Invalid WaterRiver outlet surface");
+        if(b.riverBlocks || b.outlet) {
             b.current=a.at("current");b.relief=a.at("relief");
-            if(b.lake || b.riverBlocks>1024 || (b.riverBlocks&(b.riverBlocks-1)) ||
+            if((b.lake && b.riverBlocks) || b.riverBlocks>1024 || (b.riverBlocks&(b.riverBlocks-1)) ||
                !(b.current>=0 && b.current<=100 && b.relief>=0 && b.relief<=100000))
                 throw std::runtime_error("Invalid WaterRiver guide or current");
         }
@@ -297,7 +303,7 @@ Settings readSettings(const Json& json) {
            !std::isfinite(b.center[0]) || !std::isfinite(b.center[1]) ||
            (b.bounded() && (s.infinite || s.ellipse || s.size[0]!=b.width || s.size[1]!=b.width ||
                        s.center[0]!=b.center[0] || s.center[2]!=b.center[1])) ||
-           !(b.width>=1 && b.width<=100000 && (b.height>0 || (b.bounded() && b.height==0)) && b.height<=50 &&
+           !(b.width>=1 && b.width<=100000 && (b.height>0 || ((b.bounded() || b.outlet) && b.height==0)) && b.height<=50 &&
              b.period>=1 && b.period<=60 && b.foam>=0 && b.foam<=2))
             throw std::runtime_error("Invalid WaterShore bathymetry, direction or breaker settings");
         b.direction[0]/=length;b.direction[1]/=length;

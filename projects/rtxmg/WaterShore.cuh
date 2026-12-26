@@ -38,13 +38,15 @@ struct Map {
     ShoreSettings key;
     std::vector<Patch> roots;
     std::vector<float4> river;
+    std::vector<float4> inlet;
+    std::vector<float> mix;
     float across=0,along=0;
     float period=0;
     unsigned size=0;
     bool matches(const Settings& s) const {
         const auto& a=s.shore;
         return size && period==wavePeriod(s) && key.file==a.file && key.lake==a.lake &&
-               key.riverBlocks==a.riverBlocks && key.width==a.width &&
+               key.riverBlocks==a.riverBlocks && key.outlet==a.outlet && key.width==a.width &&
                key.direction==a.direction && key.height==a.height;
     }
     std::vector<float4> load(const Settings& s) {
@@ -53,9 +55,10 @@ struct Map {
         std::string tag;
         unsigned n=0,m=0;
         float scale=0;
-        if(!(in>>tag>>n>>m>>scale) || tag!=(a.riverBlocks?"ZRiver1":"Pf") || n!=m || n<16 || n>2048 ||
+        const bool channel=a.riverBlocks || a.outlet;
+        if(!(in>>tag>>n>>m>>scale) || tag!=(channel?"ZRiver1":"Pf") || n!=m || n<16 || n>2048 ||
            !(scale<0 && std::isfinite(scale)))
-            throw std::runtime_error(a.riverBlocks?"Invalid WaterRiver map: "+a.file:
+            throw std::runtime_error(channel?"Invalid WaterRiver map: "+a.file:
                                      "WaterShore needs a 16..2048 square little-endian grayscale PFM: "+a.file);
         in.ignore(128,'\n');
         const unsigned count=n*n;
@@ -64,12 +67,16 @@ struct Map {
             throw std::runtime_error("Truncated WaterShore map: "+a.file);
         roots.clear();
         river.clear();
-        if(a.riverBlocks) {
+        inlet.clear();
+        mix.clear();
+        if(channel) {
             if(n>1025 || n<=a.riverBlocks || ((n-1)&(n-2)))
                 throw std::runtime_error("Invalid WaterRiver dimensions");
             river.resize(2*n+count);
             if(!in.read(reinterpret_cast<char*>(river.data()),river.size()*sizeof(float4)))
                 throw std::runtime_error("Truncated WaterRiver map: "+a.file);
+        }
+        if(a.riverBlocks) {
             across=along=0.f;
             for(unsigned i=0;i<n;++i) {
                 const auto b=river[i];
@@ -105,7 +112,7 @@ struct Map {
         for(unsigned z=0;z<n;++z)for(unsigned x=0;x<n;++x) {
             const unsigned k=z*n+x;
             const float h=-scale*depth[k];
-            const bool excluded=a.bounded() && h==lake::ExcludedDepth;
+            const bool excluded=(a.bounded() || a.outlet) && h==lake::ExcludedDepth;
             depth[k]=h;
             if(!excluded && !(std::abs(h)<1.e6f))throw std::runtime_error("Invalid WaterShore depth");
             // An enclosed lake feeds waves from its interior.
@@ -117,6 +124,34 @@ struct Map {
             cost[k]=h<-.65f*a.height || c==0.f?farTime:step/c;
             const float t=excluded?0.f:std::min(1.f,20.f*float(std::min({x,z,n-1-x,n-1-z}))/(n-1));
             cells[k]=make_float4(h,source && h>0.f?arrival(x,z):farTime,1.f,t*t*(3.f-2.f*t));
+        }
+        if(a.outlet) {
+            // The receiver and the channel share a grid. Keep their forcing
+            // separate until publication, but select geometry on their union.
+            inlet.resize(count);
+            mix.resize(count);
+            const auto end=river[n-1];
+            const float length=river[2*n-1].y;
+            const float span=std::max(4.f*step,std::min(.55f*length,std::hypot(end.z-end.x,end.w-end.y)));
+            const auto smooth=[](float x) {
+                x=std::clamp(x,0.f,1.f);
+                return x*x*(3.f-2.f*x);
+            };
+            for(unsigned i=0;i<count;++i) {
+                auto& q=river[2*n+i];
+                const float h=depth[i];
+                const float edge=q.w;
+                const float channelDepth=std::min(h+q.x,edge);
+                inlet[i]=make_float4(channelDepth,0.f,0.f,0.f);
+                // Release the current over the final section, only where
+                // the receiving surface actually covers the channel bed.
+                const float open=smooth(h/std::max(.12f,2.f*step));
+                const float along=smooth((length-q.y)/span);
+                const float across=smooth(edge/(.24f*span));
+                mix[i]=smooth(edge/(2.f*step))*(1.f-open*(1.f-along*across));
+                q.x*=mix[i];
+                depth[i]=std::max(h,std::min(h+q.x,edge));
+            }
         }
         if(a.lake)lake::cut(depth,n,a.height,[this](unsigned x,unsigned z,unsigned level) {
             roots.push_back({x,z,level,0,0});

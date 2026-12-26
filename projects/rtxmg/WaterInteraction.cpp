@@ -430,10 +430,15 @@ struct WaterRiver : INode {
         if(!s.shore.file.empty() || !s.wakes.empty() || s.planetRadius>0)
             throw std::runtime_error("Use WaterRiver on a planar MakeWaterSurface before adding interactions");
         const bool pairs=get_input2<std::string>("guideType")=="BankPairs";
+        const auto end=get_input2<std::string>("outlet");
+        using water::river::Outlet;
+        const auto outlet=end=="Lake"?Outlet::Lake:end=="Ocean"?Outlet::Ocean:Outlet::None;
+        if(outlet!=Outlet::None && !terrain)
+            throw std::runtime_error("WaterRiver needs terrain for a lake or ocean outlet");
         const float full=get_input2<float>("width");
         const int cells=get_input2<int>("resolution");
         ChannelKey stamp;
-        stamp.hash(pairs);stamp.hash(cells);stamp.append(path->verts);
+        stamp.hash(pairs);stamp.hash(cells);stamp.hash(outlet);stamp.append(path->verts);
         const auto* widths=!pairs && path->verts.has_attr("width")?&path->verts.attr<float>("width"):nullptr;
         if(widths)stamp.append(*widths);else if(!pairs)stamp.hash(full);
         if(terrain)stamp.geometry(*terrain);
@@ -452,20 +457,28 @@ struct WaterRiver : INode {
                 stations.push_back({{mid[0],mid[1],mid[2]},2.f*std::hypot(half[0],half[2]),{half[0],half[2]}});
             }
             const BankTerrain bank(terrain);
-            auto g=water::river::bake(stations,pairs,cells,bank.points,bank.faces);
+            auto g=water::river::bake(stations,pairs,cells,bank.points,bank.faces,outlet);
             file=water::lake::publish(g.bed,g.channels);
             x=g.bed.x;y=g.level;z=g.bed.z;width=g.bed.width;relief=g.relief;blocks=g.blocks;
             previous=stamp.key;
         }
-        if(s.maxClusters<blocks)throw std::runtime_error("Increase maxClusters for this WaterRiver guide");
+        if(outlet==Outlet::None && s.maxClusters<blocks)
+            throw std::runtime_error("Increase maxClusters for this WaterRiver guide");
         float height=get_input2<float>("shoreHeight");
         if(height==-1.f)height=std::min(50.f,2.f*s.rmsHeight());
         json["center"]={x,y,z};json["size"]={width,width};
-        json["ellipse"]=0;json["infinite"]=false;json["boundaryWidth"]=0.f;
-        json["shore"]={{"file",file},{"riverBlocks",blocks},{"width",width},{"center",{x,z}},
+        json["ellipse"]=0;json["infinite"]=outlet==Outlet::Ocean;json["boundaryWidth"]=0.f;
+        const auto wind=outlet!=Outlet::None && std::hypot(s.wind[0],s.wind[1])>0.f ?
+                        s.wind:std::array<float,2>{1,0};
+        json["shore"]={{"file",file},{"width",width},{"center",{x,z}},
                        {"relief",relief},{"current",get_input2<float>("currentSpeed")},
-                       {"direction",{1.f,0.f}},{"period",get_input2<float>("shorePeriod")},
+                       {"direction",wind},{"period",get_input2<float>("shorePeriod")},
                        {"height",height},{"foam",get_input2<float>("foam")}};
+        if(outlet==Outlet::None)json["shore"]["riverBlocks"]=blocks;
+        else {
+            json["shore"]["outlet"]=true;
+            json["shore"]["lake"]=outlet==Outlet::Lake;
+        }
         water::readSettings(json);
         auto out=std::make_shared<PrimitiveObject>(*surface);
         out->userData().set2("waterSettings",json.dump());
@@ -477,11 +490,12 @@ ZENDEFNODE(WaterRiver,{
      {"prim","guide","","Ordered local vertices from upstream to downstream. Y is water elevation."},
      {"prim","terrain","","Optional +Y terrain for depth and shore foam. Add it to the scene separately."},
      {"enum Centerline BankPairs","guideType","Centerline","One point per station or consecutive left/right pairs. Pairs use their mean elevation."},
+     {"enum None Lake Ocean","outlet","None","Extend into a lake or open ocean on the same terrain. End the guide in open water at the receiving water level. The last channel width sets the mixing length."},
      {"float","width","6","Full channel width in metres. A float width vertex attribute overrides this on centerlines."},
      {"float","currentSpeed","1.5","Reference downstream speed in m/s. Depth, channel width and obstacles change the local flow. Zero disables the current."},
      {"int","resolution","256","Channel samples and depth cells. Power of two from 32 to 1024."},
      {"float","shoreHeight","-1","Bank and rapid disturbance height in metres. -1 follows the spectrum, 0 disables surges and river foam."},
-     {"float","shorePeriod","3","Lifetime of a drifting river foam pattern in seconds, from 1 to 60."},
+     {"float","shorePeriod","3","Shore wave period in seconds at the outlet, from 1 to 60."},
      {"float","foam","1","Foam on banks, around obstacles and in rapids, from 0 to 2."}},
     {{"prim","surface","","Connect to water interactions or BindMaterial."}},{},{"water"}});
 
@@ -491,7 +505,7 @@ struct WaterShore : INode {
         auto json=descriptor(water);
         if(json.contains("shore") && json.at("shore").value("lake",false))
             throw std::runtime_error("WaterLake already supplies bathymetry. Set shoreline waves on WaterLake.");
-        if(json.contains("shore") && json.at("shore").contains("riverBlocks"))
+        if(json.contains("shore") && (json.at("shore").contains("riverBlocks") || json.at("shore").value("outlet",false)))
             throw std::runtime_error("Set shoreline waves on WaterRiver.");
         auto c=get_input2<vec2f>("center"),d=get_input2<vec2f>("direction");
         json["shore"]={{"file",get_input2<std::string>("bathymetry")},{"width",get_input2<float>("width")},

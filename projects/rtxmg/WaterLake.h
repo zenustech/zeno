@@ -142,7 +142,8 @@ void raster(const Basin& b,const std::vector<Point>& vertices,const std::vector<
 // the waterline. Resolve connectivity on the mesh before sampling depth:
 // even a dam narrower than one map cell must separate its two basins.
 inline Basin extract(const std::vector<Point>& vertices,const std::vector<Face>& faces,
-                     float level,float seedX,float seedZ,unsigned cells) {
+                     float level,float seedX,float seedZ,unsigned cells,
+                     const std::array<float,4>* channel=nullptr,bool ocean=false) {
     if(cells<32 || cells>1024 || (cells&(cells-1)))
         throw std::runtime_error("WaterLake resolution must be a power of two from 32 through 1024");
     if(!std::isfinite(level) || !std::isfinite(seedX) || !std::isfinite(seedZ))
@@ -196,8 +197,14 @@ inline Basin extract(const std::vector<Point>& vertices,const std::vector<Face>&
         }
     }
     Basin b;
+    if(channel) {
+        extend((*channel)[0],(*channel)[1]);
+        extend((*channel)[2],(*channel)[3]);
+    }
     b.x=.5f*(x0+x1);b.z=.5f*(z0+z1);b.size=cells+1;
     b.width=std::max(1.f,std::max(x1-x0,z1-z0)*cells/(cells-8));
+    // Keep the entire outlet inside the unfaded part of the coastal map.
+    if(ocean)b.width*=1.16f;
     if(!(b.width<=100000.f))throw std::runtime_error("WaterLake exceeds the shoreline map range");
     b.depth.assign(b.size*b.size,std::numeric_limits<float>::infinity());
     std::vector<bool> inside(b.depth.size());
@@ -210,6 +217,7 @@ inline Basin extract(const std::vector<Point>& vertices,const std::vector<Face>&
     unsigned wet=0;
     for(unsigned k=0;k<b.depth.size();++k)if(inside[k]) {
         ++wet;
+        if(ocean)continue;
         if(k%b.size==0 || k%b.size==cells || k<b.size || k>=cells*b.size ||
            !std::isfinite(b.depth[k-1]) || !std::isfinite(b.depth[k+1]) ||
            !std::isfinite(b.depth[k-b.size]) || !std::isfinite(b.depth[k+b.size]))
@@ -218,7 +226,8 @@ inline Basin extract(const std::vector<Point>& vertices,const std::vector<Face>&
     if(!wet)throw std::runtime_error("WaterLake basin is too narrow. Increase resolution");
     for(unsigned k=0;k<b.depth.size();++k) {
         auto& d=b.depth[k];
-        if(!std::isfinite(d) || (d>0.f && !inside[k]))d=ExcludedDepth;
+        if(ocean && !std::isfinite(d))d=100.f;
+        else if(!std::isfinite(d) || (d>0.f && !inside[k]))d=ExcludedDepth;
     }
     return b;
 }

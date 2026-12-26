@@ -288,6 +288,8 @@ struct Swash {
     float2* initialFlow=nullptr;
     float4* terrain=nullptr;
     float4* river=nullptr;
+    float4* riverBed=nullptr;
+    float* mix=nullptr;
     riverbank::Band bank;
     const Patch* roots=nullptr;
     int frequency=0;
@@ -299,7 +301,7 @@ struct Swash {
     }
     template<class Allocate>
     void prepare(const Settings& s,Allocate reserve,cudaStream_t stream,bool render=true) {
-        const bool carryFoam=render && s.shore.riverBlocks && s.shore.height>0.f &&
+        const bool carryFoam=render && (s.shore.riverBlocks || s.shore.outlet) && s.shore.height>0.f &&
                              s.shore.foam>0.f && s.shore.current>0.f;
         if(map.matches(s) && (!carryFoam || bank.transport.buffers[0]))return;
         auto data=map.load(s);
@@ -309,9 +311,10 @@ struct Swash {
         std::vector<unsigned> tiles;
         std::vector<riverbank::Response> response;
         bank={};
-        if(a.riverBlocks) {
-            response=riverbank::currentField(data,map.river.data(),n,dx,a.height);
-            bank.prepare(data,response,n,a.height,tiles);
+        if(a.riverBlocks || a.outlet) {
+            auto& bed=a.outlet?map.inlet:data;
+            response=riverbank::currentField(bed,map.river.data(),n,dx,a.height);
+            if(!a.outlet)bank.prepare(data,response,n,a.height,tiles);
         }
         std::vector<int> lookup(a.riverBlocks?0:data.size(),-1);
         std::vector<Cell> cells;
@@ -329,7 +332,8 @@ struct Swash {
         // Two ushort4 histories share the solver workspace. Neither the
         // published render banks nor the buoyancy query carry this state.
         const size_t history=carryFoam?data.size():0;
-        const size_t fieldSize=data.size()+map.river.size()+(tiles.size()+response.size()+3)/4+history;
+        const size_t fieldSize=data.size()+map.river.size()+map.inlet.size()+
+                               (tiles.size()+response.size()+3)/4+(map.mix.size()+3)/4+history;
         const size_t bytes=fieldSize*sizeof(float4)+cells.size()*(sizeof(Cell)+3*sizeof(Sheet)+3*sizeof(float2));
         map.size=0;
         const size_t rootBytes=map.roots.size()*sizeof(Patch);
@@ -338,13 +342,23 @@ struct Swash {
         roots=rootBytes?start:nullptr;
         if(rootBytes)check(cudaMemcpyAsync(start,map.roots.data(),rootBytes,cudaMemcpyHostToDevice,stream));
         river=map.river.empty()?nullptr:terrain+data.size();
+        riverBed=a.riverBlocks?terrain:nullptr;
+        mix=nullptr;
         if(river)check(cudaMemcpyAsync(river,map.river.data(),map.river.size()*sizeof(float4),cudaMemcpyHostToDevice,stream));
         if(river) {
             if(history) {
                 bank.transport.buffers[0]=reinterpret_cast<ushort4*>(terrain+fieldSize-history);
                 bank.transport.buffers[1]=bank.transport.buffers[0]+history;
             }
-            bank.response=reinterpret_cast<riverbank::Response*>(river+map.river.size());
+            auto* extra=river+map.river.size();
+            if(a.outlet) {
+                riverBed=extra;
+                check(cudaMemcpyAsync(riverBed,map.inlet.data(),map.inlet.size()*sizeof(float4),cudaMemcpyHostToDevice,stream));
+                mix=reinterpret_cast<float*>(extra+map.inlet.size());
+                check(cudaMemcpyAsync(mix,map.mix.data(),map.mix.size()*sizeof(float),cudaMemcpyHostToDevice,stream));
+                extra+=map.inlet.size()+(map.mix.size()+3)/4;
+            }
+            bank.response=reinterpret_cast<riverbank::Response*>(extra);
             check(cudaMemcpyAsync(bank.response,response.data(),response.size()*sizeof(response[0]),cudaMemcpyHostToDevice,stream));
             if(!tiles.empty()) {
                 bank.tiles=reinterpret_cast<unsigned*>(bank.response+response.size());
@@ -361,6 +375,8 @@ struct Swash {
         if(!cells.empty())check(cudaMemcpyAsync(band,cells.data(),cells.size()*sizeof(Cell),cudaMemcpyHostToDevice,stream));
         check(cudaStreamSynchronize(stream));
         std::vector<float4>().swap(map.river);
+        std::vector<float4>().swap(map.inlet);
+        std::vector<float>().swap(map.mix);
         map.uploaded(s,n);
         // Fine local maps need shorter steps to keep the physical wave
         // speed before the stability clamp in transport takes effect.
@@ -378,7 +394,7 @@ struct Swash {
         }
     }
     ShoreField update(const Settings& s,float4* out,uint2* contact,cudaStream_t stream) {
-        if(river) {
+        if(s.shore.riverBlocks) {
             auto field=bank.update(s,map.size,terrain,river,out,contact,stream);
             check(cudaGetLastError());
             return field;
@@ -389,6 +405,10 @@ struct Swash {
             field.film=filmAt(s,cycle,s.seed+0x6a09e667u);
         }
         if(state.count)updateSheet(s,out,contact,stream);
+        if(mix) {
+            bank.update(s,map.size,riverBed,river,out,contact,stream,mix);
+            check(cudaGetLastError());
+        }
         return field;
     }
     void updateSheet(const Settings& s,float4* out,uint2* contact,cudaStream_t stream) {
