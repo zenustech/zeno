@@ -14,6 +14,23 @@ inline float wavePeriod(const Settings& s) {
     return s.loopDuration>0.f?s.loopDuration/std::max(1.f,std::round(s.loopDuration/s.shore.period)):s.shore.period;
 }
 
+// Reseed a parcel only while invisible. Loop with the animation, never
+// with the much shorter distortion cycle or the swash period.
+inline zeno_water_device::FoamParcels filmAt(const Settings& s,float& duration,unsigned salt) {
+    const int cycles=s.loopDuration>0.f?std::max(1,int(std::round(s.loopDuration/duration))):0;
+    const double period=cycles?double(s.loopDuration)/cycles:duration;
+    duration=float(period);
+    const double t=(!s.shore.riverBlocks || s.shore.current>0.f)?s.time/period:0.;
+    auto offset=[&](int64_t i,unsigned stream) {
+        if(cycles)i=(i%cycles+cycles)%cycles;
+        unsigned h=unsigned(i)*0x9e3779b1u+salt+stream;
+        h=(h^(h>>16))*0x7feb352du;h=(h^(h>>15))*0x846ca68bu;h^=h>>16;
+        return make_float2((int(h&65535u)-32768)/2048.f,(int(h>>16)-32768)/2048.f);
+    };
+    return {offset(int64_t(std::floor(t)),0),offset(int64_t(std::floor(t+.5)),0x85ebca77u),
+            float(t-std::floor(t))};
+}
+
 // Each texel holds signed depth, first arrival (seconds), transmitted wave
 // amplitude and edge blend. Solve the eikonal equation only when the depth
 // map or offshore wave train changes, never as a function of camera or time.

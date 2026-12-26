@@ -3,7 +3,7 @@
 
 namespace zeno::water::shore::riverbank {
 
-using zeno_water_device::RiverFilm;
+using zeno_water_device::FoamParcels;
 
 struct FoamState {
     const ushort4 *older,*newer;
@@ -22,7 +22,7 @@ struct Forcing {
     float amplitude;
     const Response* response;
     FoamState state;
-    RiverFilm parcels;
+    FoamParcels parcels;
     float cycle,drift;
     bool refined;
 };
@@ -144,23 +144,6 @@ __device__ inline float2 history(const Forcing& f,float x,float z,float4 p) {
     const auto a=upstream(f.state.older,f.n,x,z),b=upstream(f.state.newer,f.n,x,z);
     const auto w=f.state.weights;
     return make_float2(w.x*a.x+w.y*a.z+w.z*b.x+w.w*b.z,w.x*a.y+w.y*a.w+w.z*b.y+w.w*b.w);
-}
-
-// Reseed a parcel only while invisible. Loop with the animation, never
-// with the much shorter distortion cycle or the swash period.
-inline RiverFilm filmAt(const Settings& s,float& duration,unsigned salt) {
-    const int cycles=s.loopDuration>0.f?std::max(1,int(std::round(s.loopDuration/duration))):0;
-    const double period=cycles?double(s.loopDuration)/cycles:duration;
-    duration=float(period);
-    const double t=s.shore.current>0.f?s.time/period:0.;
-    auto offset=[&](int64_t i,unsigned stream) {
-        if(cycles)i=(i%cycles+cycles)%cycles;
-        unsigned h=unsigned(i)*0x9e3779b1u+salt+stream;
-        h=(h^(h>>16))*0x7feb352du;h=(h^(h>>15))*0x846ca68bu;h^=h>>16;
-        return make_float2((int(h&65535u)-32768)/2048.f,(int(h>>16)-32768)/2048.f);
-    };
-    return {offset(int64_t(std::floor(t)),0),offset(int64_t(std::floor(t+.5)),0x85ebca77u),
-            float(t-std::floor(t))};
 }
 
 // Abrupt shear at the stem of a rock would stretch one bubble across
@@ -342,7 +325,7 @@ struct Band {
                   std::min(.65f*s.rmsHeight(),.006f*speed*speed),response};
         const unsigned pixels=n*n;
         entrain<<<(pixels+255)/256,256,0,stream>>>(data,response,pixels,speed);
-        RiverFilm film{};
+        FoamParcels film{};
         if(contact && a.height>0.f && f.strength>0.f) {
             if(speed>0.f && transport.buffers[0])
                 f.state=transport.advance(s,f,guide+2*n,stream);

@@ -65,7 +65,7 @@ __device__ __forceinline__ float3 riverPosition(const RiverGuide& g,float u,floa
 #endif
 // Coordinates of two overlapping material parcels. The inactive parcel
 // can be reseeded without moving any visible bubbles.
-struct RiverFilm {
+struct FoamParcels {
     float2 a,b;
     float phase;
 };
@@ -86,7 +86,7 @@ struct ShoreField {
     // points to a (bankRate+1)^2 block of coverage:16, turbulence:8,
     // freshness:8 and X/Z drift. Zero offset marks open water.
     unsigned bankRate;
-    RiverFilm film;
+    FoamParcels film;
 };
 constexpr int FlowSize=512;
 constexpr int FilmScale=4,FilmSize=FlowSize*FilmScale;

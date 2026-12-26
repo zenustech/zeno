@@ -384,6 +384,10 @@ struct Swash {
             return field;
         }
         auto field=evaluate(s,map,terrain,out,stream,contact);
+        if(contact) {
+            float cycle=std::clamp(2.2f*s.foamLifetime,.98f,2.6f);
+            field.film=filmAt(s,cycle,s.seed+0x6a09e667u);
+        }
         if(state.count)updateSheet(s,out,contact,stream);
         return field;
     }

@@ -354,9 +354,10 @@ __device__ __forceinline__ float2 crestSlip(const Surface& s,const Horizontal& d
     const float scale=.42f*rsqrtf(1.f+2.25f*s.amplitude*s.amplitude);
     return make_float2(scale*d.x,scale*d.z);
 }
-// The river field supplies two different time scales: the age of the
-// froth and advection of individual bubbles. No stationary texture layer.
-__device__ __forceinline__ float riverDetail(const Surface& s,float amount,float x,float z,float variance,
+// Decouple the age of the froth from the motion of individual bubbles.
+// Shoreline caps have finer pores and less contrast than river rapids.
+template<bool River>
+__device__ __forceinline__ float shoreDetail(const Surface& s,float amount,float x,float z,float variance,
                                             float fresh,float turbulence,float2 drift,float2* slope) {
     if(!(amount>0.f) || !s.foamTexture || variance>=.012f)return amount;
     const auto film=s.shore.film;
@@ -364,8 +365,9 @@ __device__ __forceinline__ float riverDetail(const Surface& s,float amount,float
     const float w=fabsf(2.f*phase-1.f),weight=w*w*(3.f-2.f*w);
     const float x0=x+film.a.x-drift.x*(phase-.5f),z0=z+film.a.y-drift.y*(phase-.5f);
     const float x1=x+film.b.x-drift.x*other,z1=z+film.b.y-drift.y*other;
-    const float u=.66f*x0,v=.66f*z0;
-    const float U=.508f*x1+.459f*z1,V=.508f*z1-.459f*x1;
+    constexpr float scale=River?.66f:.766f,cs=River?.508f:.57f,sn=River?.459f:.513f;
+    const float u=scale*x0,v=scale*z0;
+    const float U=cs*x1+sn*z1,V=cs*z1-sn*x1;
     // Integrate the finest moving features over a short exposure. Keep
     // centimetre-scale bubbles visible when the camera approaches a rapid.
     const float blur=fminf(.000014f,.0000045f*(drift.x*drift.x+drift.y*drift.y));
@@ -380,9 +382,10 @@ __device__ __forceinline__ float riverDetail(const Surface& s,float amount,float
     const float grains=contrast*((1.f-weight)*a.y+weight*b.y-.65f);
     const float cap=fminf(1.f,fresh+.14f*turbulence);
     const float lace=(1.f-cap)*fminf(1.f,5.f*amount);
-    const float detail=(.39f+.74f*lace)*net+(1.06f-.17f*cap)*grains;
+    const float detail=River ? (.39f+.74f*lace)*net+(1.06f-.17f*cap)*grains :
+        ((.38f+.69f*lace)*net+(.76f-.23f*cap)*grains)*(1.f-.35f*(amount*cap));
     const float signal=amount+fminf(2.6f*amount,1.43f-.68f*amount)*
-                       (detail+.24f*cap*(1.f-amount));
+                       (detail+(River?.24f:.35f)*cap*(1.f-amount));
     if(slope) {
         const float k=(.37f+.29f*turbulence)*fade;
         const float dx=b.z-.5f,dz=b.w-.5f;
@@ -878,7 +881,7 @@ __device__ __forceinline__ void addShore(const ShoreField& grid,float x,float z,
                 if(wash>0.f) {
                     const float area=guide?guide->pixelVariance:0.f;
                     float2 relief{};
-                    wash=riverDetail(*surface,wash,x-grid.x,z-grid.z,area,fresh,turbulence,
+                    wash=shoreDetail<true>(*surface,wash,x-grid.x,z-grid.z,area,fresh,turbulence,
                                      drift,guide?&relief:nullptr);
                     if(guide) {
                         guide->foamSlope.x=wash*relief.x+(1.f-wash)*gain*guide->foamSlope.x;
@@ -903,19 +906,16 @@ __device__ __forceinline__ void addShore(const ShoreField& grid,float x,float z,
             const float travel=speed*(1.f/24.f);
             const float area=guide?guide->pixelVariance:0.f;
             float2 relief{};
-            const float fresh=fminf(1.f,travel*24.f+.46f*wash+.54f*aux);
-            // Never interpolate the two layers' coordinates by freshness.
-            // A change in crest speed would then move the old film in one
-            // frame. Transport its fine pattern much slower than the front.
-            constexpr float drift=.043f;
+            // Cumulative offsets can reverse as the run-up drains, so don't
+            // multiply them by a second, sawtooth time coordinate.
+            const float fresh=__saturatef(.62f*speed+.76f*aux+.17f*wash);
+            const float turbulence=__saturatef(.54f*speed+.67f*aux);
+            constexpr float drift=.19f;
             const float U=x-grid.x+drift*(X-x+grid.x),V=z-grid.z+drift*(Z-z+grid.z);
-            // A subpixel shift at the moving contact line crosses several
-            // bubble rims. Widen the footprint there, capping the extra
-            // variance so distant strands keep their contrast. Keep this
-            // independent of the camera speed and of the frame rate.
-            const float blur=travel*drift*.4f;
-            const float filteredArea=area+fminf(5.25f*area,1.e-6f)+blur*blur;
-            wash=foamDetail(*surface,wash,U,V,filteredArea,fresh,guide?&relief:nullptr);
+            const float blur=travel*drift*.30f;
+            const float filteredArea=area+fminf(5.25f*area,1.e-6f)+fminf(blur*blur,.000015f);
+            wash=shoreDetail<false>(*surface,wash,U,V,filteredArea,fresh,turbulence,
+                             float2{},guide?&relief:nullptr);
             if(guide) {
                 guide->foamSlope.x=wash*relief.x+(1.f-wash)*gain*guide->foamSlope.x;
                 guide->foamSlope.y=wash*relief.y+(1.f-wash)*gain*guide->foamSlope.y;
@@ -1054,7 +1054,18 @@ __device__ __forceinline__ void addInteraction(const Surface& s,float x,float z,
             const float fade=fminf(1.f,1.5f-125.f*area);
             float2 relief{};
             const float fresh=guide?guide->crest:*foam;
-            *foam=foamDetail(s,*foam,x,z,area,fresh,guide?&relief:nullptr,isOcean(s)?d:nullptr);
+            if(!hasShore(s) || s.shore.river.banks)
+                *foam=foamDetail(s,*foam,x,z,area,fresh,guide?&relief:nullptr,isOcean(s)?d:nullptr);
+            else {
+                // Surface coordinates already follow the FFT displacement. Use a small
+                // additional orbital slip without changing the geometry.
+                const float2 slip=d?crestSlip(s,*d):float2{};
+                const float age=__saturatef(fresh/fmaxf(.2f,*foam));
+                const float turbulence=d?__saturatef(-d->xx-d->zz):fresh;
+                const float blur=fminf(.000025f,.000015f*age*age*s.choppiness*s.choppiness);
+                *foam=shoreDetail<false>(s,*foam,x-.36f*slip.x,z-.36f*slip.y,area+blur,age,turbulence,
+                                  float2{},guide?&relief:nullptr);
+            }
             if(guide)guide->foamSlope=make_float2(fade*(*foam)*relief.x,fade*(*foam)*relief.y);
         }
     }
