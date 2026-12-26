@@ -1301,6 +1301,7 @@ extern "C" __global__ void __closesthit__radiance()
     mats.roughness = clamp(mats.roughness, 0.00f,1.0f);
 
     bool oceanInterface = false;
+    bool sphericalOcean = false;
     if constexpr (structuredGeometry::water) {
         // GGX has an unbounded slope variance. Match the 99th percentile
         // of squared slope instead to limit glints in the heavy tail.
@@ -1343,6 +1344,7 @@ extern "C" __global__ void __closesthit__radiance()
             mats.clearcoat == 0.f && dot(ray_dir, prd->geometryNormal) < 0.f) {
             const auto* surface = waterGeometry::surface();
             oceanInterface = surface && surface->ocean.width > 0.f;
+            sphericalOcean = surface && surface->ocean.radius > 0.f;
         }
     }
 
@@ -1846,6 +1848,14 @@ extern "C" __global__ void __closesthit__radiance()
                         prd->isSS = false;
                         prd->scatterDistance = mats.scatterDistance;
                         prd->maxDistance = mats.scatterStep ? DisneyBSDF::SampleDistance(prd->seed, prd->scatterDistance) : 1e16f;
+                        // A closed ocean has a second surface thousands of kilometres
+                        // away. For pure absorption exp(-104) rounds to zero even
+                        // with float subnormals. Keep the full range for clear channels.
+                        if (sphericalOcean && !mats.scatterStep) {
+                            const float least = fminf(extinction.x, fminf(extinction.y, extinction.z));
+                            if (least > 0.f)
+                                prd->maxDistance = fminf(prd->maxDistance, 105.f / least);
+                        }
                     } else {
                         prd->sssAttenBegin = prd->attenuation;
                         prd->sssDirBegin = -ray_dir;

@@ -988,6 +988,31 @@ __device__ __forceinline__ void addInteraction(const Surface& s,float x,float z,
 #endif
     if(bubbles)*bubbles=(foam?1.f-*foam:1.f)*air;
 }
+// Rotate the tangent plane onto the sphere without changing azimuth at
+// the authored origin. Use a stable equivalent on the lower hemisphere
+// to avoid cancellation near the antipode.
+__device__ __forceinline__ float3 planetFrame(float3 n,float3 v) {
+    const float dot=n.x*v.x+n.z*v.z;
+    const float h2=n.x*n.x+n.z*n.z;
+    if(n.y<0.f && h2==0.f)return make_float3(v.x,-v.y,-v.z);
+    const float r=v.y-(n.y<0.f?dot*(1.f-n.y)/h2:dot/(1.f+n.y));
+    return make_float3(v.x+n.x*r,n.y*v.y-dot,v.z+n.z*r);
+}
+// Vertical probes and weather use the upper intersection in the authored
+// XZ plane. Rendering supplies the full radial direction from the patch.
+__device__ __forceinline__ float3 planetUpAt(const Surface& s,float x,float z) {
+    const float u=(x-s.center[0])/s.ocean.radius,v=(z-s.center[2])/s.ocean.radius;
+    return make_float3(u,sqrtf(fmaxf(0.f,1.f-u*u-v*v)),v);
+}
+__device__ __forceinline__ bool planetContains(const Surface& s,float x,float z) {
+    const float u=x-s.center[0],v=z-s.center[2];
+    return u*u+v*v<=s.ocean.radius*s.ocean.radius;
+}
+__device__ __forceinline__ float3 radial(const Surface& s,float3 local) {
+    const float x=local.x-s.center[0],y=local.y-s.center[1]+s.ocean.radius,z=local.z-s.center[2];
+    const float inv=rsqrtf(x*x+y*y+z*z);
+    return make_float3(x*inv,y*inv,z*inv);
+}
 __device__ __forceinline__ float3 displaced(const Surface& s,float x,float z) {
     float fade=1.f;
     if(isOcean(s)) {
@@ -1002,6 +1027,14 @@ __device__ __forceinline__ float3 displaced(const Surface& s,float x,float z) {
     addInteraction(s,x,z,wave,&d);
     return make_float3(x+d.x*fade,s.center[1]+wave.height*fade,z+d.z*fade);
 }
+__device__ __forceinline__ float3 surfacePoint(const Surface& s,float2 uv,float3 up) {
+    auto point=displaced(s,uv.x,uv.y);
+    if(s.ocean.radius>0.f) {
+        const auto delta=planetFrame(up,make_float3(point.x-uv.x,point.y-s.center[1],point.z-uv.y));
+        point=make_float3(uv.x+delta.x,s.center[1]+planetRise(s.ocean.radius,up)+delta.y,uv.y+delta.z);
+    }
+    return point;
+}
 __device__ __forceinline__ float2 domain(const Patch& p,unsigned int i,unsigned int j,bool ocean=false) {
     // A balanced neighbor is at most twice as coarse. Collapsing alternate
     // boundary samples gives both sides the exact same positions and heights.
@@ -1015,11 +1048,15 @@ __device__ __forceinline__ float2 domain(const Patch& p,unsigned int i,unsigned 
     }
     return make_float2(float(p.x*GridSegments+i)*scale,float(p.y*GridSegments+j)*scale);
 }
-__device__ __forceinline__ float2 restPosition(const Surface& s,const Patch& p,unsigned int i,unsigned int j) {
+__device__ __forceinline__ float2 restPosition(const Surface& s,const Patch& p,unsigned int i,unsigned int j,float3* up=nullptr) {
     if(s.flipWinding){const auto swap=i;i=j;j=swap;}
     const auto uv=domain(p,i,j,isOcean(s));
     float x,z;
-    if(isOcean(s)) {
+    if(s.ocean.radius>0.f) {
+        const float3 n=planetDirection(2.f*uv.x,2.f*uv.y);
+        if(up)*up=n;
+        x=s.center[0]+n.x*s.ocean.radius;z=s.center[2]+n.z*s.ocean.radius;
+    } else if(isOcean(s)) {
         x=s.ocean.x+uv.x*s.ocean.width;z=s.ocean.z+uv.y*s.ocean.width;
     } else {
         x=2.f*uv.x-1.f;z=1.f-2.f*uv.y;
@@ -1029,8 +1066,9 @@ __device__ __forceinline__ float2 restPosition(const Surface& s,const Patch& p,u
     return make_float2(x,z);
 }
 __device__ __forceinline__ float3 position(const Surface& s,const Patch& p,unsigned int i,unsigned int j) {
-    const auto uv=restPosition(s,p,i,j);
-    const auto point=displaced(s,uv.x,uv.y);
+    float3 up{};
+    const auto uv=restPosition(s,p,i,j,&up);
+    const auto point=surfacePoint(s,uv,up);
     return s.transformed?transformPoint(s.objectToGeometry,point):point;
 }
 }

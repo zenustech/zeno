@@ -5,6 +5,9 @@
 // never device pointers or FFT plans across the process boundary.
 namespace zeno::water {
 inline void validateField(const Settings& s) {
+    if(!(s.planetRadius>=0.f && std::isfinite(s.planetRadius*2.f)) ||
+       (s.planetRadius>0.f && (!s.infinite || s.planetRadius<=8.f*s.extentScale())))
+        throw std::runtime_error("A spherical ocean needs a finite radius larger than its wave envelope");
     for(float v:s.center)if(!std::isfinite(v))throw std::runtime_error("Water center must be finite");
     for(float v:s.size)if(!std::isfinite(v)||v<=0)throw std::runtime_error("Water dimensions must be positive");
     for(float v:s.wind)if(!std::isfinite(v))throw std::runtime_error("Water wind direction must be finite");

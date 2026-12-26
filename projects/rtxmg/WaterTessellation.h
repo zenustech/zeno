@@ -7,7 +7,7 @@ namespace zeno::water {
 struct TessellationInput {
     float center[3],size[2],eye[3],projection,amplitude,edgePixels;
     float right[3],up[3],front[3],tanX,tanY;
-    float oceanFadeEnd, choppiness;
+    float oceanFadeEnd, choppiness, planetRadius;
     struct WakeRegion { float4 bounds; float3 variance; };
     unsigned wakeCount;
     WakeRegion wakes[zeno_water_device::MaxWakes+3]; // Rain, surf and persistent wake regions.
@@ -35,18 +35,25 @@ __device__ unsigned int hash(Key k,unsigned int mask) {
     k^=k>>33;k*=0xff51afd7ed558ccdULL;k^=k>>33;
     return unsigned(k)&mask;
 }
-__device__ unsigned int neighbor(Patch p,int direction,const Key* keys,const unsigned int* values,unsigned int mask,int minGap=0) {
-    const int lattice=1<<OceanMaxDepth,span=lattice>>p.depth,x=int(p.x)*span,y=int(p.y)*span;
+__device__ unsigned int neighbor(Patch p,int direction,const Key* keys,const unsigned int* values,unsigned int mask,int minGap,bool planet) {
+    constexpr int bits=zeno_water_device::PlanetMaxDepth;
+    const int lattice=1<<bits,span=lattice>>p.depth,x=int(p.x)*span,y=int(p.y)*span;
     int qx=x+span/2,qy=y+span/2;
     if(direction==0)qy=y-1;else if(direction==1)qx=x+span;
     else if(direction==2)qy=y+span;else qx=x-1;
-    if(qx<0 || qy<0 || qx>=lattice || qy>=lattice)return ~0u;
+    const bool seam=qx<0 || qy<0 || qx>=lattice || qy>=lattice;
+    if(seam) {
+        if(!planet)return ~0u;
+        // Each boundary is glued to itself with reversed parameter.
+        if(direction&1) {qx=direction==1?lattice-1:0;qy=lattice-1-qy;}
+        else {qy=direction==2?lattice-1:0;qx=lattice-1-qx;}
+    }
     // A coarser neighbor must have this edge on its own grid. An odd
     // boundary, for example, cannot meet a coarser patch at any level.
     const unsigned boundary=(direction&1)?p.x+(direction==1):p.y+(direction==2);
-    const int last=int(p.depth)-(__ffs(int(boundary))-1);
+    const int last=seam?0:int(p.depth)-(__ffs(int(boundary))-1);
     for(int depth=int(p.depth)-minGap;depth>=last;--depth) {
-        const auto k=key(unsigned(qx)>>(OceanMaxDepth-depth),unsigned(qy)>>(OceanMaxDepth-depth),unsigned(depth));
+        const auto k=key(unsigned(qx)>>(bits-depth),unsigned(qy)>>(bits-depth),unsigned(depth));
         auto slot=hash(k,mask);
         while(keys[slot] && keys[slot]!=k)slot=(slot+1)&mask;
         if(keys[slot]==k)return values[slot];
@@ -100,7 +107,7 @@ __host__ __device__ inline float oceanRate(const TessellationInput& s,float step
 // domain center. Splitting all four at each depth already satisfies 2:1
 // balance, so stitching any subset cannot exceed this complete tree.
 inline unsigned clusterCapacity(const TessellationInput& s) {
-    if(!(s.oceanFadeEnd>0.f))return s.capacity;
+    if(s.planetRadius>0.f || !(s.oceanFadeEnd>0.f))return s.capacity;
     if(s.amplitude==0.f)return 1;
     if(s.transformed || s.instanceCount)return s.capacity;
     const float gap=fabsf(s.eye[1]-s.center[1])-8.f*s.amplitude;
@@ -229,7 +236,76 @@ __device__ float projectedWorld(const TessellationInput& s,Patch p,const float* 
     }
     return 1.5f*longest*span*s.projection/(fmaxf(.01f,sqrtf(distance2))*zeno_water_device::GridSegments*(visible?1.f:16.f));
 }
+// Water patches on a fixed sphere share the regular selector and stitching.
+// Stop refining the hidden hemisphere, but keep its coarse shell closed for
+// secondary rays. Local FFT detail and the planetary silhouette have separate
+// error bounds, so even perfectly still water has a round horizon.
+__device__ float planetRate(const TessellationInput& s,Patch p,const float* world) {
+    // Even a single grid covers all eight faces. Avoid retrying a mandatory
+    // split that cannot fit in a deliberately tiny cluster budget.
+    if(p.depth<2)return s.capacity>=(4u<<(2*p.depth))?FLT_MAX:0.f;
+    const float span=ldexpf(2.f,-int(p.depth));
+    const int mid=1<<(p.depth-1);
+    const float u=(float(int(p.x)-mid)+.5f)*span,v=(float(mid-int(p.y))-.5f)*span;
+    float stretch;
+    const auto n=zeno_water_device::planetDirection(u,v,&stretch);
+    const float R=s.planetRadius;
+    const float position[3]={s.center[0]+R*n.x,s.center[1]+zeno_water_device::planetRise(R,n),s.center[2]+R*n.z};
+    // The octahedral face has maximum singular value sqrt(3). The full
+    // diagonal bounds the chord even at a fold after normalization.
+    const float width=R*span*stretch;
+    const float support=fminf(2.f*R,1.25f*width);
+    float eye[3],scale=1.f;
+    if(world) {
+        float sum=0.f;
+        for(int i=0;i<3;++i) {
+            eye[i]=s.eye[i]-world[4*i+3];
+            for(int j=0;j<3;++j) {
+                const float a=world[4*i+j];
+                eye[i]-=a*position[j];sum+=a*a;
+            }
+        }
+        scale=sqrtf(sum);
+    } else {
+        for(int i=0;i<3;++i)eye[i]=s.eye[i]-position[i];
+    }
+    const float range=sqrtf(eye[0]*eye[0]+eye[1]*eye[1]+eye[2]*eye[2]);
+    const float pad=8.f*s.amplitude*(1.f+s.choppiness);
+    const float bound=(support+pad)*scale;
+    float distance=fmaxf(.01f,range-support*scale);
+    if(!world) {
+        const float facing=n.x*eye[0]+n.y*eye[1]+n.z*eye[2];
+        const float margin=(range+.5f*support)*support/R+pad;
+        // Rationalize |eye - sphere center| - R near sea level. The
+        // nearest point on the sphere bounds distance even when the eye
+        // falls inside a coarse tile's bounding sphere.
+        const float x=s.eye[0]-s.center[0],y=s.eye[1]-s.center[1],z=s.eye[2]-s.center[2];
+        const float d2=x*x+y*(2.f*R+y)+z*z;
+        if(facing < -margin && d2>0.f)return 0.f;
+        distance=fmaxf(distance,fabsf(d2)/(R+sqrtf(fmaxf(0.f,R*R+d2))));
+    }
+    bool visible=true;
+    if(s.tanX>0.f && s.tanY>0.f) {
+        const auto axis=[&](const float* a){return -(a[0]*eye[0]+a[1]*eye[1]+a[2]*eye[2]);};
+        const float depth=axis(s.front);
+        visible=depth>=-bound &&
+            fabsf(axis(s.right))<=s.tanX*depth+bound*sqrtf(1.f+s.tanX*s.tanX) &&
+            fabsf(axis(s.up))<=s.tanY*depth+bound*sqrtf(1.f+s.tanY*s.tanY);
+    }
+    const float step=width/zeno_water_device::GridSegments;
+    const float curvature=step*step/R*scale*s.projection*(1.f+s.tanX*s.tanX+s.tanY*s.tanY)/
+                          (distance*(visible?1.f:8.f));
+    const float4 box=make_float4(position[0]-support,position[2]-support,position[0]+support,position[2]+support);
+    return fmaxf(curvature,oceanRate(s,step,distance,visible,scale,scale,box));
+}
 __device__ float projected(const TessellationInput& s,Patch p) {
+    if(s.planetRadius>0.f) {
+        if(!s.instanceCount)return planetRate(s,p,s.transformed?s.objectToWorld:nullptr);
+        float error=0.f;
+        for(unsigned i=0;i<s.instanceCount;++i)
+            error=fmaxf(error,planetRate(s,p,s.instanceTransforms+i*12));
+        return error;
+    }
     if(s.oceanFadeEnd>0.f) {
         const int half=1<<p.depth;
         const float width=ldexpf(s.size[0],-int(p.depth));
@@ -277,7 +353,8 @@ __device__ void selectSurface(Group group,unsigned surface,const TessellationInp
     split+=s.offset;
     const auto mask=s.hashSize-1;
     float pixels=s.edgePixels;
-    const unsigned depthLimit=s.oceanFadeEnd>0.f?OceanMaxDepth:MaxDepth;
+    const bool planet=s.planetRadius>0.f;
+    const unsigned depthLimit=planet?zeno_water_device::PlanetMaxDepth:s.oceanFadeEnd>0.f?OceanMaxDepth:MaxDepth;
     for(unsigned retry=0;retry<64;++retry,pixels*=1.5f) {
         if(retry)group.sync();
         if(!rank) {
@@ -313,7 +390,7 @@ __device__ void selectSurface(Group group,unsigned surface,const TessellationInp
             }
             group.sync();
             for(unsigned i=rank;i<count;i+=stride)for(int edge=0;edge<4;++edge) {
-                const auto n=neighbor(a[i],edge,keys,values,mask,2);
+                const auto n=neighbor(a[i],edge,keys,values,mask,2,planet);
                 if(n!=~0u)atomicExch(split+n,1u);
             }
             group.sync();
@@ -330,7 +407,7 @@ __device__ void selectSurface(Group group,unsigned surface,const TessellationInp
         for(unsigned i=rank;i<count;i+=stride) {
             auto p=a[i];unsigned edges=0;
             for(int edge=0;edge<4;++edge)
-                if(neighbor(p,edge,keys,values,mask,1)!=~0u)edges|=1u<<edge;
+                if(neighbor(p,edge,keys,values,mask,1,planet)!=~0u)edges|=1u<<edge;
             a[i].coarseEdges=edges;
             lo=min(lo,p.depth);hi=max(hi,p.depth);
         }
@@ -380,7 +457,7 @@ __global__ void compact(const TessellationInput* inputs,unsigned int surfaces,co
     for(unsigned int i=0;i<surface;++i)prefix+=stats[i].clusters;
     for(unsigned int i=threadIdx.x;i<stats[surface].clusters;i+=blockDim.x)output[prefix+i]=cut[inputs[surface].offset+i];
     if(!surface && !threadIdx.x) {
-        TessellationStats sum{0,OceanMaxDepth,0,0,0};
+        TessellationStats sum{0,zeno_water_device::PlanetMaxDepth,0,0,0};
         for(unsigned int i=0;i<surfaces;++i){const auto s=stats[i];sum.clusters+=s.clusters;sum.minDepth=min(sum.minDepth,s.minDepth);
             sum.maxDepth=max(sum.maxDepth,s.maxDepth);sum.limited|=s.limited;sum.effectivePixels=fmaxf(sum.effectivePixels,s.effectivePixels);}
         *total=sum;

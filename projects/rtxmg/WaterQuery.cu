@@ -40,6 +40,7 @@ __global__ void packVelocity(const float2* src,float4* field,unsigned count,unsi
 }
 
 __device__ bool contains(const Surface& s,float x,float z) {
+    if(s.ocean.radius>0.f)return planetContains(s,x,z);
     if(s.ocean.width)return true;
     const float u=2.f*(x-s.center[0])/s.size[0],v=2.f*(z-s.center[2])/s.size[1];
     return s.ellipse?u*u+v*v<=1.f:fmaxf(fabsf(u),fabsf(v))<=1.f;
@@ -65,9 +66,11 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
     for(int step=0;step<9;++step) {
         d={};
         wave=sample(s,x,z,lateral?&d:nullptr);
-        if(!lateral || rest){best=0.f;break;}
+        if((!lateral && !s.ocean.radius) || rest){best=0.f;break;}
         if(s.shore.cells)addShore(s.shore,x,z,wave,nullptr,nullptr,nullptr,&d);
-        const float ex=(x-target.x)+d.x,ez=(z-target.z)+d.z;
+        auto delta=make_float3(d.x,wave.height,d.z);
+        if(s.ocean.radius>0.f)delta=planetFrame(planetUpAt(s,x,z),delta);
+        const float ex=(x-target.x)+delta.x,ez=(z-target.z)+delta.z;
         const float err=ex*ex+ez*ez;
         if(err<best){best=err;bestX=x;bestZ=z;}
         if(err<=tol*tol)break;
@@ -79,10 +82,10 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
         if(det>.08f && err<=best) {
             x-=(b*ex-d.xz*ez)/det;z-=(a*ez-d.zx*ex)/det;
         } else {
-            x=target.x-d.x;z=target.z-d.z;
+            x=target.x-delta.x;z=target.z-delta.z;
         }
     }
-    if(s.shore.cells && lateral && !rest) {
+    if(s.shore.cells && (lateral || s.ocean.radius>0.f) && !rest) {
         d={};wave=sample(s,x,z,&d);
     }
     Surface rate=s;rate.field=rates;rate.rain={};
@@ -103,7 +106,16 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
     addInteraction(s,x,z,wave,&d,nullptr,nullptr,&v);
     d.slopes(wave.dx,wave.dz);
     const float inv=rsqrtf(1.f+wave.dx*wave.dx+wave.dz*wave.dz);
-    contacts[i]={x+d.x,s.center[1]+wave.height,z+d.z,-wave.dx*inv,inv,-wave.dz*inv,
+    auto normal=make_float3(-wave.dx*inv,inv,-wave.dz*inv);
+    auto delta=make_float3(d.x,wave.height,d.z);
+    if(s.ocean.radius>0.f) {
+        const auto up=planetUpAt(s,x,z);
+        normal=planetFrame(up,normal);
+        v=planetFrame(up,v);
+        delta=planetFrame(up,delta);
+        delta.y+=planetRise(s.ocean.radius,up);
+    }
+    contacts[i]={x+delta.x,s.center[1]+delta.y,z+delta.z,normal.x,normal.y,normal.z,
                  v.x,v.y,v.z,x,z,sqrtf(best),int(best<=16.f*tol*tol && contains(s,x,z))};
 }
 } // namespace
@@ -172,6 +184,7 @@ struct QueryField::Impl {
         surface.choppiness=fft::strength(variance,s.choppiness);surface.boundaryWidth=s.boundaryWidth;
         surface.resolution=s.resolution;surface.cascades=s.cascades;surface.ellipse=s.ellipse;
         surface.ocean.width=s.infinite?1.f:0.f;
+        surface.ocean.radius=s.planetRadius;
         if(!s.shore.file.empty()) {
             swash.prepare(s,[&](size_t count) {
                 bathymetry.reserve(count);

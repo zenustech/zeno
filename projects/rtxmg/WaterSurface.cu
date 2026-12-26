@@ -28,7 +28,7 @@
 
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
-    if(rainRate!=b.rainRate || rainDropSize!=b.rainDropSize || (rainRate>0.f &&
+    if(planetRadius!=b.planetRadius || rainRate!=b.rainRate || rainDropSize!=b.rainDropSize || (rainRate>0.f &&
        (weather.time!=b.weather.time || weather.seed!=b.weather.seed || weather.loopDuration!=b.weather.loopDuration)) ||
        wakeChop!=b.wakeChop || crestDepth!=b.crestDepth ||
        !(shore==b.shore) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
@@ -113,7 +113,7 @@ std::array<float,4> wakeBounds(const Settings& s,const zeno_water_device::Wake& 
     return {x.first,z.first,x.second,z.second};
 }
 bool sameTopology(const Settings& a,const Settings& b) {
-    if(!(a.shore==b.shore) || a.rainExtent()!=b.rainExtent() || a.rainRate!=b.rainRate)return false;
+    if(a.planetRadius!=b.planetRadius || !(a.shore==b.shore) || a.rainExtent()!=b.rainExtent() || a.rainRate!=b.rainRate)return false;
     // The ocean selector uses the spectrum's slope and curvature. Advancing
     // wave time alone still allows both kinds of water to reuse the cut.
     if(a.wakes.size()!=b.wakes.size())return false;
@@ -240,9 +240,15 @@ __global__ void resolveWaterMotion(SurfaceMotionInput input,
     const float v=a.choppiness>0.f?a.center[2]+hit.uv.y*a.size[1]:point.z;
     const auto currentPoint=zeno_water_device::displaced(a,u,v);
     auto previousPoint=zeno_water_device::displaced(b,x,z);
-    previousPoint.x+=point.x-currentPoint.x;
-    previousPoint.y+=point.y-currentPoint.y;
-    previousPoint.z+=point.z-currentPoint.z;
+    if(a.ocean.radius>0.f && a.ocean.radius==b.ocean.radius) {
+        const auto delta=zeno_water_device::planetFrame(zeno_water_device::radial(a,point),
+            make_float3(previousPoint.x-currentPoint.x,previousPoint.y-currentPoint.y,previousPoint.z-currentPoint.z));
+        previousPoint=make_float3(point.x+delta.x,point.y+delta.y,point.z+delta.z);
+    } else {
+        previousPoint.x+=point.x-currentPoint.x;
+        previousPoint.y+=point.y-currentPoint.y;
+        previousPoint.z+=point.z-currentPoint.z;
+    }
     if(b.transformed)previousPoint=zeno_water_device::transformPoint(b.objectToGeometry,previousPoint);
     surfaceMotionWrite(input,pixel,hit,previousPoint);
 }
@@ -519,7 +525,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             const auto& d=domains[i];const auto& old=b.uploadSurfaces.data[i].ocean;
             // A teleport can land on the planar outer tiles even though the
             // horizon still covers the viewer. Require nearby waves too.
-            if(d.width>old.width*2.f || std::max(std::abs(d.x-old.x),std::abs(d.z-old.z))>old.fadeEnd*.5f)return false;
+            if(d.radius!=old.radius || d.width>old.width*2.f || std::max(std::abs(d.x-old.x),std::abs(d.z-old.z))>old.fadeEnd*.5f)return false;
         }
         return true;
     };
@@ -631,7 +637,8 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
                 rain.variance=make_float3(v/k2,v,v*k2);
                 rain.bounds=make_float4(-FLT_MAX,-FLT_MAX,FLT_MAX,FLT_MAX);
             }
-            t.center[0]=domains[i].x;t.center[2]=domains[i].z;
+            t.planetRadius=s.planetRadius;
+            if(!s.planetRadius) {t.center[0]=domains[i].x;t.center[2]=domains[i].z;}
             t.size[0]=t.size[1]=domains[i].width;t.ellipse=0;
             t.oceanFadeEnd=domains[i].fadeEnd;
             const auto& variance=p.spectra[i]->variance;

@@ -29,7 +29,13 @@ void nearbyWaterPlacements(const Settings& s,const std::array<float,3>& eye,Visi
         const auto local=mega::point(mega::inverse(world),eye);
         const float x=local[0]-s.center[0],z=local[2]-s.center[2];
         if(!s.infinite && (std::abs(x)>s.size[0]*.5f+16.f || std::abs(z)>s.size[1]*.5f+16.f))return;
-        if(std::abs(local[1]-s.center[1])<24.f)visit(world);
+        float y=s.center[1];
+        if(s.planetRadius>0.f) {
+            const float r2=x*x+z*z,h2=s.planetRadius*s.planetRadius-r2;
+            if(h2<0.f)return;
+            y-=r2/(s.planetRadius+std::sqrt(h2));
+        }
+        if(std::abs(local[1]-y)<24.f)visit(world);
     };
     if(s.instanceTransforms.empty())test(s.poolToWorld);
     else for(const auto& placement:s.instanceTransforms)test(placement);

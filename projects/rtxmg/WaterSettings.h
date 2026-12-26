@@ -229,6 +229,7 @@ struct Settings {
     float time=0, loopDuration=0, edgePixels=2.f, boundaryWidth=.1f;
     uint32_t resolution=256, seed=42, maxClusters=8192, ellipse=0;
     bool infinite=false;
+    float planetRadius=0.f;
     float bubbleScattering=1.f,splashScale=1.f;
     float crestDepth=0.f;
     float wakeChop=0.f;
@@ -268,6 +269,7 @@ Settings readSettings(const Json& json) {
     s.time=json.at("time");s.edgePixels=json.at("edgePixels");
     s.loopDuration=json.value("loopDuration",0.f);
     s.infinite=json.value("infinite",false);
+    if(s.infinite)s.planetRadius=json.value("planetRadius",0.f);
     s.stabilizeRR=json.value("stabilizeRR",false);
     if(json.contains("shore")) {
         const auto& a=json.at("shore");

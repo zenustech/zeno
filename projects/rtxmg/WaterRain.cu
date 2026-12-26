@@ -190,6 +190,7 @@ __device__ float2 restXZ(const Receiver& r,float x,float z) {
     return {x*r.inv[0]+z*r.inv[1]+r.inv[2],x*r.inv[3]+z*r.inv[4]+r.inv[5]};
 }
 __device__ bool contains(const Surface& s,float2 q) {
+    if(s.ocean.radius>0.f)return planetContains(s,q.x,q.y);
     if(isOcean(s))return true;
     const float u=2.f*(q.x-s.center[0])/s.size[0],v=2.f*(q.y-s.center[2])/s.size[1];
     return (s.ellipse?u*u+v*v:fmaxf(u*u,v*v))<1.f;
@@ -219,7 +220,8 @@ __device__ float3 contact(const Projection& p,const Shower& shower,float x,float
         const auto& r=shower.water[i];
         const auto q=restXZ(r,x,z);
         if(!contains(*r.surface,q))continue;
-        const auto point=transformPoint(r.world,displaced(*r.surface,q.x,q.y));
+        const auto& s=*r.surface;
+        const auto point=transformPoint(r.world,surfacePoint(s,q,s.ocean.radius>0.f?planetUpAt(s,q.x,q.y):float3{}));
         if(!found || point.y>hit.y)hit=point;
         found=true;
     }

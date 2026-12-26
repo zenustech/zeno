@@ -7,7 +7,7 @@
 
 namespace zeno::water {
 inline bool sameDomain(const zeno_water_device::OceanDomain& a, const zeno_water_device::OceanDomain& b) {
-    return a.x==b.x && a.z==b.z && a.width==b.width && a.fadeEnd==b.fadeEnd;
+    return a.x==b.x && a.z==b.z && a.width==b.width && a.fadeEnd==b.fadeEnd && a.radius==b.radius;
 }
 
 // All placements of a surface share one GAS. Enclose their local cameras
@@ -44,9 +44,9 @@ inline zeno_water_device::OceanDomain oceanDomain(const Settings& s, const View&
     const double margin=8.+.5*std::max(highX-lowX,highZ-lowZ);
     const auto roundUp=[](double r) { return float(std::exp2(std::ceil(std::log2(r)))); };
     const float fadeEnd=roundUp(detail+2.*margin);
-    const float width=2.f*roundUp(std::max(horizon+margin,2.*fadeEnd));
+    const float width=s.planetRadius>0.f?2.f*s.planetRadius:2.f*roundUp(std::max(horizon+margin,2.*fadeEnd));
     if (!std::isfinite(width) || !std::isfinite(x) || !std::isfinite(z))
         throw std::runtime_error("Unrepresentable ocean domain");
-    return {x,z,width,fadeEnd};
+    return {x,z,width,fadeEnd,s.planetRadius};
 }
 } // namespace zeno::water

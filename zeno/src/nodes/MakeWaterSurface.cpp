@@ -748,6 +748,10 @@ struct MakeWaterSurface : INode {
         settings["ellipse"]=shape=="Ellipse"?1:0;
         if(shape=="Infinite") {
             settings["infinite"]=true;
+            const float radius=get_input2<float>("planetRadius",0.f);
+            if(!(radius>=0.f && std::isfinite(radius)))
+                throw std::runtime_error("Water planet radius must be finite and nonnegative");
+            if(radius>0.f)settings["planetRadius"]=radius;
             if(get_input2<bool>("stabilizeRR",false))settings["stabilizeRR"]=true;
         }
         const int cascades=get_input2<int>("cascades",1);
@@ -836,9 +840,10 @@ struct MakeWaterSurface : INode {
 ZENDEFNODE(MakeWaterSurface,{
     {{"group-line","Surface"},
      {"string","objectName","Water"},
-     {"enum Rectangle Ellipse Infinite","shape","Rectangle","Infinite follows the camera. Center Y sets sea level and size controls UV scale."},
+     {"enum Rectangle Ellipse Infinite","shape","Rectangle","Infinite uses a flat or spherical ocean. Detail follows the camera and size controls UV scale."},
      {"vec3f","center","0,0,0"},
      {"vec2f","size","10,10","Surface dimensions in metres. Infinite water uses these for UV scale."},
+     {"float","planetRadius","0","Infinite ocean radius in metres. 0 keeps a flat horizon. Use 6371000 for Earth. The surface touches center with local +Y up."},
      {"float","depth","1","Water depth in metres for wave dispersion."},
      {"float","boundaryWidth","0.1","Fade displacement near the edge of a finite surface over this many metres."},
 

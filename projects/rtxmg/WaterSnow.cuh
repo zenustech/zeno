@@ -220,7 +220,12 @@ __device__ bool settle(const Projection& p,const Receivers& water,const Snow& sn
         const auto& r=water[i];
         const auto& s=*r.surface;
         const auto q=restXZ(r,airborne.x,airborne.z);
-        const float level=transformPoint(r.world,{q.x,s.center[1],q.y}).y;
+        float y=s.center[1];
+        if(s.ocean.radius>0.f) {
+            if(!planetContains(s,q.x,q.y))continue;
+            y+=planetRise(s.ocean.radius,planetUpAt(s,q.x,q.y));
+        }
+        const float level=transformPoint(r.world,{q.x,y,q.y}).y;
         if(level<=best || airborne.y>level+.25f)continue;
         const float age=(level-airborne.y)/speed;
         const float elapsed=fminf(snow.melt,fmaxf(0.f,age));
@@ -241,12 +246,18 @@ __device__ bool settle(const Projection& p,const Receivers& water,const Snow& sn
     auto wave=sample(s,local.x,local.y,s.choppiness>0.f?&h:nullptr);
     addInteraction(s,local.x,local.y,wave,&h);
     h.slopes(wave.dx,wave.dz);
-    const auto tangentX=transformVector(r.world,{1.f,wave.dx,0.f});
-    const auto tangentZ=transformVector(r.world,{0.f,wave.dz,1.f});
+    float3 tx{1.f,wave.dx,0.f},tz{0.f,wave.dz,1.f},delta{h.x,wave.height,h.z};
+    if(s.ocean.radius>0.f) {
+        const auto up=planetUpAt(s,local.x,local.y);
+        tx=planetFrame(up,tx);tz=planetFrame(up,tz);delta=planetFrame(up,delta);
+        delta.y+=planetRise(s.ocean.radius,up);
+    }
+    const auto tangentX=transformVector(r.world,tx);
+    const auto tangentZ=transformVector(r.world,tz);
     float3 normal=normalize(cross(tangentZ,tangentX));
     if(normal.y<0.f)normal=-normal;
     landing.normal=normal;
-    const float3 surface=transformPoint(r.world,{local.x+h.x,s.center[1]+wave.height,local.y+h.z});
+    const float3 surface=transformPoint(r.world,{local.x+delta.x,s.center[1]+delta.y,local.y+delta.z});
     const float gap=fmaxf(0.f,airborne.y-best);
     const float attach=rain::fade(1.f-gap*4.f);
     // Lift by roughly one depth quantization step to avoid z-fighting

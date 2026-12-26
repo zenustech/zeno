@@ -9,6 +9,8 @@ constexpr unsigned MaxDepth = 12;
 // Ocean patches use a deeper dyadic lattice. Keep its coordinates integral
 // until after subtracting the midpoint (8 segments x 2^24 patches).
 constexpr unsigned OceanMaxDepth = 24;
+// 27 levels still fit the signed cell lattice and the 28-bit patch keys.
+constexpr unsigned PlanetMaxDepth = 27;
 constexpr unsigned ObjectClusterBits = 18;
 constexpr unsigned ObjectClusterSpan = 1u << ObjectClusterBits;
 constexpr unsigned MaxSceneSurfaces = 64;
@@ -28,7 +30,24 @@ struct Patch {
 };
 struct OceanDomain {
     float x, z, width, fadeEnd; // width == 0 for a finite pool
+    float radius; // Zero for the planar ocean. The sphere is anchored at the authored center.
 };
+#if defined(__CUDACC__) || defined(__CUDACC_RTC__)
+// Fold a square onto an octahedron, then normalize. Opposite halves
+// of each outer edge meet in reverse order, including at the south pole.
+__device__ __forceinline__ float3 planetDirection(float u,float v,float* stretch=nullptr) {
+    const float h=(1.f-fabsf(u))-fabsf(v);
+    const float x=h<0.f?copysignf(1.f-fabsf(v),u):u;
+    const float z=h<0.f?copysignf(1.f-fabsf(u),v):v;
+    const float inv=rsqrtf(x*x+h*h+z*z);
+    if(stretch)*stretch=inv;
+    return make_float3(x*inv,h*inv,z*inv);
+}
+// R * (n.y - 1) loses the entire drop close to sea level in float.
+__device__ __forceinline__ float planetRise(float radius,float3 n) {
+    return radius*(n.y>0.f?-(n.x*n.x+n.z*n.z)/(1.f+n.y):n.y-1.f);
+}
+#endif
 struct ShoreField {
     // Height, incident wave gain, foam coverage, then submerged air for
     // render banks or vertical rate for the separate buoyancy query.

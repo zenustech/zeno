@@ -124,7 +124,11 @@ __forceinline__ __device__ float3 normal(float3 position,const float4* worldToOb
     }
     auto wave=waves(*s,position,worldToObject,offset,horizontal(*s)?&d:nullptr);
     if(horizontal(*s))d.slopes(wave.dx,wave.dz);
-    const auto n=make_float3(-wave.dx,1.f,-wave.dz);
+    auto n=make_float3(-wave.dx,1.f,-wave.dz);
+    if(s->ocean.radius>0.f) {
+        const auto q=s->transformed?zeno_water_device::transformPoint(s->geometryToObject,position):position;
+        n=zeno_water_device::planetFrame(zeno_water_device::radial(*s,q),n);
+    }
     return normalize(s->transformed?zeno_water_device::transformNormal(s->geometryToObject,n):n);
 }
 // Use the resolved slope field for crest scattering, independent of
@@ -142,7 +146,8 @@ __forceinline__ __device__ float backlight(const zeno_water_device::Surface& s,
     const auto ray=optixGetWorldRayDirection();
     const float forward=dot(ray,light);
     if(forward<=0.f)return 0.f;
-    const float3 y=make_float3(0.f,1.f,0.f);
+    const float3 y=s.ocean.radius>0.f ? zeno_water_device::radial(s,s.transformed?
+        zeno_water_device::transformPoint(s.geometryToObject,attrs.objPos):float3(attrs.objPos)) : make_float3(0.f,1.f,0.f);
     const auto local=s.transformed?zeno_water_device::transformNormal(s.geometryToObject,y):y;
     const auto up=normalize(transformNormal(local,attrs.worldToObject));
     if(dot(ray,up)>=0.f || dot(light,up)<=0.f)return 0.f;
@@ -188,7 +193,13 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float3
         localTangent=make_float3(1.f+d.xx,wave.dx,d.zx);
         d.slopes(wave.dx,wave.dz);
     }
-    const auto localNormal=make_float3(-wave.dx,1.f,-wave.dz);
+    auto localNormal=make_float3(-wave.dx,1.f,-wave.dz);
+    if(s && s->ocean.radius>0.f) {
+        const auto q=s->transformed?zeno_water_device::transformPoint(s->geometryToObject,attrs.objPos):float3(attrs.objPos);
+        const auto up=zeno_water_device::radial(*s,q);
+        localNormal=zeno_water_device::planetFrame(up,localNormal);
+        localTangent=zeno_water_device::planetFrame(up,localTangent);
+    }
     const auto n=s && s->transformed?zeno_water_device::transformNormal(s->geometryToObject,localNormal):localNormal;
     attrs.N=normalize(transformNormal(n,attrs.worldToObject));
     const auto tangent=normalize(s && s->transformed?zeno_water_device::transformVector(s->objectToGeometry,localTangent):localTangent);
@@ -285,8 +296,9 @@ __forceinline__ __device__ float3 debug(unsigned int mode) {
         return make_float3(.15f+.85f*(h&255u)/255.f,.15f+.85f*((h>>8)&255u)/255.f,.15f+.85f*((h>>16)&255u)/255.f);
     }
     if(mode==zeno_cluster_device::Lod) {
-        const auto depth=o->surfaces[patch.surface].ocean.width>0.f?
-            zeno_water_device::OceanMaxDepth:zeno_water_device::MaxDepth;
+        const auto& ocean=o->surfaces[patch.surface].ocean;
+        const auto depth=ocean.radius>0.f?zeno_water_device::PlanetMaxDepth:
+            ocean.width>0.f?zeno_water_device::OceanMaxDepth:zeno_water_device::MaxDepth;
         const float t=fminf(float(depth-patch.depth)/5.f,4.f);
         return t<1?make_float3(0,t,1):t<2?make_float3(0,1,2-t):t<3?make_float3(t-2,1,0):make_float3(1,4-t,0);
     }
