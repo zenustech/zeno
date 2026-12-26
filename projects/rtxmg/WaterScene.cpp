@@ -35,7 +35,7 @@ void nearbyWaterPlacements(const Settings& s,const std::array<float,3>& eye,Visi
             if(h2<0.f)return;
             y-=r2/(s.planetRadius+std::sqrt(h2));
         }
-        if(std::abs(local[1]-y)<24.f)visit(world);
+        if(std::abs(local[1]-y)<24.f+s.shore.relief)visit(world);
     };
     if(s.instanceTransforms.empty())test(s.poolToWorld);
     else for(const auto& placement:s.instanceTransforms)test(placement);

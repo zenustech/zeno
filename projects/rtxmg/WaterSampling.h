@@ -356,7 +356,8 @@ __device__ __forceinline__ float2 crestSlip(const Surface& s,const Horizontal& d
 }
 // Keep bubble sizes in metres, irrespective of wave period.
 __device__ __forceinline__ float foamDetail(const Surface& s,float amount,float x,float z,float variance,
-                                             float fresh,float2* slope=nullptr,const Horizontal* orbit=nullptr) {
+                                             float fresh,float2* slope=nullptr,const Horizontal* orbit=nullptr,
+                                             const float2* current=nullptr) {
     if(!(amount>0.f) || !s.foamTexture || variance>=.012f)return amount;
     const float X=3.2f*x+1.7f*z,Z=3.2f*z-1.7f*x;
     const float swirl=foamNoise(X,Z)-.5f;
@@ -367,10 +368,23 @@ __device__ __forceinline__ float foamDetail(const Surface& s,float amount,float 
     const float pop=fresh*(.002f+.0018f*swirl);
     const float pixels=12.f*variance;
     const float lod=.5f*log2f(fmaxf(1.f,pixels*800.f*800.f));
-    const auto a=tex2DLod<float4>(s.foamTexture,.78125f*u,.78125f*v,lod);
+    float filmU=u,filmV=v,weight=.5f;
+    if(current) {
+        // Two staggered flow maps. Each wraps at zero weight so stretching
+        // is bounded even after many seconds along the same bank.
+        const float t=s.bubblePhase;
+        const float w=fabsf(2.f*t-1.f);
+        weight=w*w*(3.f-2.f*w);
+        filmU-=current->x*(t-.5f);filmV-=current->y*(t-.5f);
+    }
+    const auto a=tex2DLod<float4>(s.foamTexture,.78125f*filmU,.78125f*filmV,lod);
     // The moving cap and deposited film each use a single filtered sample.
     // Do not move the film coordinates or change its filter as a wave passes.
     float U=u+pop*s.foamPulse.x,V=v+pop*s.foamPulse.y,capLod=lod;
+    if(current) {
+        const float t=s.bubblePhase-floorf(s.bubblePhase+.5f);
+        U-=current->x*t;V-=current->y*t;
+    }
     if(orbit) {
         const auto slip=crestSlip(s,*orbit);
         U-=slip.x;V-=slip.y;
@@ -386,6 +400,11 @@ __device__ __forceinline__ float foamDetail(const Surface& s,float amount,float 
     const float patch=clump+.84f*net;
     const float cap=.51f*clump+.83f*beads+.32f*net+(orbit?.24f*(b.x-.491f):0.f);
     float detail=patch+fresh*(cap-patch);
+    if(current) {
+        const float cells=(1.f-weight)*(a.x-.49f)+weight*(b.x-.49f);
+        const float grains=(1.f-weight)*(a.y-.65f)+weight*(b.y-.65f);
+        detail=.34f*clump+.92f*cells+.68f*grains;
+    }
     if(s.bubbleTexture && pixels<.000625f) {
         // Follow the displaced parcel. Local phase variation hides the repeat
         // without changing the cycle length when scrubbing or looping.
@@ -401,7 +420,7 @@ __device__ __forceinline__ float foamDetail(const Surface& s,float amount,float 
     // coverage to prevent a moving high-frequency normal from sparkling.
     if(slope) {
         const float k=.46f*distanceFade;
-        const float t=orbit?.78f*fresh:.22f+.56f*fresh;
+        const float t=current?weight:(orbit?.78f*fresh:.22f+.56f*fresh);
         const float dx=b.z-.5f,dz=b.w-.5f;
         *slope=make_float2(k*((1.f-t)*(a.z-.5f)+t*(.742f*dx-.67f*dz)),
                            k*((1.f-t)*(a.w-.5f)+t*(.742f*dz+.67f*dx)));
@@ -813,7 +832,36 @@ __device__ __forceinline__ void addShore(const ShoreField& grid,float x,float z,
         // Band-limit each octave by its spatial footprint and by how far
         // the pattern travels between samples. Leave the simulated foam
         // envelope intact, including when a wave deposits foam on sand.
-        if(foam && wash>0.f && surface) {
+        if(foam && grid.bankRate && grid.contact && surface) {
+            const unsigned offset=grid.contact[j*grid.size+i].y;
+            wash=0.f;
+            if(offset) {
+                const unsigned rate=grid.bankRate,row=rate+1;
+                const float x0=a*rate,y0=b*rate;
+                const unsigned ix=unsigned(x0),iy=unsigned(y0);
+                const float f=x0-ix,g=y0-iy;
+                const auto* q=grid.contact+offset+iy*row+ix;
+                float2 drift{};
+                const auto gather=[&](uint2 sample,float w) {
+                    wash+=w*float(sample.x&65535u)*(1.f/65535.f);
+                    drift.x+=w*float(short(sample.y&65535u))*(1.f/4096.f);
+                    drift.y+=w*float(short(sample.y>>16))*(1.f/4096.f);
+                };
+                gather(q[0],(1-f)*(1-g));gather(q[1],f*(1-g));
+                gather(q[row],(1-f)*g);gather(q[row+1],f*g);
+                if(wash>0.f) {
+                    const float area=guide?guide->pixelVariance:0.f;
+                    const float blur=(drift.x*drift.x+drift.y*drift.y)*.00008f;
+                    float2 relief{};
+                    wash=foamDetail(*surface,wash,x-grid.x,z-grid.z,area+blur,
+                                    fminf(1.f,.7f*wash+.5f*aux),guide?&relief:nullptr,nullptr,&drift);
+                    if(guide) {
+                        guide->foamSlope.x=wash*relief.x+(1.f-wash)*gain*guide->foamSlope.x;
+                        guide->foamSlope.y=wash*relief.y+(1.f-wash)*gain*guide->foamSlope.y;
+                    }
+                }
+            }
+        } else if(foam && wash>0.f && surface) {
             float X=x-grid.x,Z=z-grid.z,speed=0.f;
             if(grid.contact) {
                 const auto* q=grid.contact+j*grid.size+i;
@@ -1062,7 +1110,10 @@ __device__ __forceinline__ float2 restPosition(const Surface& s,const Patch& p,u
     if(s.flipWinding){const auto swap=i;i=j;j=swap;}
     const auto uv=domain(p,i,j,isOcean(s));
     float x,z;
-    if(s.ocean.radius>0.f) {
+    if(s.shore.river.banks) {
+        const auto point=riverPosition(s.shore.river,uv.x*s.shore.river.blocks,uv.y);
+        x=point.x;z=point.z;
+    } else if(s.ocean.radius>0.f) {
         const float3 n=planetDirection(2.f*uv.x,2.f*uv.y);
         if(up)*up=n;
         x=s.center[0]+n.x*s.ocean.radius;z=s.center[2]+n.z*s.ocean.radius;

@@ -10,6 +10,7 @@ struct Contact {
     float vx,vy,vz;       // Velocity of this material point, metres/second
     float restX,restZ,residual;
     int valid;
+    float restY;          // Undisturbed local water elevation, including the river grade
 };
 
 // Batched graph-runner interface. Only probe inputs and results cross the

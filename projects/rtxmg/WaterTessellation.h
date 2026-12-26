@@ -19,6 +19,8 @@ struct TessellationInput {
     unsigned int instanceCount;
     const zeno_water_device::Patch* lakeRoots;
     unsigned lakeCount;
+    zeno_water_device::RiverGuide river;
+    float riverAcross,riverAlong;
 };
 struct TessellationStats {
     unsigned int clusters,minDepth,maxDepth,limited;
@@ -300,7 +302,40 @@ __device__ float planetRate(const TessellationInput& s,Patch p,const float* worl
     const float4 box=make_float4(position[0]-support,position[2]-support,position[0]+support,position[2]+support);
     return fmaxf(curvature,oceanRate(s,step,distance,visible,scale,scale,box));
 }
+// Each root spans the channel width and one reach downstream. Bound a
+// curved patch by the maximum cross-section and bank derivatives.
+__device__ float riverRate(const TessellationInput& s,Patch p,const float* world) {
+    const float span=ldexpf(1.f,-int(p.depth));
+    auto q=zeno_water_device::riverPosition(s.river,(float(p.x)+.5f)*span*s.river.blocks,(float(p.y)+.5f)*span);
+    q.y+=s.center[1];
+    float scale=1.f;
+    if(world) {
+        auto axis=[&](int i){return world[i]*q.x+world[i+1]*q.y+world[i+2]*q.z+world[i+3];};
+        q=make_float3(axis(0),axis(4),axis(8));
+        float norm=0.f;
+        for(int i=0;i<12;i+=4)norm+=world[i]*world[i]+world[i+1]*world[i+1]+world[i+2]*world[i+2];
+        scale=sqrtf(norm);
+    }
+    const float x=q.x-s.eye[0],y=q.y-s.eye[1],z=q.z-s.eye[2];
+    const float support=.5f*(s.riverAcross+s.riverAlong)*span*scale;
+    const float pad=8.f*s.amplitude*(1.f+s.choppiness)*scale;
+    const float distance=fmaxf(.01f,sqrtf(x*x+y*y+z*z)-support);
+    auto dot=[&](const float* v){return x*v[0]+y*v[1]+z*v[2];};
+    const float d=dot(s.front),r=support+pad;
+    const bool visible=s.tanX<=0.f || s.tanY<=0.f || (d>=-r &&
+        fabsf(dot(s.right))<=s.tanX*d+r*sqrtf(1.f+s.tanX*s.tanX) &&
+        fabsf(dot(s.up))<=s.tanY*d+r*sqrtf(1.f+s.tanY*s.tanY));
+    const float edge=fmaxf(s.riverAcross,s.riverAlong)*span*scale/zeno_water_device::GridSegments;
+    return edge*s.projection/(distance*(visible?1.f:16.f));
+}
 __device__ float projected(const TessellationInput& s,Patch p) {
+    if(s.river.banks) {
+        if(!s.instanceCount)return riverRate(s,p,s.transformed?s.objectToWorld:nullptr);
+        float rate=0.f;
+        for(unsigned i=0;i<s.instanceCount;++i)
+            rate=fmaxf(rate,riverRate(s,p,s.instanceTransforms+i*12));
+        return rate;
+    }
     if(s.planetRadius>0.f) {
         if(!s.instanceCount)return planetRate(s,p,s.transformed?s.objectToWorld:nullptr);
         float error=0.f;

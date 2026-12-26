@@ -25,10 +25,14 @@ struct SeaState {
 struct ShoreSettings {
     std::string file;
     bool lake=false;
+    unsigned riverBlocks=0;
+    float current=0,relief=0;
+    bool bounded() const {return lake || riverBlocks;}
     std::array<float,2> center{0,0},direction{0,-1};
     float width=100, height=1, period=5, foam=1;
     bool operator==(const ShoreSettings& b) const {
-        return lake==b.lake && file==b.file && center==b.center && direction==b.direction &&
+        return riverBlocks==b.riverBlocks && current==b.current && relief==b.relief &&
+               lake==b.lake && file==b.file && center==b.center && direction==b.direction &&
                width==b.width && height==b.height && period==b.period && foam==b.foam;
     }
 };
@@ -277,6 +281,13 @@ Settings readSettings(const Json& json) {
         const auto& a=json.at("shore");
         auto& b=s.shore;
         b.lake=a.value("lake",false);
+        b.riverBlocks=a.value("riverBlocks",0u);
+        if(b.riverBlocks) {
+            b.current=a.at("current");b.relief=a.at("relief");
+            if(b.lake || b.riverBlocks>1024 || (b.riverBlocks&(b.riverBlocks-1)) ||
+               !(b.current>=0 && b.current<=100 && b.relief>=0 && b.relief<=100000))
+                throw std::runtime_error("Invalid WaterRiver guide or current");
+        }
         b.file=a.at("file").template get<std::string>();
         b.center=a.at("center").template get<std::array<float,2>>();
         b.direction=a.at("direction").template get<std::array<float,2>>();
@@ -284,9 +295,9 @@ Settings readSettings(const Json& json) {
         const float length=std::hypot(b.direction[0],b.direction[1]);
         if(b.file.empty() || !std::isfinite(length) || length<1.e-5f ||
            !std::isfinite(b.center[0]) || !std::isfinite(b.center[1]) ||
-           (b.lake && (s.infinite || s.ellipse || s.size[0]!=b.width || s.size[1]!=b.width ||
+           (b.bounded() && (s.infinite || s.ellipse || s.size[0]!=b.width || s.size[1]!=b.width ||
                        s.center[0]!=b.center[0] || s.center[2]!=b.center[1])) ||
-           !(b.width>=1 && b.width<=100000 && (b.height>0 || (b.lake && b.height==0)) && b.height<=50 &&
+           !(b.width>=1 && b.width<=100000 && (b.height>0 || (b.bounded() && b.height==0)) && b.height<=50 &&
              b.period>=1 && b.period<=60 && b.foam>=0 && b.foam<=2))
             throw std::runtime_error("Invalid WaterShore bathymetry, direction or breaker settings");
         b.direction[0]/=length;b.direction[1]/=length;

@@ -627,7 +627,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         t.choppiness=p.spectra[i]->strength(s.choppiness);
         t.projection=view.projection;t.amplitude=s.rmsHeight()+.125f*s.wakeAmplitude();t.edgePixels=s.edgePixels;t.ellipse=s.ellipse;t.capacity=s.maxClusters;t.offset=offset;t.hashOffset=hashCapacity;
         t.amplitude+=s.rainExtent();
-        if(s.shore.lake)t.amplitude+=.25f*s.shore.height;
+        if(s.shore.bounded())t.amplitude+=.25f*s.shore.height;
         if(s.infinite) {
             if(s.rainRate>0.f) {
                 // A separate band keeps the tiny impact radius from driving
@@ -757,17 +757,29 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             },p.stream);
             if(!surf)surf=std::make_unique<Buffer>();
             const size_t pixels=map->solver.pixels();
-            if(s.shore.lake && selectTopology) {
+            if(s.shore.bounded() && selectTopology) {
                 auto& input=b.uploadTessellation.data[i];
                 input.lakeCount=unsigned(map->solver.map.roots.size());
                 if(input.lakeCount>input.capacity)
-                    throw std::runtime_error("WaterLake shoreline needs "+std::to_string(input.lakeCount)+
-                        " clusters. Increase maxClusters or reduce the lake resolution");
+                    throw std::runtime_error("Water surface needs "+std::to_string(input.lakeCount)+
+                        " clusters. Increase maxClusters for this water surface");
                 input.lakeRoots=map->solver.roots;
             }
-            surf->reserve(pixels*(sizeof(float4)+sizeof(uint2)+(s.shore.lake?sizeof(float):0)),p.stream);
-            auto* waves=ptr<float4>(surf->p);
+            const auto guideBytes=s.shore.riverBlocks?2*map->solver.map.size*sizeof(float4):0;
+            const size_t detailBytes=map->solver.bank.samples()*sizeof(uint2);
+            surf->reserve(guideBytes+detailBytes+pixels*(sizeof(float4)+sizeof(uint2)+(s.shore.bounded()?sizeof(float):0)),p.stream);
+            auto* waves=ptr<float4>(surf->p+guideBytes);
             d.shore=map->solver.update(s,waves,reinterpret_cast<uint2*>(waves+pixels),p.stream);
+            if(guideBytes) {
+                // The solver can change its inputs while rays still use the previous bank.
+                check(cudaMemcpyAsync(ptr<void>(surf->p),d.shore.river.banks,guideBytes,cudaMemcpyDeviceToDevice,p.stream));
+                d.shore.river.banks=ptr<const float4>(surf->p);
+                if(selectTopology) {
+                    auto& input=b.uploadTessellation.data[i];
+                    input.river=d.shore.river;
+                    input.riverAcross=map->solver.map.across;input.riverAlong=map->solver.map.along;
+                }
+            }
             check(cudaGetLastError());
         } else {
             if(surf){surf->release(p.stream);surf.reset();}
@@ -971,6 +983,7 @@ void Runtime::commitMotion() {
             surface.shore.cells=ptr<const float4>(dst);
             surface.shore.contact=nullptr;
             surface.shore.lakeDepth=nullptr;
+            surface.shore.river={}; // Motion samples XZ directly from the previous height field.
             dst+=size;
         }
         if(surface.flow.cells) {

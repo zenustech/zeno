@@ -49,7 +49,7 @@ __device__ bool contains(const Surface& s,float x,float z) {
 
 constexpr float rainStep=.0005f;
 __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact* contacts,unsigned n,bool rest,
-                      Rain before,Rain after) {
+                      Rain before,Rain after,float current,const float4* riverBed) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=n)return;
     const auto target=probes[i];
@@ -106,6 +106,33 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
     }
     addInteraction(s,x,z,wave,&d,nullptr,nullptr,&v);
     d.slopes(wave.dx,wave.dz);
+    const bool valid=best<=16.f*tol*tol && contains(s,x,z);
+    float restY=s.center[1];
+    if(s.shore.river.banks && valid) {
+        // The query owns the entire solver atlas. Render banks retain only
+        // the two rows of cross sections and never access these coordinates.
+        const auto& g=s.shore;
+        const unsigned m=g.size;
+        const float u=(x-g.x)*g.scale,w=(z-g.z)*g.scale;
+        const unsigned j=unsigned(u),l=unsigned(w);
+        const auto* sections=g.river.banks+m;
+        const auto* p=sections+m+l*m+j;
+        const float f=u-j,b=w-l;
+        restY+=(1-b)*((1-f)*p[0].x+f*p[1].x)+b*((1-f)*p[m].x+f*p[m+1].x);
+        const float station=(1-b)*((1-f)*p[0].y+f*p[1].y)+b*((1-f)*p[m].y+f*p[m+1].y);
+        const float t=__saturatef(station/sections[m-1].y)*(m-1);
+        const unsigned k=min(unsigned(t),m-2);
+        const auto a=sections[k],c=sections[k+1];
+        const float dx=a.z+(t-k)*(c.z-a.z),dz=a.w+(t-k)*(c.w-a.w);
+        const float speed=current*rsqrtf(fmaxf(dx*dx+dz*dz,1.e-8f));
+        float vx=dx*speed,vz=dz*speed;
+        if(riverBed) {
+            const auto cell=shore::riverbank::at({riverBed,m},u,w);
+            vx=cell.y*current;vz=cell.z*current;
+        }
+        v.x+=vx;v.z+=vz;
+        v.y+=vx*wave.dx+vz*wave.dz;
+    }
     const float inv=rsqrtf(1.f+wave.dx*wave.dx+wave.dz*wave.dz);
     auto normal=make_float3(-wave.dx*inv,inv,-wave.dz*inv);
     auto delta=make_float3(d.x,wave.height,d.z);
@@ -117,7 +144,7 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
         delta.y+=planetRise(s.ocean.radius,up);
     }
     contacts[i]={x+delta.x,s.center[1]+delta.y,z+delta.z,normal.x,normal.y,normal.z,
-                 v.x,v.y,v.z,x,z,sqrtf(best),int(best<=16.f*tol*tol && contains(s,x,z))};
+                 v.x,v.y,v.z,x,z,sqrtf(best),int(valid),restY};
 }
 } // namespace
 
@@ -191,7 +218,7 @@ struct QueryField::Impl {
                 bathymetry.reserve(count);
                 return bathymetry.data;
             },stream);
-            surf.reserve(swash.pixels()+(s.shore.lake?(swash.pixels()+3)/4:0));
+            surf.reserve(swash.pixels()+(s.shore.bounded()?(swash.pixels()+3)/4:0));
             surface.shore=swash.update(s,surf.data,nullptr,stream);
             check(cudaGetLastError());
         }
@@ -210,7 +237,8 @@ struct QueryField::Impl {
         }
         check(cudaMemcpyAsync(input.data,probes,n*sizeof(Probe),cudaMemcpyHostToDevice,stream));
         query<<<(n+127)/128,128,0,stream>>>(surface,rates,input.data,output.data,n,rest,
-                                           s.rainField(-rainStep),s.rainField(rainStep));
+                                           s.rainField(-rainStep),s.rainField(rainStep),s.shore.current,
+                                           s.shore.riverBlocks && s.shore.height>0.f?swash.terrain:nullptr);
         check(cudaGetLastError());
         check(cudaMemcpyAsync(results,output.data,n*sizeof(Contact),cudaMemcpyDeviceToHost,stream));
         check(cudaStreamSynchronize(stream));

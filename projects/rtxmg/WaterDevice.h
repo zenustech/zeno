@@ -48,6 +48,21 @@ __device__ __forceinline__ float planetRise(float radius,float3 n) {
     return radius*(n.y>0.f?-(n.x*n.x+n.z*n.z)/(1.f+n.y):n.y-1.f);
 }
 #endif
+struct RiverGuide {
+    const float4* banks; // Left/right XZ, followed by elevation, station and tangent.
+    unsigned count,blocks;
+};
+#if defined(__CUDACC__) || defined(__CUDACC_RTC__)
+__device__ __forceinline__ float3 riverPosition(const RiverGuide& g,float u,float v) {
+    const float along=v*(g.count-1);
+    const unsigned i=unsigned(fminf(along,float(g.count-2)));
+    const auto a=g.banks[i],b=g.banks[i+1];
+    const float x=a.x+u*(a.z-a.x),z=a.y+u*(a.w-a.y),t=along-i;
+    const float h=g.banks[g.count+i].x;
+    return make_float3(x+t*(b.x+u*(b.z-b.x)-x),h+t*(g.banks[g.count+i+1].x-h),
+                       z+t*(b.y+u*(b.w-b.y)-z));
+}
+#endif
 struct ShoreField {
     // Height, incident wave gain, foam coverage, then submerged air for
     // render banks or vertical rate for the separate buoyancy query.
@@ -59,7 +74,12 @@ struct ShoreField {
     const uint2* contact;
     // Survives in the position-only motion history. Zero for liquid queries.
     float foamLift;
-    const float* lakeDepth; // Signed metres, only for a terrain-derived lake.
+    const float* lakeDepth; // Signed metres for bounded water.
+    RiverGuide river;
+    // River contact.y indexes a (bankRate+1)^2 block in the same allocation.
+    // Zero offset marks open water. The coarse contact.x material channels
+    // stay available to the receiving terrain and caustic programs.
+    unsigned bankRate;
 };
 constexpr int FlowSize=512;
 constexpr int FilmScale=4,FilmSize=FlowSize*FilmScale;

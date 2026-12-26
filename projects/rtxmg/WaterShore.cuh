@@ -20,11 +20,14 @@ inline float wavePeriod(const Settings& s) {
 struct Map {
     ShoreSettings key;
     std::vector<Patch> roots;
+    std::vector<float4> river;
+    float across=0,along=0;
     float period=0;
     unsigned size=0;
     bool matches(const Settings& s) const {
         const auto& a=s.shore;
-        return size && period==wavePeriod(s) && key.file==a.file && key.lake==a.lake && key.width==a.width &&
+        return size && period==wavePeriod(s) && key.file==a.file && key.lake==a.lake &&
+               key.riverBlocks==a.riverBlocks && key.width==a.width &&
                key.direction==a.direction && key.height==a.height;
     }
     std::vector<float4> load(const Settings& s) {
@@ -33,27 +36,63 @@ struct Map {
         std::string tag;
         unsigned n=0,m=0;
         float scale=0;
-        if(!(in>>tag>>n>>m>>scale) || tag!="Pf" || n!=m || n<16 || n>2048 ||
+        if(!(in>>tag>>n>>m>>scale) || tag!=(a.riverBlocks?"ZRiver1":"Pf") || n!=m || n<16 || n>2048 ||
            !(scale<0 && std::isfinite(scale)))
-            throw std::runtime_error("WaterShore needs a 16..2048 square little-endian grayscale PFM: "+a.file);
+            throw std::runtime_error(a.riverBlocks?"Invalid WaterRiver map: "+a.file:
+                                     "WaterShore needs a 16..2048 square little-endian grayscale PFM: "+a.file);
         in.ignore(128,'\n');
         const unsigned count=n*n;
-        std::vector<float> depth(count),cost(count);
+        std::vector<float> depth(count);
         if(!in.read(reinterpret_cast<char*>(depth.data()),count*sizeof(float)))
             throw std::runtime_error("Truncated WaterShore map: "+a.file);
+        roots.clear();
+        river.clear();
+        if(a.riverBlocks) {
+            if(n>1025 || n<=a.riverBlocks || ((n-1)&(n-2)))
+                throw std::runtime_error("Invalid WaterRiver dimensions");
+            river.resize(2*n+count);
+            if(!in.read(reinterpret_cast<char*>(river.data()),river.size()*sizeof(float4)))
+                throw std::runtime_error("Truncated WaterRiver map: "+a.file);
+            across=along=0.f;
+            for(unsigned i=0;i<n;++i) {
+                const auto b=river[i];
+                across=std::max(across,std::hypot(b.z-b.x,b.w-b.y)*a.riverBlocks);
+                if(i) {
+                    const auto prev=river[i-1];
+                    const float dy=river[n+i].x-river[n+i-1].x;
+                    const float run=std::max(std::hypot(prev.x-b.x,prev.y-b.y),std::hypot(prev.z-b.z,prev.w-b.w));
+                    along=std::max(along,std::hypot(run,dy)*(n-1));
+                }
+            }
+            unsigned level=0;
+            for(auto m=a.riverBlocks;m>1;m>>=1)++level;
+            for(unsigned i=0;i<a.riverBlocks;++i)roots.push_back({0,i,level,0,0});
+            // Rivers carry a current along the guide. They have no offshore
+            // breaker front, so skip the beach travel-time solve altogether.
+            std::vector<float4> bed(count);
+            for(unsigned i=0;i<count;++i) {
+                const float h=-scale*depth[i];
+                if(h!=lake::ExcludedDepth && !(std::abs(h)<1.e6f))
+                    throw std::runtime_error("Invalid WaterRiver depth");
+                bed[i]=make_float4(h,0.f,0.f,0.f);
+            }
+            return bed;
+        }
+        std::vector<float> cost(count);
         std::vector<float4> cells(count);
         const float step=a.width/(n-1),deep=9.81f*wavePeriod(s)/6.28318531f;
-        const auto arrival=[&](int x,int z){return (x*a.direction[0]+z*a.direction[1])*step/deep;};
+        const auto arrival=[&](int x,int z) {
+            return (x*a.direction[0]+z*a.direction[1])*step/deep;
+        };
         constexpr float farTime=1.e15f;
         for(unsigned z=0;z<n;++z)for(unsigned x=0;x<n;++x) {
             const unsigned k=z*n+x;
             const float h=-scale*depth[k];
-            const bool excluded=a.lake && h==lake::ExcludedDepth;
+            const bool excluded=a.bounded() && h==lake::ExcludedDepth;
             depth[k]=h;
             if(!excluded && !(std::abs(h)<1.e6f))throw std::runtime_error("Invalid WaterShore depth");
-            // An enclosed lake has no incoming edge. The interior feeds
-            // traveling waves into the same shallow-water solver as the sea.
-            const bool source=a.lake?h>=.9f*a.height:
+            // An enclosed lake feeds waves from its interior.
+            const bool source=a.bounded()?h>=.9f*a.height:
                 ((!x && a.direction[0]>0) || (x+1==n && a.direction[0]<0) ||
                  (!z && a.direction[1]>0) || (z+1==n && a.direction[1]<0));
             // Interpolate from sqrt(g*h) in shallow water to g*T/(2*pi).
@@ -62,7 +101,6 @@ struct Map {
             const float t=excluded?0.f:std::min(1.f,20.f*float(std::min({x,z,n-1-x,n-1-z}))/(n-1));
             cells[k]=make_float4(h,source && h>0.f?arrival(x,z):farTime,1.f,t*t*(3.f-2.f*t));
         }
-        roots.clear();
         if(a.lake)lake::cut(depth,n,a.height,[this](unsigned x,unsigned z,unsigned level) {
             roots.push_back({x,z,level,0,0});
         });
@@ -123,6 +161,7 @@ __device__ inline float pulse(float phase,float shallow) {
     const float c=cosf(a);
     return .49f*c+(.14f+.07f*shallow)*(2.f*c*c-1.f)+.055f*c*(4.f*c*c-3.f);
 }
+__device__ inline unsigned byteCoverage(float x) { return unsigned(__saturatef(x)*255.f+.5f); }
 struct Forcing {
     unsigned n;
     float step,period,train,height;
@@ -219,10 +258,10 @@ inline ShoreField evaluate(const Settings& s,const Map& map,const float4* src,fl
     const auto count=map.size*map.size;
     // Each render bank owns its sampled depths. The solver's input can
     // change while the previous bank is still serving weather rays.
-    float* depth=a.lake?(contact?reinterpret_cast<float*>(contact+count):reinterpret_cast<float*>(out+count)):nullptr;
+    float* depth=a.bounded()?(contact?reinterpret_cast<float*>(contact+count):reinterpret_cast<float*>(out+count)):nullptr;
     evolve<<<blocks,256,0,stream>>>(src,out,boundary,s.time,a.foam,contact!=nullptr,depth);
     if(contact)offshoreFlow<<<blocks,256,0,stream>>>(src,contact,boundary,s.time);
     const float lift=contact && a.foam>0.f ? .036f*std::min(1.f,a.height) : 0.f;
-    return {out,a.center[0]-.5f*a.width,a.center[1]-.5f*a.width,1.f/step,map.size,contact,lift,depth};
+    return {out,a.center[0]-.5f*a.width,a.center[1]-.5f*a.width,1.f/step,map.size,contact,lift,depth,{},0};
 }
 }

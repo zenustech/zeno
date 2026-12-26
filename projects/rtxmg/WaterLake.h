@@ -103,6 +103,41 @@ struct Basin {
     std::vector<float> depth;
 };
 
+inline float triangleDepth(const std::vector<Point>& vertices,const Face& f,float level,double x,double z) {
+    const auto &a=vertices[f[0]],&b=vertices[f[1]],&c=vertices[f[2]];
+    const double ux=b[0]-a[0],uz=b[2]-a[2],vx=c[0]-a[0],vz=c[2]-a[2];
+    const double det=ux*vz-uz*vx;
+    if(det!=0.) {
+        const double u=((x-a[0])*vz-(z-a[2])*vx)/det;
+        const double v=((z-a[2])*ux-(x-a[0])*uz)/det;
+        if(u>=-1.e-7 && v>=-1.e-7 && u+v<=1.0000001)
+            return float((level-a[1])+u*(a[1]-b[1])+v*(a[1]-c[1]));
+    }
+    return std::numeric_limits<float>::infinity();
+}
+
+// Height fields use the uppermost triangle in a vertical column.
+template<class Visit>
+void raster(const Basin& b,const std::vector<Point>& vertices,const std::vector<Face>& faces,
+            float level,Visit visit) {
+    const unsigned cells=b.size-1;
+    const double pitch=double(b.width)/cells;
+    const double left=b.x-.5*b.width,back=b.z-.5*b.width;
+    const auto index=[&](double q){return int(std::clamp(q,0.,double(cells)));};
+    for(const auto& f:faces) {
+        const auto &a=vertices[f[0]],&v=vertices[f[1]],&c=vertices[f[2]];
+        const int loX=index((std::min({a[0],v[0],c[0]})-left)/pitch);
+        const int hiX=index((std::max({a[0],v[0],c[0]})-left)/pitch+1.);
+        const int loZ=index((std::min({a[2],v[2],c[2]})-back)/pitch);
+        const int hiZ=index((std::max({a[2],v[2],c[2]})-back)/pitch+1.);
+        for(int j=loZ;j<=hiZ;++j)for(int i=loX;i<=hiX;++i) {
+            const float d=triangleDepth(vertices,f,level,left+i*pitch,back+j*pitch);
+            const unsigned k=j*b.size+i;
+            visit(k,d,f);
+        }
+    }
+}
+
 // Water can cross a triangle edge iff at least one endpoint lies below
 // the waterline. Resolve connectivity on the mesh before sampling depth:
 // even a dam narrower than one map cell must separate its two basins.
@@ -131,18 +166,6 @@ inline Basin extract(const std::vector<Point>& vertices,const std::vector<Face>&
         while(parent[i]!=i){parent[i]=parent[parent[i]];i=parent[i];}
         return i;
     };
-    const auto sample=[&](const Face& f,double x,double z) {
-        const auto &a=vertices[f[0]],&b=vertices[f[1]],&c=vertices[f[2]];
-        const double ux=b[0]-a[0],uz=b[2]-a[2],vx=c[0]-a[0],vz=c[2]-a[2];
-        const double det=ux*vz-uz*vx;
-        if(det!=0.) {
-            const double u=((x-a[0])*vz-(z-a[2])*vx)/det;
-            const double v=((z-a[2])*ux-(x-a[0])*uz)/det;
-            if(u>=-1.e-7 && v>=-1.e-7 && u+v<=1.0000001)
-                return float((level-a[1])+u*(a[1]-b[1])+v*(a[1]-c[1]));
-        }
-        return std::numeric_limits<float>::infinity();
-    };
     float seedDepth=std::numeric_limits<float>::infinity();
     unsigned seed=~0u;
     for(const auto& f:faces) {
@@ -153,7 +176,7 @@ inline Basin extract(const std::vector<Point>& vertices,const std::vector<Face>&
             if(wet!=~0u)parent[root(i)]=root(wet);
             wet=i;
         }
-        const float d=sample(f,seedX,seedZ);
+        const float d=triangleDepth(vertices,f,level,seedX,seedZ);
         if(d<seedDepth){seedDepth=d;seed=wet;}
     }
     if(seed==~0u || !(seedDepth>0.f))
@@ -177,23 +200,13 @@ inline Basin extract(const std::vector<Point>& vertices,const std::vector<Face>&
     b.width=std::max(1.f,std::max(x1-x0,z1-z0)*cells/(cells-8));
     if(!(b.width<=100000.f))throw std::runtime_error("WaterLake exceeds the shoreline map range");
     b.depth.assign(b.size*b.size,std::numeric_limits<float>::infinity());
-    const double pitch=double(b.width)/cells;
-    const double left=b.x-.5*b.width,back=b.z-.5*b.width;
-    const auto index=[&](double q){return int(std::clamp(q,0.,double(cells)));};
     std::vector<bool> inside(b.depth.size());
-    for(const auto& f:faces) {
-        const auto &a=vertices[f[0]],&v=vertices[f[1]],&c=vertices[f[2]];
-        const int loX=index((std::min({a[0],v[0],c[0]})-left)/pitch);
-        const int hiX=index((std::max({a[0],v[0],c[0]})-left)/pitch+1.);
-        const int loZ=index((std::min({a[2],v[2],c[2]})-back)/pitch);
-        const int hiZ=index((std::max({a[2],v[2],c[2]})-back)/pitch+1.);
-        const bool basin=selected(f[0]) || selected(f[1]) || selected(f[2]);
-        for(int j=loZ;j<=hiZ;++j)for(int i=loX;i<=hiX;++i) {
-            const float d=sample(f,left+i*pitch,back+j*pitch);
-            const unsigned k=j*b.size+i;
-            if(d<b.depth[k]) {b.depth[k]=d;inside[k]=basin && d>0.f;}
+    raster(b,vertices,faces,level,[&](unsigned k,float d,const Face& f) {
+        if(d<b.depth[k]) {
+            b.depth[k]=d;
+            inside[k]=d>0.f && (selected(f[0]) || selected(f[1]) || selected(f[2]));
         }
-    }
+    });
     unsigned wet=0;
     for(unsigned k=0;k<b.depth.size();++k)if(inside[k]) {
         ++wet;
@@ -212,26 +225,31 @@ inline Basin extract(const std::vector<Point>& vertices,const std::vector<Face>&
 
 // The graph and renderer run in separate processes. Publish a small,
 // immutable depth map once; frame descriptors only carry its path.
-inline std::string publish(const Basin& b) {
+inline std::string publish(const Basin& b,const std::vector<std::array<float,4>>& river={}) {
     namespace fs=std::filesystem;
     uint64_t key=14695981039346656037ULL;
     const auto bytes=b.depth.size()*sizeof(float);
     const auto data=reinterpret_cast<const char*>(b.depth.data());
     for(size_t i=0;i<bytes;++i)key=(key^static_cast<unsigned char>(data[i]))*1099511628211ULL;
+    const size_t extra=river.size()*sizeof(river[0]);
+    const auto channels=reinterpret_cast<const char*>(river.data());
+    for(size_t i=0;i<extra;++i)key=(key^static_cast<unsigned char>(channels[i]))*1099511628211ULL;
     const auto folder=fs::temp_directory_path()/"zeno-water";
     fs::create_directories(folder);
-    const auto path=folder/("lake-"+std::to_string(key)+".pfm");
-    const auto header="Pf\n"+std::to_string(b.size)+" "+std::to_string(b.size)+"\n-1.0\n";
-    if(!fs::exists(path) || fs::file_size(path)!=header.size()+bytes) {
+    const auto path=folder/(extra?"river-"+std::to_string(key)+".bin":"lake-"+std::to_string(key)+".pfm");
+    const auto header=(extra?"ZRiver1\n":"Pf\n")+std::to_string(b.size)+" "+std::to_string(b.size)+"\n-1.0\n";
+    if(!fs::exists(path) || fs::file_size(path)!=header.size()+bytes+extra) {
         auto tmp=path;tmp+="."+std::to_string(std::random_device{}())+".tmp";
         std::ofstream f(tmp,std::ios::binary);
-        f<<header;f.write(data,bytes);f.close();
+        f<<header;f.write(data,bytes);
+        if(extra)f.write(channels,extra);
+        f.close();
         std::error_code ec;
         if(f)fs::rename(tmp,path,ec);
         if(!f || ec) {
             fs::remove(tmp);
-            if(!fs::exists(path) || fs::file_size(path)!=header.size()+bytes)
-                throw std::runtime_error("Could not cache WaterLake bathymetry");
+            if(!fs::exists(path) || fs::file_size(path)!=header.size()+bytes+extra)
+                throw std::runtime_error("Could not cache water bathymetry");
         }
     }
     return path.u8string();
