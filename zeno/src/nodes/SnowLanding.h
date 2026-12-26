@@ -38,16 +38,18 @@ public:
         std::vector<Face> receiver;
         std::vector<Impact> hits;
     };
-    LandingSurface(Climate c,float depth): climate(c),depthScale(depth) {}
+    LandingSurface(Climate c,float depth,unsigned settled=0,float lost=0.f):
+        climate(c),depthScale(depth),refill(settled),melt(lost) {}
 
     void addProfile(const std::string& bytes) {
         profiles.push_back(Profile::decode(bytes));
     }
-    void stamp(const Sweep& s) {
+    void stamp(const Sweep& s,unsigned pressed=0) {
         const glm::vec3 p(s[0],s[1],s[2]),d=glm::vec3(s[3],s[4],s[5])-p;
         const float len2=d.x*d.x+d.z*d.z,a=glm::radians(s[8]);
         contacts.push_back({p,d,len2>1.e-12f?1.f/len2:0.f,.5f*s[6],.5f*s[7],
                             sinf(a),cosf(a),tanf(glm::radians(s[9])),s[10],int(s[11])});
+        contacts.back().pressed=pressed;
         if(s[12]>0.f) {
             const auto& m=profiles.at(size_t(s[12])-1);
             contacts.back().relief={m.heights.data(),m.columns,m.rows};
@@ -112,6 +114,7 @@ public:
     // where a settled piece sits. Compare the local geometry by value since
     // graph nodes can mutate their input without changing its address.
     void reuse(History& h) {
+        if(melt>0.f)return;
         if(faces.size()>4096)return;
         if(h.scale!=fine || h.depth!=depthScale || h.field.windX!=climate.windX ||
            h.field.windZ!=climate.windZ || h.field.snowCover!=climate.snowCover ||
@@ -135,16 +138,19 @@ public:
     // with a new one without re-evaluating the terrain and wind shelter.
     float cut(float x,float z,float ground,float rise,size_t first,size_t end) const {
         float result=0.f,room=field::BankReach;
+        field::TimedRelief timed;
         const auto bin=cell(x,z);
         const auto& indices=local[bin.y*side+bin.x];
         auto it=first?std::lower_bound(indices.begin(),indices.end(),first):indices.begin();
         for(;it!=indices.end() && *it<end;++it) {
             const auto i=*it;
             const auto& c=contacts[i];
-            result=field::combine(result,field::impression(c,x,z,ground,rise,
-                1.5f/(c.relief.samples?512.f:128.f),&room));
+            const float raw=field::impression(c,x,z,ground,rise,
+                1.5f/(c.relief.samples?512.f:128.f),&room);
+            if(refill)timed.add(raw,c.pressed);
+            else result=field::combine(result,raw);
         }
-        return fmaxf(result,-room);
+        return refill?timed.at(refill,room):fmaxf(result,-room);
     }
     void reserveContacts(size_t n) {contacts.reserve(n);}
     Support sample(float x,float z,float ceiling,bool compacted=true) const {
@@ -171,9 +177,11 @@ public:
         struct Stencil { float* heights; float left,back,scale; int side; };
         auto shelter=field::terrain(Stencil{h,left,back,coarse,9},x,s.y,z,n.x,n.y,n.z,wx,wz);
         const float supply=field::depth(climate,x,z,n.x,n.y,n.z,shelter);
-        const float rise=field::layerRise(supply,depthScale,fine,1.f,true);
+        const float initial=field::layerRise(supply,depthScale,fine,1.f,true);
+        const float fraction=field::remaining(supply,melt);
+        const float rise=field::thaw(initial,fraction);
         if(rise>.002f) {
-            if(compacted)s.cut=cut(x,z,s.y,rise,0,contacts.size());
+            if(compacted)s.cut=cut(x,z,s.y,initial,0,contacts.size())*field::reliefFraction(initial,rise);
             s.deposit=rise-s.cut;
             s.y+=s.deposit;
         }
@@ -416,6 +424,8 @@ private:
     }
     Climate climate;
     float depthScale,coarse=16.f,fine=64.f;
+    unsigned refill;
+    float melt;
     glm::vec2 corner{},width{1};
     std::vector<field::Contact<glm::vec3>> contacts;
     std::vector<Profile> profiles;

@@ -104,6 +104,8 @@ struct Precipitation {
     float flakeDiversity=1.f;
     int clumpMaxSize=6;
     bool meshInteraction=true;
+    bool accumulating=false;
+    bool airborne() const { return rate>0.f && visibility>0.f; }
     float wetness=.8f,snowCover=.65f;
     unsigned seed=42;
     std::array<float,2> wind{};
@@ -148,7 +150,10 @@ Precipitation readPrecipitation(const Json& j) {
     p.visibility=j.value("visibility",1.f);
     p.groundHeight=j.value("groundHeight",0.f);
     p.meshInteraction=j.value("meshInteraction",true);
-    if(p.snow)p.snowCover=j.value("snowCover",.65f);
+    if(p.snow) {
+        p.snowCover=j.value("snowCover",.65f);
+        p.accumulating=j.contains("snowfallMmPerFrame");
+    }
     else p.wetness=j.value("wetness",.8f);
     p.shutter=j.value("shutter",.00625f);
     p.opticalDistance=j.value("opticalDistance",2.f);

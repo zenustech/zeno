@@ -223,6 +223,7 @@ public:
             s.instances.push_back({instance.at("transform").get<zeno::mega::Matrix>(),instance.value("frameOffset",0.f)});
         const std::lock_guard<std::mutex> guard(registrationMutex());
         if (snow) {
+            s.snowCover=json.at("snow").at("cover");
             s.contacts=std::move(contacts);
             // Frame keys change during playback. Resolve metadata-only cache
             // deltas against the same stable object used by SurfaceScene.
@@ -385,7 +386,7 @@ public:
                 maxSbt=std::max(maxSbt,s.terrainSbt);
             }
             s.placements=megaSurfacePlacements.at(key);
-            const bool enabled=!s.snow || ((s.snow->terrain() || (s.snow->cover>0 && s.snow->depthScale>0)) &&
+            const bool enabled=!s.snow || ((s.snow->terrain() || (s.snowCover>0 && s.snow->depthScale>0)) &&
                                            !s.snow->positions.empty() && !s.snow->triangles.empty());
             settings.push_back({megaSurfaceNames.at(key),std::move(s),enabled && !megaSurfacePlacements.at(key).empty()});
         }

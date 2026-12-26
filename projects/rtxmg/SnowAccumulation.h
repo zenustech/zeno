@@ -50,13 +50,31 @@ struct Sample {
     float rise, depth, dx, dz, height, weight, shelter, cut;
 };
 
+// Thaw thin deposits first. Keep the cut and its ridges proportional to
+// the remaining layer so a deep print never opens a hole in melting snow.
+ZENO_SNOW_FN float remaining(float supply,float melt) {
+    // Retire the physical sheet while the continuous powder coat still
+    // covers the receiver. Otherwise the last lifted triangle exposes bare
+    // ground directly. Keep the transition continuous for thin deposits.
+    const float body=fmaxf(supply-.012f,.35f*supply);
+    return melt>0.f ? fmaxf(0.f,1.f-melt/fmaxf(body,1.e-8f)) : 1.f;
+}
+ZENO_SNOW_FN float thaw(float rise,float fraction) {
+    return rise>Buried && fraction<1.f ? Buried+(rise-Buried)*fraction : rise;
+}
+ZENO_SNOW_FN float reliefFraction(float initial,float rise) {
+    return initial>0.f ? fmaxf(0.f,rise)/initial : 0.f;
+}
+
 // Filter on one support surface. Compare the hit to the tangent plane at
 // each tap. A steep plane can span several texels vertically, while a step
 // of the same height must not join two unrelated surfaces.
 template<class Deposit>
-ZENO_SNOW_FN Sample lookup(const Deposit& d,float x,float y,float z,bool raised=false) {
+ZENO_SNOW_FN Sample lookup(const Deposit& d,float x,float y,float z,bool raised=false,
+                          float melt=0.f,float cut=0.f,float* fractionOut=nullptr) {
     const float gx=(x-d.left)*d.scale,gz=(z-d.back)*d.scale;
     Sample s{Buried,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    float remainingWeight=0.f;
     if(!(gx>=0.f && gz>=0.f && gx<d.side-1 && gz<d.side-1))return s;
     const int ix=int(gx),iz=int(gz);
     const float u=gx-ix,v=gz-iz;
@@ -65,16 +83,21 @@ ZENO_SNOW_FN Sample lookup(const Deposit& d,float x,float y,float z,bool raised=
         const auto a=p[j*d.side+i];
         const float dx=a.dx/SlopeUnits,dz=a.dz/SlopeUnits;
         const float h=a.height+(dx*(u-i)+dz*(v-j))/d.scale;
-        const float rise=a.rise/RiseUnits;
-        const float error=fabsf(y-h-(raised?rise:0.f));
+        const float supply=a.depth/DepthUnits;
+        const float fraction=remaining(supply,melt);
+        const float initial=a.rise/RiseUnits;
+        const float rise=thaw(initial,fraction);
+        const float relief=fractionOut?reliefFraction(initial,rise):0.f;
+        const float error=fabsf(y-h-(raised?rise-cut*relief:0.f));
         const float tap=(i?u:1.f-u)*(j?v:1.f-v);
         const float tolerance=.012f+.55f/d.scale;
         const float w=tap*smooth(2.f-error/tolerance);
         s.shelter+=tap*smooth((h-y)/tolerance-1.f);
         s.rise+=w*(rise-Buried);
-        s.depth+=w*(a.depth/DepthUnits);
-        s.dx+=w*(a.skinX/SlopeUnits);
-        s.dz+=w*(a.skinZ/SlopeUnits);
+        s.depth+=w*fmaxf(0.f,supply-melt);
+        s.dx+=w*(a.skinX/SlopeUnits+(1.f-fraction)*(dx-a.skinX/SlopeUnits));
+        s.dz+=w*(a.skinZ/SlopeUnits+(1.f-fraction)*(dz-a.skinZ/SlopeUnits));
+        if(fractionOut)remainingWeight+=w*relief;
         s.height+=w*h;
         s.weight+=w;
     }
@@ -83,6 +106,7 @@ ZENO_SNOW_FN Sample lookup(const Deposit& d,float x,float y,float z,bool raised=
     if(s.weight>0.f) {
         const float inv=1.f/s.weight;
         s.depth*=inv*(1.f-s.shelter); s.dx*=inv; s.dz*=inv; s.height*=inv;
+        if(fractionOut)*fractionOut=remainingWeight*inv;
     }
     return s;
 }
@@ -90,36 +114,46 @@ ZENO_SNOW_FN Sample lookup(const Deposit& d,float x,float y,float z,bool raised=
 constexpr int TileCells=64, TilePitch=TileCells+3;
 constexpr float CutUnits=RiseUnits;
 
+ZENO_SNOW_FN float recover(float cut,float fill) {
+    return copysignf(fmaxf(0.f,fabsf(cut)-fill),cut);
+}
+
 // Apply the same physical cut to the sampled geometry and the coat. A ray
 // hitting the compressed sheet must test support against its original height.
 template<class Deposit>
 ZENO_SNOW_FN Sample surfaceSample(const Deposit& d,float x,float y,float z,bool raised=false) {
     const auto& t=d.tracks;
-    if(!t.tiles)return lookup(d,x,y,z,raised);
+    if(!t.tiles)return lookup(d,x,y,z,raised,t.melt);
     const float u=(x-t.left)*t.scale,v=(z-t.back)*t.scale;
     if(!(u>=0 && v>=0 && u<t.width*TileCells && v<t.height*TileCells))
-        return lookup(d,x,y,z,raised);
+        return lookup(d,x,y,z,raised,t.melt);
     const int ix=int(u),iz=int(v);
     const int tile=t.tiles[(iz/TileCells)*t.width+ix/TileCells];
-    if(!tile)return lookup(d,x,y,z,raised);
+    if(!tile)return lookup(d,x,y,z,raised,t.melt);
     const auto* data=t.cuts+(tile-1)*TilePitch*TilePitch+
         (1+iz%TileCells)*TilePitch+1+ix%TileCells;
     const float a=u-ix,b=v-iz;
+    // Remove the settled depth before interpolation, including the halo
+    // for centred differences. Untouched tiles never need a time-step pass.
+    const float fill=t.epochs ? float(t.refill-t.epochs[tile-1]) : 0.f;
     auto read=[&](int i) {
         const auto* p=data+i;
-        return ((1-b)*((1-a)*p[0]+a*p[1])+b*((1-a)*p[TilePitch]+a*p[TilePitch+1]))/CutUnits;
+        auto tap=[&](int k){return fill>0.f ? recover(p[k],fill) : float(p[k]);};
+        return ((1-b)*((1-a)*tap(0)+a*tap(1))+b*((1-a)*tap(TilePitch)+a*tap(TilePitch+1)))/CutUnits;
     };
     const float cut=read(0);
-    Sample s=lookup(d,x,raised?y+cut:y,z,raised);
+    float fraction=1.f;
+    Sample s=t.melt>0.f ? lookup(d,x,y,z,raised,t.melt,cut,&fraction)
+                        : lookup(d,x,raised?y+cut:y,z,raised);
     if(s.weight>0.f && s.rise>0.f) {
-        const float removed=fminf(cut,s.rise);
+        const float removed=fminf(cut*fraction,s.rise);
         s.cut=removed;
         // Keep a thin compressed skin. A grazing contact cannot expose
         // the ground under a thicker neighbouring sample.
         s.depth*=1.f-removed/fmaxf(.001f,s.rise);
         s.rise-=removed;
-        s.dx-=.5f*t.scale*(read(1)-read(-1));
-        s.dz-=.5f*t.scale*(read(TilePitch)-read(-TilePitch));
+        s.dx-=.5f*t.scale*fraction*(read(1)-read(-1));
+        s.dz-=.5f*t.scale*fraction*(read(TilePitch)-read(-TilePitch));
     }
     return s;
 }
@@ -228,6 +262,7 @@ struct Contact {
   int shape;
   Relief relief{};
   float roll=0.f;
+  unsigned pressed=0;
 };
 
 // A later pass through a ridge must still cut the snow. Keep the deepest
@@ -235,6 +270,26 @@ struct Contact {
 ZENO_SNOW_FN float combine(float a,float b) {
   return (a>0.f || b>0.f) ? fmaxf(a,b) : fminf(a,b);
 }
+
+// Resolve overlapping presses at the last contact with this *sample*.
+// Neighbouring tiles can have different epochs. Picking the winning sign
+// at tile time instead could resurrect a buried ridge on just one side.
+struct TimedRelief {
+  unsigned last=0,cutEnd=0,bankEnd=0;
+  ZENO_SNOW_FN void add(float raw,unsigned pressed) {
+    const unsigned units=unsigned(fabsf(raw)*CutUnits+.5f);
+    if(!units)return;
+    last=last>pressed?last:pressed;
+    auto& end=raw>0.f?cutEnd:bankEnd;
+    const unsigned limit=pressed+units;
+    end=end>limit?end:limit;
+  }
+  ZENO_SNOW_FN float at(unsigned now,float room) const {
+    if(cutEnd>last)return cutEnd>now?float(cutEnd-now)/CutUnits:0.f;
+    if(bankEnd<=last)return 0.f;
+    return -recover(fminf(room,float(bankEnd-last)/CutUnits),float(now-last)/CutUnits);
+  }
+};
 
 // A compressed edge has a shoulder on both sides of the contact line.
 // Use the same outer bound when binning the sweep into the sparse map.

@@ -220,6 +220,7 @@ bool SurfaceScene::update(OptixDeviceContext context, unsigned maxSbt,
         const auto& u=a.field.tracks;
         const auto& v=b.field.tracks;
         return u.tiles==v.tiles && u.cuts==v.cuts && u.left==v.left && u.back==v.back &&
+               u.epochs==v.epochs && u.refill==v.refill && u.melt==v.melt &&
                u.scale==v.scale && u.width==v.width && u.height==v.height &&
                a.field.layer == b.field.layer && a.field.side == b.field.side &&
                a.field.left == b.field.left && a.field.back == b.field.back &&

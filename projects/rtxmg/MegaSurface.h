@@ -22,11 +22,11 @@ struct SnowSource {
   std::vector<UV> cornerUVs;
   bool terrain() const { return !terrainMaterial.empty(); }
   std::array<float,2> wind{};
-  float cover = 0, depthScale = 1;
+  float depthScale = 1;
   unsigned seed = 0;
   bool coatReceiver = false;
   bool sameField(const SnowSource& b) const {
-    return wind==b.wind && cover==b.cover && depthScale==b.depthScale && seed==b.seed &&
+    return wind==b.wind && depthScale==b.depthScale && seed==b.seed &&
            coatReceiver==b.coatReceiver && terrainMaterial==b.terrainMaterial;
   }
 };
@@ -35,8 +35,14 @@ struct SnowSource {
 struct SnowContacts {
   std::vector<zeno::snow::Sweep> spans;
   std::vector<zeno::snow::Profile> profiles;
+  // Cumulative settled depth, in the same units as the signed relief tiles.
+  std::vector<unsigned> pressed;
+  unsigned refill=0;
+  float melt=0.f;
+  void retireBuried(float depthScale);
   bool operator==(const SnowContacts& b) const {
-    return spans==b.spans && profiles==b.profiles;
+    return refill==b.refill && melt==b.melt && pressed==b.pressed &&
+           spans==b.spans && profiles==b.profiles;
   }
 };
 inline bool sameContacts(const std::shared_ptr<const SnowContacts>& a,
@@ -52,6 +58,7 @@ struct SurfaceSettings {
   std::vector<InstancePlacement> instances;
   std::vector<Matrix> placements;
   std::shared_ptr<const SnowSource> snow;
+  float snowCover = 0;
   std::shared_ptr<const SnowContacts> contacts;
   unsigned terrainSbt = 0;
   bool operator==(const SurfaceSettings &b) const;

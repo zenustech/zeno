@@ -172,7 +172,7 @@ __global__ void finishNormals(Cell* layer,int side,float scale) {
 }
 
 template<class Project>
-inline Deposit prepareField(const SnowSource& settings,const MeshSource& mesh,Buffer& layer,
+inline Deposit prepareField(const SnowSource& settings,float cover,const MeshSource& mesh,Buffer& layer,
                             const Buffer& points,const Buffer& faces,cudaStream_t stream,Project project) {
   auto lo=mesh.frames[0].front(),hi=lo;
   for(const auto& point:mesh.frames[0])for(int k:{0,2}) {
@@ -195,7 +195,7 @@ inline Deposit prepareField(const SnowSource& settings,const MeshSource& mesh,Bu
   layer.reserve(n*n*sizeof(Cell),stream);
   Map fine{ptr<float>(high.p),left,back,coarseScale*stride,n};
   Map coarse{ptr<float>(low.p),left,back,coarseScale,side};
-  Field field{coarse,settings.wind[0],settings.wind[1],settings.cover,settings.seed};
+  Field field{coarse,settings.wind[0],settings.wind[1],cover,settings.seed};
   hits.reserve(n*n*sizeof(Hit),stream);
   auto* hit=ptr<Hit>(hits.p);
   check(cudaMemsetAsync(hit,0,n*n*sizeof(Hit),stream));
@@ -215,9 +215,9 @@ inline Deposit prepareField(const SnowSource& settings,const MeshSource& mesh,Bu
   return {ptr<Cell>(layer.p),left,back,fine.scale,n,{}};
 }
 
-inline Deposit prepare(const SnowSource& settings,const MeshSource& mesh,Buffer& layer,
+inline Deposit prepare(const SnowSource& settings,float cover,const MeshSource& mesh,Buffer& layer,
                        const Buffer& points,const Buffer& faces,unsigned count,cudaStream_t stream) {
-  return prepareField(settings,mesh,layer,points,faces,stream,[&](Map map,Hit* hits){
+  return prepareField(settings,cover,mesh,layer,points,faces,stream,[&](Map map,Hit* hits){
     projectReceivers<<<count,128,0,stream>>>(map,hits,ptr<float3>(points.p),ptr<zeno_mega_surface::Face>(faces.p));
   });
 }
@@ -245,9 +245,14 @@ __global__ void carve(Deposit d,const TileJob* jobs,const Stamp* stamps,short* c
       const float y=a.height+((x-d.left-ix/d.scale)*a.dx+(z-d.back-iz/d.scale)*a.dz)/SlopeUnits;
       const auto s=lookup(d,x,y,z);
       float room=BankReach;
-      if(s.rise>.002f)for(unsigned i=0;i<job.count;++i)
-        cut=combine(cut,impression(stamps[job.first+i],x,z,s.height,s.rise,1.5f/t.scale,&room));
-      cut=fmaxf(cut,-room);
+      TimedRelief timed;
+      if(s.rise>.002f)for(unsigned i=0;i<job.count;++i) {
+        const auto& stamp=stamps[job.first+i];
+        const float raw=impression(stamp,x,z,s.height,s.rise,1.5f/t.scale,&room);
+        if(t.epochs)timed.add(raw,stamp.pressed);
+        else cut=combine(cut,raw);
+      }
+      cut=t.epochs?timed.at(t.epochs[job.slot],room):fmaxf(cut,-room);
     }
   }
   cuts[job.slot*TilePitch*TilePitch+k]=short(__float2int_rn(cut*CutUnits));
@@ -259,21 +264,35 @@ struct TrackMap {
   using Tracks=zeno_mega_surface::SnowTracks;
   struct Tile {
     int slot=-1;
+    unsigned epoch=0;
     std::vector<unsigned> spans;
   };
   using Tiles=std::map<std::pair<int,int>,Tile>;
   Tiles cached;
-  Buffer directory,depths,relief;
+  Buffer directory,depths,relief,epochs;
   Tracks field{};
   std::shared_ptr<const SnowContacts> history;
-  void update(Deposit d,const std::shared_ptr<const SnowContacts>& contacts,cudaStream_t stream) {
-    if(sameContacts(history,contacts))return;
-    if(!contacts) {
-      history.reset(); field={}; cached.clear();
-      directory.release(stream); depths.release(stream); relief.release(stream);
+  void update(Deposit d,const std::shared_ptr<const SnowContacts>& contacts,cudaStream_t stream,bool newLayer) {
+    if(!newLayer && sameContacts(history,contacts))return;
+    // A new weather sample alone does not invalidate bins, profiles or
+    // carved pages. Both banks can seek in either direction independently.
+    if(!newLayer && history && contacts && history->spans==contacts->spans &&
+       history->pressed==contacts->pressed && history->profiles==contacts->profiles) {
+      field.refill=contacts->refill;
+      field.melt=contacts->melt;
+      history=contacts;
       return;
     }
-    const bool unchanged=history && history->profiles==contacts->profiles;
+    if(!contacts || contacts->spans.empty()) {
+      history=contacts; field={}; cached.clear();
+      if(contacts)field.melt=contacts->melt;
+      directory.release(stream); depths.release(stream); relief.release(stream); epochs.release(stream);
+      return;
+    }
+    const bool timed=!contacts->pressed.empty();
+    if(timed && contacts->pressed.size()!=contacts->spans.size())
+      throw std::runtime_error("Missing snow contact timestamps");
+    const bool unchanged=!newLayer && history && history->profiles==contacts->profiles;
     if(!unchanged) {
       std::vector<short> samples;
       for(const auto& p:contacts->profiles)
@@ -310,6 +329,7 @@ struct TrackMap {
           stamp.relief=profiles.at(size_t(s[12])-1);
           stamp.roll=s[13];
         }
+        if(timed)stamp.pressed=contacts->pressed[shapes.size()];
         shapes.push_back(stamp);
         const float pad=.6f*(s[6]+s[7])+4.f/scale+BankReach;
         const float span=d.side/d.scale;
@@ -346,14 +366,16 @@ struct TrackMap {
           const float t=fminf(1.f,fmaxf(0.f,(x*step.x+z*step.z)*stamp.invLength2));
           const float dx=x-t*step.x,dz=z-t*step.z;
           if(dx*dx+dz*dz>reach*reach)continue;
-          bins[{i,j}].spans.push_back(unsigned(shapes.size()-1));
+          auto& tile=bins[{i,j}];
+          tile.spans.push_back(unsigned(shapes.size()-1));
+          tile.epoch=std::max(tile.epoch,stamp.pressed);
           if(bins.size()>1536){retry=true;break;}
         }
         if(retry)break;
       }
       if(!retry)break;
     }
-    if(bins.empty()){field={};cached.clear();history=contacts;return;}
+    if(bins.empty()){field={};field.melt=contacts->melt;cached.clear();history=contacts;return;}
     const int w=x1-x0+1,h=z1-z0+1;
     std::vector<unsigned short> pages(w*h);
     std::vector<TileJob> jobs;
@@ -363,18 +385,22 @@ struct TrackMap {
     // the frame's contact list, without relying on presentation order.
     const size_t bytes=bins.size()*TilePitch*TilePitch*sizeof(short);
     std::vector<bool> used(bins.size());
-    if(unchanged && field.scale==scale && depths.bytes>=bytes) {
+    if(unchanged && history->pressed.empty()==contacts->pressed.empty() && field.scale==scale && depths.bytes>=bytes) {
       for(auto& [coord,tile]:bins) {
         const auto old=cached.find(coord);
         if(old==cached.end() || size_t(old->second.slot)>=used.size())continue;
         const auto& prev=old->second.spans;
         if(prev.size()==tile.spans.size() && std::equal(prev.begin(),prev.end(),tile.spans.begin(),
-            [&](unsigned a,unsigned b){return history->spans[a]==contacts->spans[b];})) {
+            [&](unsigned a,unsigned b){return history->spans[a]==contacts->spans[b] &&
+                (!timed || history->pressed[a]==contacts->pressed[b]);})) {
           tile.slot=old->second.slot;
           used[tile.slot]=true;
         }
       }
     }
+    // Bake relative to the last press in a tile, never the time at which
+    // this camera first saw it. This also makes cold seeks deterministic.
+    std::vector<unsigned> times(timed?bins.size():0);
     unsigned next=0;
     for(auto& [coord,tile]:bins) {
       const int x=coord.first-x0,z=coord.second-z0;
@@ -385,14 +411,18 @@ struct TrackMap {
         for(auto i:tile.spans)stamps.push_back(shapes[i]);
       }
       pages[z*w+x]=static_cast<unsigned short>(1+tile.slot);
+      if(timed)times[tile.slot]=tile.epoch;
     }
     Buffer work,source;
     work.upload(jobs,stream);
     source.upload(stamps,stream);
     directory.upload(pages,stream);
+    if(timed)epochs.upload(times,stream);
+    else epochs.release(stream);
     depths.reserve(bytes,stream);
     d.tracks={ptr<unsigned short>(directory.p),ptr<short>(depths.p),
-              d.left+x0*TileCells/scale,d.back+z0*TileCells/scale,scale,w,h};
+              d.left+x0*TileCells/scale,d.back+z0*TileCells/scale,scale,w,h,
+              contacts->refill,timed?ptr<unsigned>(epochs.p):nullptr,contacts->melt};
     if(!jobs.empty()) {
       carve<<<dim3((TilePitch*TilePitch+127)/128,unsigned(jobs.size())),128,0,stream>>>(
           d,ptr<TileJob>(work.p),ptr<Stamp>(source.p),ptr<short>(depths.p));

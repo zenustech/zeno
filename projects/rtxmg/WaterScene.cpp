@@ -455,7 +455,7 @@ unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
         if(!s)continue;
         auto& field=fields[f.name];
         if(field.receivers.empty())field.settings=f;
-        if(f.visibility<=0.f || f.rate<=0.f || (f.snow ? f.meltTime==0.f : s->rainRate<=0.f))continue;
+        if(!f.airborne() || (f.snow ? f.meltTime==0.f : s->rainRate<=0.f))continue;
         // Only rain synchronizes with the published ripple clock. Snow
         // reads the latest surface without forcing a rebuild or pausing its own clock.
         nearbyWaterPlacements(*s,{camera.eye.x,camera.eye.y,camera.eye.z},[&](const mega::Affine& world) {
@@ -477,7 +477,17 @@ unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
     }
     bool active=false,snow=false,rain=false;
     for(const auto& [key,f]:fields) {
-        if(f.settings.rate<=0.f || f.settings.visibility<=0.f || !width || !height)continue;
+        // Deposits persist after a storm, without a particle buffer or a
+        // camera-relative collision map. Rain still follows visible drops.
+        const auto& field=f.settings;
+        if(weather && field.meshInteraction && field.snow && (field.airborne() || field.accumulating)
+           && field.snowCover>weather->snowCover) {
+            weather->snowCover=field.snowCover;
+            weather->windX=field.wind[0];
+            weather->windZ=field.wind[1];
+            weather->snowSeed=field.seed;
+        }
+        if(!field.airborne() || !width || !height)continue;
         if(!active) {
             size_t n=size_t(width)*height;
             if(pixels!=n) {
@@ -493,15 +503,7 @@ unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
         zeno_water_device::WeatherMap map{};
         if(weather && f.settings.meshInteraction) {
             map=weather->map;
-            if(f.settings.snow) {
-                if(f.settings.snowCover>weather->snowCover) {
-                    weather->snowCover=f.settings.snowCover;
-                    weather->windX=f.settings.wind[0];
-                    weather->windZ=f.settings.wind[1];
-                    weather->snowSeed=f.settings.seed;
-                }
-            }
-            else if(f.settings.wetness>weather->wetness) {
+            if(!f.settings.snow && f.settings.wetness>weather->wetness) {
                 // The dominant wet layer uses the same events as the airborne drops.
                 weather->wetness=f.settings.wetness;
                 weather->filmRain=f.settings.rainField();
@@ -512,7 +514,7 @@ unsigned long long* PrecipitationRuntime::project(const SceneRuntime* water,
     }
     if(!active) {
         clear();
-        if(weather)*weather={};
+        if(weather)weather->map={};
     }
     else if(!snow && flakes){meshes.reset();check(cudaFreeAsync(flakes,0));flakes=nullptr;}
     if(!rain && rainWorkspace){rainMesh.reset();check(cudaFreeAsync(rainWorkspace,0));rainWorkspace=nullptr;}

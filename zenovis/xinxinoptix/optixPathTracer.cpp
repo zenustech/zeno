@@ -1855,10 +1855,10 @@ inline std::optional<bool> compiledShaderSharcSupport;
 inline std::optional<unsigned> compiledWaterFeatures;
 
 // The same emitter may be shared with water or published on its own.
-static unsigned meshWeatherFeatures() {
+static unsigned meshWeatherFeatures(bool airborneOnly=false) {
     unsigned features=0;
     const auto include=[&](const zeno::water::Precipitation& f) {
-        if(f.meshInteraction && f.rate>0.f && f.visibility>0.f)
+        if(f.meshInteraction && (f.airborne() || (!airborneOnly && f.accumulating)))
             features |= f.snow ? OptixUtil::ShaderFeatureMeshSnow : OptixUtil::ShaderFeatureMeshRain;
     };
     for(const auto& field:defaultScene.weatherFields)include(field.second);
@@ -3340,7 +3340,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
             lighting.ambient=std::max(0.f,p.envavg*p.sky_strength-peak)*.07957747f;
         }
         auto& weather=state.params.meshWeather;
-        if(p.handle && usesMeshWeather() && defaultScene.hasPrecipitationReceivers()) {
+        if(p.handle && meshWeatherFeatures(true) && defaultScene.hasPrecipitationReceivers()) {
             using Map=zeno_water_device::WeatherMap;
             static_assert(Map::side%3==0);
             auto& precipitation=defaultScene.precipitation;

@@ -400,9 +400,19 @@ struct GraphicsManager {
                     std::shared_ptr<zeno::mega::SnowContacts> contacts;
                     if(settings.contains("snow")) {
                         const auto& field=settings.at("snow");
-                        if(field.contains("contacts") && !field.at("contacts").empty()) {
+                        const float melt=field.value("melt",0.f);
+                        if(!(melt>=0.f && std::isfinite(melt)))throw std::runtime_error("Invalid snow melt");
+                        if(melt>0.f || field.contains("contacts")) {
                             contacts=std::make_shared<zeno::mega::SnowContacts>();
-                            for(const auto& item:field.at("contacts")) {
+                            contacts->melt=melt;
+                            contacts->refill=field.value("refill",0u);
+                        }
+                        if(field.contains("contacts")) {
+                            const auto& sweeps=field.at("contacts");
+                            if(contacts->refill && field.at("pressed").size()!=sweeps.size())
+                                throw std::runtime_error("Invalid snow contact times");
+                            for(size_t k=0;k<sweeps.size();++k) {
+                                const auto& item=sweeps.at(k);
                                 // Legacy graph caches hold analytic 12-value sweeps.
                                 if(item.size()!=12 && item.size()!=14)
                                     throw std::runtime_error("Invalid snow contact");
@@ -416,13 +426,20 @@ struct GraphicsManager {
                                     contacts->profiles.push_back(zeno::snow::Profile::decode(ud.get2<std::string>(key)));
                                 }
                                 zeno::snow::appendSweep(contacts->spans,span);
+                                if(contacts->refill) {
+                                    const unsigned stamp=field.at("pressed").at(k).get<unsigned>();
+                                    if(stamp>contacts->refill || stamp>std::numeric_limits<unsigned>::max()-65536u)
+                                        throw std::runtime_error("Invalid snow contact time");
+                                    contacts->pressed.resize(contacts->spans.size(),stamp);
+                                    contacts->pressed.back()=stamp;
+                                }
                             }
                         }
                         snow=std::make_shared<zeno::mega::SnowSource>();
                         snow->wind=field.at("wind").get<std::array<float,2>>();
-                        snow->cover=field.at("cover");
                         snow->seed=unsigned(field.at("seed").get<int>());
                         snow->depthScale=field.at("depthScale");
+                        if(contacts)contacts->retireBuried(snow->depthScale);
                         snow->coatReceiver=field.value("coatReceiver",false);
                         snow->terrainMaterial=ud.get2<std::string>("terrainMaterial","");
                         snow->positions.reserve(prim_in0->size());

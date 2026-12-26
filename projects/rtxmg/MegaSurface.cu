@@ -25,8 +25,29 @@
 namespace zeno::mega {
 using namespace surface;
 using namespace zeno_mega_surface;
+void SnowContacts::retireBuried(float depthScale) {
+  // The supply bound includes the full wind, drift and hollow terms.
+  // Drop fully buried stamps only from this frame's active set. Earlier
+  // frames retain their own paths for seeking and camera-independent replay.
+  using namespace zeno_water_device::accumulation;
+  if(!refill && melt<.1f)return;
+  const float limit=ceilf(fmaxf(BankReach,.1f*depthScale)*CutUnits);
+  size_t kept=0;
+  if(melt<.1f)for(size_t i=0;i<spans.size();++i) {
+    if(float(refill-pressed[i])>=limit)continue;
+    spans[kept]=spans[i];
+    pressed[kept++]=pressed[i];
+  }
+  spans.resize(kept);
+  pressed.resize(kept);
+  if(!kept) {
+    profiles.clear();
+    refill=0;
+  }
+}
+
 bool SurfaceSettings::operator==(const SurfaceSettings &b) const {
-  return sameContacts(contacts,b.contacts) &&
+  return snowCover==b.snowCover && sameContacts(contacts,b.contacts) &&
          std::tie(source, frame, edgePixels, budgetMiB, sbt, terrainSbt, subdivision,
                   sourceMaterials, playback, instances, placements, snow) ==
          std::tie(b.source, b.frame, b.edgePixels, b.budgetMiB, b.sbt, b.terrainSbt,
@@ -98,9 +119,8 @@ struct MeshGPU {
   std::shared_ptr<const MeshSource> mesh;
   SurfaceTopology topology;
   Buffer frames, faces, minimumRates, patches, nodes, indices, materials;
-  Buffer snowLayer, terrainPoints;
-  bool terrain = false, paired = false;
-  snow::Deposit deposit{};
+  Buffer terrainPoints;
+  bool terrain = false, snowReceiver = false;
   StencilGPU quadrangulation, refinement;
   DeferredStencils deferred;
   bool linear = false, haveMaterials = false, opaqueShadows = false;
@@ -109,7 +129,7 @@ struct MeshGPU {
           cudaStream_t stream,const SnowSource* snowSource)
       : mesh(std::move(source)), linear(!subd || mesh->bilinear) {
     terrain = snowSource && snowSource->terrain();
-    paired = terrain && snowSource->cover > 0 && snowSource->depthScale > 0;
+    snowReceiver = snowSource && !terrain;
     topology = snowSource && !terrain ? snowTopology(*mesh) :
                linear ? makeLinearTopology(*mesh) : makeSurfaceTopology(*mesh);
     if (topology.faces.empty())
@@ -121,8 +141,6 @@ struct MeshGPU {
                             mesh->frames[f].data(), bytes,
                             cudaMemcpyHostToDevice, stream));
     faces.upload(topology.faces, stream);
-    if(snowSource && !terrain)
-      deposit=snow::prepare(*snowSource,*mesh,snowLayer,frames,faces,unsigned(topology.faces.size()),stream);
     if (!linear) {
       const size_t count = topology.faces.size();
       minimumRates.reserve(count, stream);
@@ -830,7 +848,14 @@ struct SurfaceRuntime::Impl {
     std::unique_ptr<PoseCorners> corners;
     std::unique_ptr<MotionPose> motion;
   };
+  struct SnowLayer {
+    Buffer storage;
+    snow::Deposit field{};
+    float cover = -1.f;
+  };
   struct ModelBank {
+    std::shared_ptr<SnowLayer> snow;
+    bool paired = false;
     snow::TrackMap tracks;
     Buffer control, quad, refined, rates, offsets, prefix, transforms, storage;
     struct Span {
@@ -1209,7 +1234,7 @@ Evaluation SurfaceRuntime::Impl::evaluation(const Bank &b, size_t i, bool displa
   const auto &m = *b.models[i];
   return {ptr<Face>(mesh.faces.p), ptr<Patch>(mesh.patches.p), ptr<Node>(mesh.nodes.p),
           ptr<int>(mesh.indices.p), ptr<float3>(mesh.terrain ? mesh.terrainPoints.p : m.refined.p), ptr<Material>(mesh.materials.p),
-          mesh.linear || (!mesh.terrain && mesh.deposit.layer), mesh.mesh->frames.size() > 1, displace, mesh.deferred};
+          mesh.linear || mesh.snowReceiver, mesh.mesh->frames.size() > 1, displace, mesh.deferred};
 }
 CornerSample *SurfaceRuntime::Impl::cornerSamples(size_t i) const {
   const auto &cache = models[i].corners;
@@ -1227,13 +1252,8 @@ void SurfaceRuntime::Impl::evaluatePose(Bank &b, size_t i, const SurfaceSettings
   if(!mesh.terrain || !mesh.terrainPoints.p) {
     ++p.evaluatedPoses;
     evaluatePoints(mesh, sample, m.control, m.quad, m.refined, p.stream, &p.buildPool);
-    if(mesh.terrain) {
+    if(mesh.terrain)
       mesh.terrainPoints.swap(m.refined);
-      mesh.deposit=snow::prepareField(*settings.snow,*mesh.mesh,mesh.snowLayer,
-          mesh.frames,mesh.faces,p.stream,[&](snow::Map map,snow::Hit* hits) {
-            projectTerrain<<<faces,96,0,p.stream>>>(p.evaluation(b,i,false),map,hits);
-          });
-    }
   }
   if (withCorners && !mesh.linear) {
     if (!model.corners)
@@ -1291,11 +1311,11 @@ void SurfaceRuntime::Impl::queueSelection() {
         effective, ptr<unsigned>(m.rates.p), ptr<unsigned>(p.templateSizes.p), count,
         ptr<FaceOffset>(m.offsets.p), prefix, p.active >= 0
             ? ptr<unsigned>(p.banks[p.active].models[i]->rates.p) : nullptr,
-        p.models[i].mesh->deposit.scale, m.tracks.field, reliefRatio, p.selection.rateLimit,
+        m.snow ? m.snow->field.scale : 0.f, m.tracks.field, reliefRatio, p.selection.rateLimit,
         p.selection.refineTracks);
     receipt.prefix = prefix;
     receipt.blocks = blocks;
-    receipt.paired = p.models[i].mesh->paired;
+    receipt.paired = m.paired;
     needsScan = true;
   }
   if (needsScan) {
@@ -1522,7 +1542,7 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
         fillTrianglePoints<<<(3 * faceCount + 127) / 128, 128, 0, p.stream>>>(
             p.evaluation(b, i, settings.sourceMaterials), faceCount, ptr<float3>(positions), ptr<Vertex>(m.attributes.p));
       } else {
-        const bool terrainOnly = mesh.terrain && !mesh.paired;
+        const bool terrainOnly = mesh.terrain && !m.paired;
         describeClusters<<<(faceCount + 127) / 128, 128, 0, p.stream>>>(
             faceCount, ptr<unsigned>(m.rates.p), ptr<FaceOffset>(m.offsets.p), ptr<Counts>(m.prefix.p),
             ptr<CUdeviceptr>(p.templateHandles.p),
@@ -1532,9 +1552,9 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
                 clusterOffset,
             ptr<unsigned>(p.templateSizes.p), m.clas.p,
             ptr<CUdeviceptr>(clasBatch.destinations.p) + clusterOffset);
-        const unsigned grids=mesh.paired ? count/2 : count;
-        const unsigned vertices=unsigned(mesh.paired ? m.total.vertices/2 : m.total.vertices);
-        if(mesh.paired) {
+        const unsigned grids=m.paired ? count/2 : count;
+        const unsigned vertices=unsigned(m.paired ? m.total.vertices/2 : m.total.vertices);
+        if(m.paired) {
           describeTerrain<<<(grids+127)/128,128,0,p.stream>>>(grids,vertices,m.total.clasBytes/2,
               settings.terrainSbt,ptr<Cluster>(m.clusters.p),
               ptr<OptixClusterAccelBuildInputTemplatesArgs>(clasBatch.args.p)+clusterOffset,
@@ -1545,11 +1565,11 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
             ptr<unsigned>(m.rates.p),
             ptr<Cluster>(m.clusters.p),
             ptr<float3>(positions), ptr<Vertex>(m.attributes.p));
-        if(mesh.deposit.layer && !terrainOnly) {
-          auto deposit=mesh.deposit;
+        if(m.snow && !terrainOnly) {
+          auto deposit=m.snow->field;
           deposit.tracks=m.tracks.field;
           snow::displace<<<(vertices+127)/128,128,0,p.stream>>>(
-              deposit,vertices,ptr<float3>(positions),ptr<Vertex>(m.attributes.p),mesh.paired);
+              deposit,vertices,ptr<float3>(positions),ptr<Vertex>(m.attributes.p),m.paired);
           check(cudaGetLastError());
         }
       }
@@ -1583,7 +1603,7 @@ void SurfaceRuntime::Impl::finishSelection(OptixDeviceContext context, bool wait
                          unsigned(mesh.mesh->materialTable.size()),
                          unsigned(settings.sourceMaterials),
                          unsigned(settings.sourceMaterials && mesh.opaqueShadows),
-                         mesh.terrain ? (mesh.paired ? count/2 : 0u) : (mesh.deposit.layer ? count : 0u)});
+                         mesh.terrain ? (m.paired ? count/2 : 0u) : (m.snow ? count : 0u)});
   }
   b.tessellateEnd.record(p.stream);
   if (gridTotals.clusters) {
@@ -1683,7 +1703,8 @@ bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
   if (impl->source.frameCount <= 1)
     settings.frame = 0;
   auto &p = *impl;
-  const bool contactChange=!sameContacts(settings.contacts,p.planned.contacts);
+  const bool contactChange=settings.snowCover!=p.planned.snowCover ||
+                           !sameContacts(settings.contacts,p.planned.contacts);
   bool newPose = p.updates == 0 || contactChange;
   for (const auto &model : p.models) {
     const auto frames = unsigned(model.mesh->mesh->frames.size());
@@ -1870,8 +1891,36 @@ bool SurfaceRuntime::update(OptixDeviceContext context, unsigned maxSbt,
     // pose before rays, retaining overlap rather than adding display latency.
     if (mesh.linear || !cached)
       p.evaluatePose(b, i, settings, !mesh.linear);
-    if(mesh.deposit.layer && (!mesh.terrain || mesh.paired))
-      m.tracks.update(mesh.deposit,settings.contacts,p.stream);
+    if (settings.snow) {
+      // A changing cover affects deposition and contact depths, not the
+      // subdivision cage. Share a constant field, but never overwrite one
+      // still visible to rays tracing the front bank.
+      const float cover = settings.snowCover;
+      m.paired = mesh.terrain && cover > 0 && settings.snow->depthScale > 0;
+      const bool dirty = !m.snow || m.snow->cover != cover;
+      if (dirty) {
+        const auto front = p.active < 0 ? nullptr : p.banks[p.active].models[i]->snow;
+        if (front && front->cover == cover) {
+          m.snow = front;
+        } else {
+          if (!m.snow || m.snow == front)
+            m.snow = std::make_shared<Impl::SnowLayer>();
+          auto &layer = *m.snow;
+          const auto count = unsigned(t.faces.size());
+          if (mesh.terrain) {
+            layer.field = snow::prepareField(*settings.snow,cover,*mesh.mesh,layer.storage,
+                mesh.frames,mesh.faces,p.stream,[&](snow::Map map,snow::Hit* hits) {
+                  projectTerrain<<<count,96,0,p.stream>>>(p.evaluation(b,i,false),map,hits);
+                });
+          } else {
+            layer.field = snow::prepare(*settings.snow,cover,*mesh.mesh,layer.storage,
+                mesh.frames,mesh.faces,count,p.stream);
+          }
+          layer.cover = cover;
+        }
+      }
+      m.tracks.update(m.snow->field,settings.contacts,p.stream,dirty);
+    }
     if (mesh.linear)
       continue;
     const auto faces = unsigned(t.faces.size());
@@ -2082,9 +2131,10 @@ void SurfaceRuntime::appendSnowFields(const std::vector<Matrix> &placements,
   if (impl->active < 0) return;
   for (size_t i=0;i<impl->models.size();++i) {
     const auto &model=impl->models[i];
-    auto field=model.mesh->deposit;
-    if (!field.layer) continue;
-    field.tracks=impl->banks[impl->active].models[i]->tracks.field;
+    const auto &bank=*impl->banks[impl->active].models[i];
+    if (!bank.snow) continue;
+    auto field=bank.snow->field;
+    field.tracks=bank.tracks.field;
     for (const auto &local : model.transforms) {
       auto append = [&](const Matrix &world) {
         if (!visible(world)) return;
@@ -2129,6 +2179,7 @@ SurfaceStats SurfaceRuntime::statistics() const {
                b.instanceModels.bytes + b.ias.bytes + b.temp.bytes + b.deviceReceipts.bytes +
                b.clasBuild.bytes() + b.triangleBuild.bytes() + b.gasBuild.bytes();
   std::set<const MeshGPU *> seen;
+  std::set<const Impl::SnowLayer *> layers;
   for (const auto &model : p.models) {
     if (model.corners)
       s.bytes += model.corners->samples.bytes;
@@ -2136,7 +2187,7 @@ SurfaceStats SurfaceRuntime::statistics() const {
         model.motion->control.bytes+model.motion->quad.bytes;
     const auto &mesh = *model.mesh;
     if (seen.insert(&mesh).second)
-      s.bytes += mesh.frames.bytes + mesh.faces.bytes + mesh.minimumRates.bytes + mesh.snowLayer.bytes +
+      s.bytes += mesh.frames.bytes + mesh.faces.bytes + mesh.minimumRates.bytes +
                  mesh.patches.bytes + mesh.terrainPoints.bytes +
                  mesh.nodes.bytes + mesh.indices.bytes + mesh.materials.bytes +
                  mesh.quadrangulation.offsets.bytes +
@@ -2145,11 +2196,14 @@ SurfaceStats SurfaceRuntime::statistics() const {
                  mesh.refinement.offsets.bytes + mesh.refinement.indices.bytes +
                  mesh.refinement.weights.bytes;
     for (const auto &m : model.snapshots)
-      if (m)
+      if (m) {
+        if (m->snow && layers.insert(m->snow.get()).second) s.bytes += m->snow->storage.bytes;
         s.bytes += m->control.bytes + m->quad.bytes + m->refined.bytes +
                    m->rates.bytes + m->offsets.bytes + m->prefix.bytes +
                    m->transforms.bytes + m->tracks.directory.bytes + m->tracks.depths.bytes + m->tracks.relief.bytes +
+                   m->tracks.epochs.bytes +
                    m->storage.bytes + m->gasHandle.bytes;
+      }
   }
   return s;
 }

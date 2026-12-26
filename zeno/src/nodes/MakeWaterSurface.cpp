@@ -11,9 +11,12 @@
 #include <glm/gtc/quaternion.hpp>
 #include "SnowDisturbance.h"
 #include "SnowContactMesh.h"
+#include "Snowfall.h"
 
 namespace zeno {
 struct MakePrecipitation : INode {
+    snow::Snowfall snowfall;
+
     void apply() override {
         auto bounded=[&](const char* name,float low,float high) {
             const auto v=get_input2<float>(name);
@@ -27,27 +30,43 @@ struct MakePrecipitation : INode {
         const auto wind=get_input2<vec2f>("wind");
         if(!(std::abs(wind[0])<=20.f && std::abs(wind[1])<=20.f))
             throw std::runtime_error("Invalid precipitation wind");
+        const auto* state=getGlobalState();
+        const bool animate=get_input2<bool>("animate");
+        const float rate=bounded("rate",0.f,100.f);
         double time=bounded("time",-1.e8f,1.e8f);
-        if(get_input2<bool>("animate")) {
-            const auto* state=getGlobalState();
+        if(animate) {
             time+=double(state->frameid)*state->frame_time+state->frame_time_elapsed;
         }
         const float loop=bounded("loopDuration",0.f,1.e6f);
         if(loop>0.f && loop<1.f)throw std::runtime_error("Precipitation loop must be at least one second");
         nlohmann::json settings{
             {"name",name},{"type",kind},{"time",time},{"loopDuration",loop},
-            {"rate",bounded("rate",0.f,100.f)},{"wind",{wind[0],wind[1]}},
+            {"rate",rate},{"wind",{wind[0],wind[1]}},
             {"visibility",bounded("visibility",0.f,4.f)},{"seed",get_input2<int>("seed")},
             {"shutter",bounded("shutter",0.f,.05f)},
             {"groundHeight",bounded("groundHeight",-1.e6f,1.e6f)},
             {"meshInteraction",get_input2<bool>("meshInteraction")}
         };
+        const float accumulation=kind=="Snow"?get_input2<float>("accumulationRate",0.f):0.f;
+        if(!(accumulation>=0.f && std::isfinite(accumulation)))
+            throw std::runtime_error("Snow accumulation rate must be finite and nonnegative");
+        if(!accumulation)snowfall.clear();
         if(kind=="Rain") {
             settings["wetness"]=bounded("wetness",0.f,1.f);
             settings["diameter"]=bounded("dropDiameter",1.f,5.f);
             settings["opticalDistance"]=bounded("opticalDistance",0.f,16.f);
         } else {
-            settings["snowCover"]=bounded("snowCover",0.f,1.f);
+            float cover=bounded("snowCover",0.f,1.f);
+            if(accumulation>0.f) {
+                const double step=animate?std::max(0.,double(state->frame_time)):0.;
+                const double perFrame=step*accumulation*rate/100.;
+                const double mm=snowfall.update(state->frameid,perFrame);
+                // field::depth uses 64 mm per unit of supply, before local
+                // wind, shelter, slope, melt and the receiver's depthScale.
+                cover=float(std::min(1.,cover+mm/64.));
+                settings["snowfallMmPerFrame"]=perFrame;
+            }
+            settings["snowCover"]=cover;
             settings["diameter"]=bounded("flakeDiameter",1.f,40.f);
             settings["flakeDiversity"]=bounded("flakeDiversity",0.f,1.f);
             settings["speed"]=bounded("fallSpeed",.1f,4.f);
@@ -69,7 +88,7 @@ ZENDEFNODE(MakePrecipitation,{
     {{"string","objectName","Weather","Use a unique name for each independent field. Share this output across pools."},
      {"enum Rain Snow","type","Rain"},
      {"float","rate","24","Rain impacts per square metre per second or relative snowfall density, 0 to 100."},
-     {"float","visibility","1","Airborne opacity multiplier from 0 to 4. Zero leaves only rain ripples."},
+     {"float","visibility","1","Airborne opacity multiplier from 0 to 4. Zero still allows ripples and automatic snow accumulation."},
      {"vec2f","wind","0.54,0.43","Horizontal air velocity in world X and Z, metres per second."},
      {"bool","meshInteraction","1","Land on exposed scene geometry near the camera. Overhangs shelter surfaces below."},
      {"float","groundHeight","0","Fallback elevation in metres where no receiving mesh or connected water is present."},
@@ -86,7 +105,8 @@ ZENDEFNODE(MakePrecipitation,{
      {"float","clumping","0.68","Chance that a flake forms a clump, from 0 (never) to 1 (always) when clumpMaxSize is at least 2."},
      {"int","clumpMaxSize","6","Maximum flakes per clump, including the first (1 to 7). Set 1 to disable clumping. Sizes vary randomly from 2 to the limit."},
      {"float","meltTime","1.25","Seconds for individual flakes to melt after landing, 0 to 4. Zero disables settling."},
-     {"float","snowCover","0.65","Existing snow cover on exposed opaque meshes, 0 to 1. Animate to build up or melt the layer."},
+     {"float","snowCover","0.65","Initial or manually animated snow cover, 0 to 1. Set to zero to begin with bare ground."},
+     {"float","accumulationRate","0","Fresh snow in mm/s at rate 100, before terrain depthScale. Zero uses manual cover only. Animate rate to stop or restart snowfall. The particle loop and time offset do not reset deposits."},
      {"group-line","Animation"},
      {"bool","animate","1","Use the timeline clock."},
      {"float","time","0","Seconds or timeline offset."},
@@ -286,6 +306,9 @@ struct SnowInteractor : INode {
         const vec2f footprint=detailed && shape==0?size+vec2f(2.f*snow::soleMargin):size;
         std::vector<Segment> segments;
         std::vector<int> frames;
+        // The spray uses first contact. Recovery starts when a stationary
+        // sole or wheel lifts, without re-emitting powder while planted.
+        std::vector<int> lastPress;
         const Pose* previous=nullptr;
         const Pose* lastPose=nullptr;
         float roll=0.f;
@@ -318,6 +341,7 @@ struct SnowInteractor : INode {
                        a.size[0]==b.size[0] && a.size[1]==b.size[1] &&
                        std::equal(s.begin(),s.begin()+3,s.begin()+3)) {
                         previous=&b;
+                        lastPress.back()=b.frame;
                         continue;
                     }
                     if(connected)s[8]=tangent;
@@ -329,17 +353,23 @@ struct SnowInteractor : INode {
                 }
             }
             previous=&b;
-            if(!segments.empty() && segments.back()==s)continue;
+            if(!segments.empty() && segments.back()==s) {
+                lastPress.back()=b.frame;
+                continue;
+            }
             // Keep the emission clock until the receiver has measured the
             // work of each step. Only the persistent map coalesces runs.
             segments.push_back(s);
             frames.push_back(b.frame);
+            lastPress.push_back(b.frame);
         }
         auto result=std::make_shared<PrimitiveObject>();
         if(detailed && !segments.empty())
             result->userData().set("snowProfile",bake(get_input<PrimitiveObject>("contactMesh"),footprint,shape==2));
         result->userData().set2("snowContacts",nlohmann::json(segments).dump());
         result->userData().set2("snowFrames",nlohmann::json(frames).dump());
+        if(previous)lastPress.back()=frame;
+        if(lastPress!=frames)result->userData().set2("snowLastPress",nlohmann::json(lastPress).dump());
         set_output("xform",motion(pose,get_input2<std::string>("snowRetention"),
                                   *result,frame,getGlobalState()->frame_time,detailed));
         set_output("contact",std::move(result));
@@ -365,6 +395,10 @@ ZENDEFNODE(SnowInteractor,{
 // A snow layer is a separately shaded surface. Keep the original primitives
 // intact, including when a receiver also feeds another scene branch.
 struct MakeSnowSurface : INode {
+    // Track contacts need the amount already settled at each past press.
+    // Keep the change points locally instead of serializing a growing history.
+    snow::Snowfall snowfall;
+
     snow::LandingSurface::History landings;
     // A porous aggregate shared by the pieces and the finer powder. Small
     // rounded grains leave real gaps for transmission and partial shadows.
@@ -425,6 +459,17 @@ struct MakeSnowSurface : INode {
         const auto name=get_input2<std::string>("objectName");
         const float edge=get_input2<float>("edgePixels");
         const float thickness=get_input2<float>("depthScale");
+        const float refillRate=get_input2<float>("refillRate");
+        const float meltRate=get_input2<float>("meltRate");
+        const int start=get_input2<int>("weatherStartFrame");
+        const auto* state=getGlobalState();
+        if(!(refillRate>=0.f && std::isfinite(refillRate) && meltRate>=0.f && std::isfinite(meltRate)))
+            throw std::runtime_error("Snow weathering rates must be finite and nonnegative");
+        // Evaluate the weather clock from the graph frame, not the last
+        // displayed frame. Keep slow accumulation below one tile unit.
+        const double step=std::max(0.,double(state->frame_time))*.001;
+        auto elapsed=[&](int frame){return std::max(0.,double(frame)-start)*step;};
+        const float melt=thickness>0.f?float(std::min(.1,elapsed(state->frameid)*meltRate/thickness)):0.f;
         const int budget=get_input2<int>("geometryBudgetMiB");
         if(name.empty() || !(edge>=.5f && edge<=256.f) ||
            !(thickness>=0.f && thickness<=10.f) || budget<64)
@@ -433,6 +478,7 @@ struct MakeSnowSurface : INode {
         auto wind=get_input2<vec2f>("wind");
         int seed=get_input2<int>("seed");
         bool coatReceiver=false;
+        double mmPerFrame=-1.;
         if(has_input("precipitation")) {
             const auto field=get_input<PrimitiveObject>("precipitation");
             const auto settings=nlohmann::json::parse(field->userData().get2<std::string>("precipitationSettings"));
@@ -440,9 +486,19 @@ struct MakeSnowSurface : INode {
             cover=settings.at("snowCover").get<float>();
             wind={settings.at("wind")[0].get<float>(),settings.at("wind")[1].get<float>()};
             seed=settings.at("seed").get<int>();
-            coatReceiver=settings.value("meshInteraction",false) && settings.at("visibility").get<float>()>0.f &&
-                         settings.at("rate").get<float>()>0.f;
+            mmPerFrame=settings.value("snowfallMmPerFrame",-1.);
+            coatReceiver=settings.value("meshInteraction",false) && (mmPerFrame>=0. ||
+                         (settings.at("visibility").get<float>()>0.f && settings.at("rate").get<float>()>0.f));
         }
+        if(mmPerFrame>=0. && has_input("interactors"))snowfall.update(state->frameid,mmPerFrame);
+        else snowfall.clear();
+        const double initial=snowfall.at(start);
+        auto settled=[&](int frame){
+            const double fresh=std::max(0.,snowfall.at(frame)-initial)*thickness*.001;
+            const double metres=elapsed(frame)*refillRate+fresh;
+            return unsigned(std::min(double(UINT_MAX-65536u),metres*snow::field::CutUnits));
+        };
+        const unsigned refill=settled(state->frameid);
         if(!(cover>=0.f && cover<=1.f && std::abs(wind[0])<=20.f && std::abs(wind[1])<=20.f))
             throw std::runtime_error("Invalid snow surface cover or wind");
         auto layer=std::make_shared<PrimitiveObject>();
@@ -490,6 +546,12 @@ struct MakeSnowSurface : INode {
             {"snow",{{"cover",cover},{"wind",{wind[0],wind[1]}},{"seed",seed},{"depthScale",thickness},
                      {"coatReceiver",coatReceiver}}}};
         auto clumps=std::make_shared<PrimitiveObject>();
+        // A static receiver can have animated precipitation even without
+        // contact or melt. Keep the geometry delta, refresh its settings.
+        layer->userData().set2("animatedMetadata",1);
+        if(meltRate>0.f) {
+            settings["snow"]["melt"]=melt;
+        }
         // A zero transform is invisible to the scene builder. Keep the shared
         // mesh present on frame zero, and each falling piece at a stable index
         // for motion vectors even as earlier pieces land.
@@ -497,7 +559,6 @@ struct MakeSnowSurface : INode {
         clumps->verts[0]=vec3f(0);
         for(auto key:{"r0","r1","r2"})clumps->verts.add_attr<vec3f>(key)[0]=vec3f(0);
         if(has_input("interactors")) {
-            layer->userData().set2("animatedMetadata",1);
             size_t baseId=0,source=0;
             snow::Disturbance disturbed(getGlobalState()->frameid,getGlobalState()->frame_time);
             std::vector<snow::Launch> launches;
@@ -522,13 +583,33 @@ struct MakeSnowSurface : INode {
                 std::vector<int> frames;
                 if(prim->userData().has("snowFrames"))
                     frames=nlohmann::json::parse(prim->userData().get2<std::string>("snowFrames")).get<std::vector<int>>();
+                std::vector<int> last;
+                if(refill && prim->userData().has("snowLastPress")) {
+                    last=nlohmann::json::parse(prim->userData().get2<std::string>("snowLastPress")).get<std::vector<int>>();
+                    if(last.size()!=frames.size() || last.size()!=spans.size())
+                        throw std::runtime_error("Invalid snow hold history");
+                }
                 std::vector<snow::Sweep> path;
-                for(auto& span:spans) {
-                    auto s=span.get<snow::Sweep>();
+                std::vector<int> times;
+                for(size_t k=0;k<spans.size();++k) {
+                    auto s=spans[k].get<snow::Sweep>();
                     if(s[12]!=0)s[12]=float(id);
                     path.push_back(s);
+                    if(!last.empty()) {
+                        times.push_back(frames[k]);
+                        if(last[k]>frames[k]) {
+                            path.push_back(snow::heldEndpoint(s));
+                            times.push_back(last[k]);
+                        }
+                    }
                 }
-                disturbed.add(path,frames,source++);
+                if(!last.empty())frames.swap(times);
+                disturbed.add(path,frames,source++,!refill);
+                if(refill && !path.empty()) {
+                    settings["snow"]["refill"]=refill;
+                    for(size_t k=0;k<path.size();++k)
+                        settings["snow"]["pressed"].push_back(frames.empty()?0u:settled(frames[k]));
+                }
                 for(const auto& span:path)settings["snow"]["contacts"].push_back(span);
                 if(coatReceiver && cover>0 && thickness>0 && prim->size()) {
                     const auto& ids=prim->verts.attr<int>("id");
@@ -554,9 +635,9 @@ struct MakeSnowSurface : INode {
                 for(const auto& item:list->arr)add(item);
             else add(inputContacts);
             if(!launches.empty() || (cover>0.f && thickness>0.f && disturbed.active())) {
-                snow::LandingSurface surface({wind[0],wind[1],cover,unsigned(seed)},thickness);
+                snow::LandingSurface surface({wind[0],wind[1],cover,unsigned(seed)},thickness,refill,melt);
                 for(const auto& profile:profiles)surface.addProfile(profile->value);
-                disturbed.prepare(surface);
+                disturbed.prepare(surface,settled);
                 surface.project(layer->verts,layer->tris,launches,disturbed.lower,disturbed.upper);
                 surface.reuse(landings);
                 std::vector<snow::Piece> pieces;
@@ -601,7 +682,11 @@ ZENDEFNODE(MakeSnowSurface,{
      {"int","geometryBudgetMiB","64","Budget for both adaptive grid banks, minimum 64 MiB."},
      {"bool","smoothTerrain","0","Include the smooth +Y terrain in this output. Bind its material before this node and the snow material after it. Do not add the input mesh separately."},
      {"group-line","Standalone snow"},
-     {"float","snowCover","0.65"},{"vec2f","wind","0.54,0.43"},{"int","seed","42"}},
+     {"float","snowCover","0.65"},{"vec2f","wind","0.54,0.43"},{"int","seed","42"},
+     {"group-line","Weathering"},
+     {"float","refillRate","0","Extra track refill in mm/s in addition to automatic snowfall. Zero lets precipitation alone fill tracks and soften ridges."},
+     {"float","meltRate","0","Snow depth lost in mm/s across this receiver. Thin deposits disappear first."},
+     {"int","weatherStartFrame","0","First frame of track recovery and melt. The connected field controls ground accumulation independently."}},
     {{"primitive","prim"},{"primitive","clumpMesh","","Bind the snow material to this shared mesh for kicked-up powder and snow shed from rolling objects."},
      {"primitive","clumpXforms","","Connect to xforms on the dynamic scene node for clumpMesh. Keep its mesh unchanged and animate the matrices."}},{},{"primitive"},
 });

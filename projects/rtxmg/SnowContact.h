@@ -14,6 +14,17 @@ namespace zeno::snow {
 // one-based profile index (zero for analytic stamps), signed initial roll.
 using Sweep = std::array<float,14>;
 
+// Refresh only the resting footprint, never the entire approach. Retain
+// the original tangent and evaluate the tread at the end of the roll.
+inline Sweep heldEndpoint(Sweep s) {
+    if(s[11]==2 && s[12]) {
+        const float yaw=s[8]*.01745329252f;
+        s[13]+=((s[3]-s[0])*sinf(yaw)+(s[5]-s[2])*cosf(yaw))/(.5f*s[7]);
+    }
+    std::copy_n(s.begin()+3,3,s.begin());
+    return s;
+}
+
 // Store only the path in the animation cache. Resolve the motion of a tilted
 // sole before either the GPU carves the field or falling snow tests a landing.
 // The previous endpoint supplies the initial angles of a connected step.

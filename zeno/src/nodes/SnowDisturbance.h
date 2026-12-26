@@ -8,7 +8,7 @@ namespace zeno::snow {
 class Disturbance {
     static constexpr int grains=3;
     struct Step {
-        int frame;
+        int frame,lastPress;
         size_t source,first,end;
         Sweep path;
         float speed;
@@ -54,7 +54,7 @@ public:
         return int(n)*slots*2*grains;
     }
     bool active() const {return lower.x<=upper.x;}
-    void add(std::vector<Sweep>& path,const std::vector<int>& frames,size_t source) {
+    void add(std::vector<Sweep>& path,const std::vector<int>& frames,size_t source,bool merge=true) {
         if(!frames.empty() && frames.size()!=path.size())throw std::runtime_error("Invalid snow contact history");
         for(size_t k=0;k<path.size();++k) {
             const auto& s=path[k];
@@ -62,7 +62,11 @@ public:
             const int64_t age=int64_t(now)-frame;
             const size_t first=stamps.size();
             appendSweep(stamps,s);
-            if(first==stamps.size())continue;
+            if(first==stamps.size()) {
+                if(!merge && !steps.empty() && steps.back().source==source)
+                    steps.back().lastPress=frame;
+                continue;
+            }
             float speed=0;
             if(k && age>=0 && age<slots && dt>0 && age*dt<lifetime && finish(path[k-1])==start(s)) {
                 const auto v=finish(s)-start(s);
@@ -74,19 +78,21 @@ public:
                     upper=glm::max(upper,glm::vec2(s[3],s[5])+pad);
                 }
             }
-            steps.push_back({frame,source,first,stamps.size(),s,speed});
+            steps.push_back({frame,frame,source,first,stamps.size(),s,speed});
         }
-        coalesce(path);
+        if(merge)coalesce(path);
     }
 
     // Stable ordering also accounts for a rear wheel entering an impression
     // from another interactor. Each step compares only with earlier cuts.
-    void prepare(LandingSurface& surface) {
+    template<class Clock>
+    void prepare(LandingSurface& surface,Clock settled) {
         std::stable_sort(steps.begin(),steps.end(),[](const Step& a,const Step& b){return a.frame<b.frame;});
         surface.reserveContacts(stamps.size());
         size_t index=0;
         for(auto& step:steps) {
-            for(size_t i=step.first;i<step.end;++i)surface.stamp(stamps[i]);
+            for(size_t i=step.first;i<step.end;++i)
+                surface.stamp(stamps[i],settled(i+1==step.end?step.lastPress:step.frame));
             const size_t count=step.end-step.first;
             step.first=index;
             step.end=index+=count;

@@ -88,6 +88,9 @@ struct SnowTracks {
   const short *cuts; // Positive compression, negative piled snow.
   float left, back, scale;
   int width, height;
+  unsigned refill;
+  const unsigned *epochs; // Depth at last contact, one per occupied tile.
+  float melt; // Lost supply in metres, before depthScale.
 };
 struct SnowDeposit {
   const SnowCell *layer;
