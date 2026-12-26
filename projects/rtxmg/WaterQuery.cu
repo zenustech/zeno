@@ -238,7 +238,7 @@ struct QueryField::Impl {
         check(cudaMemcpyAsync(input.data,probes,n*sizeof(Probe),cudaMemcpyHostToDevice,stream));
         query<<<(n+127)/128,128,0,stream>>>(surface,rates,input.data,output.data,n,rest,
                                            s.rainField(-rainStep),s.rainField(rainStep),s.shore.current,
-                                           s.shore.riverBlocks && s.shore.height>0.f?swash.terrain:nullptr);
+                                           s.shore.riverBlocks?swash.terrain:nullptr);
         check(cudaGetLastError());
         check(cudaMemcpyAsync(results,output.data,n*sizeof(Contact),cudaMemcpyDeviceToHost,stream));
         check(cudaStreamSynchronize(stream));

@@ -305,8 +305,12 @@ struct Swash {
         const auto& a=s.shore;
         const float dx=a.width/(n-1);
         std::vector<unsigned> tiles;
+        std::vector<riverbank::Response> response;
         bank={};
-        if(a.riverBlocks)bank.prepare(data,map.river.data(),n,dx,a.height,tiles);
+        if(a.riverBlocks) {
+            response=riverbank::currentField(data,map.river.data(),n,dx,a.height);
+            bank.prepare(data,response,n,a.height,tiles);
+        }
         std::vector<int> lookup(a.riverBlocks?0:data.size(),-1);
         std::vector<Cell> cells;
         for(unsigned i=0;i<lookup.size();++i) {
@@ -320,7 +324,7 @@ struct Swash {
             const auto k=c.texel;
             c.west=lookup[k-1];c.east=lookup[k+1];c.south=lookup[k-n];c.north=lookup[k+n];
         }
-        const size_t fieldSize=data.size()+map.river.size()+(tiles.size()+3)/4;
+        const size_t fieldSize=data.size()+map.river.size()+(tiles.size()+response.size()+3)/4;
         const size_t bytes=fieldSize*sizeof(float4)+cells.size()*(sizeof(Cell)+3*sizeof(Sheet)+3*sizeof(float2));
         map.size=0;
         const size_t rootBytes=map.roots.size()*sizeof(Patch);
@@ -330,9 +334,13 @@ struct Swash {
         if(rootBytes)check(cudaMemcpyAsync(start,map.roots.data(),rootBytes,cudaMemcpyHostToDevice,stream));
         river=map.river.empty()?nullptr:terrain+data.size();
         if(river)check(cudaMemcpyAsync(river,map.river.data(),map.river.size()*sizeof(float4),cudaMemcpyHostToDevice,stream));
-        if(!tiles.empty()) {
-            bank.tiles=reinterpret_cast<unsigned*>(river+map.river.size());
-            check(cudaMemcpyAsync(bank.tiles,tiles.data(),tiles.size()*sizeof(unsigned),cudaMemcpyHostToDevice,stream));
+        if(river) {
+            bank.response=reinterpret_cast<riverbank::Response*>(river+map.river.size());
+            check(cudaMemcpyAsync(bank.response,response.data(),response.size()*sizeof(response[0]),cudaMemcpyHostToDevice,stream));
+            if(!tiles.empty()) {
+                bank.tiles=reinterpret_cast<unsigned*>(bank.response+response.size());
+                check(cudaMemcpyAsync(bank.tiles,tiles.data(),tiles.size()*sizeof(unsigned),cudaMemcpyHostToDevice,stream));
+            }
         }
         auto* band=reinterpret_cast<Cell*>(terrain+fieldSize);
         // Keep the float2 arrays aligned for an odd number of active cells.

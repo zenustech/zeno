@@ -478,11 +478,11 @@ ZENDEFNODE(WaterRiver,{
      {"prim","terrain","","Optional +Y terrain for depth and shore foam. Add it to the scene separately."},
      {"enum Centerline BankPairs","guideType","Centerline","One point per station or consecutive left/right pairs. Pairs use their mean elevation."},
      {"float","width","6","Full channel width in metres. A float width vertex attribute overrides this on centerlines."},
-     {"float","currentSpeed","1.5","Downstream current in metres per second. Zero disables the current."},
+     {"float","currentSpeed","1.5","Reference downstream speed in m/s. Depth, channel width and obstacles change the local flow. Zero disables the current."},
      {"int","resolution","256","Channel samples and depth cells. Power of two from 32 to 1024."},
-     {"float","shoreHeight","-1","Bank disturbance height in metres. -1 follows the spectrum, 0 disables bank foam and surges."},
-     {"float","shorePeriod","3","Lifetime of a drifting bank foam pattern in seconds, from 1 to 60."},
-     {"float","foam","1","Shoreline foam strength from 0 to 2."}},
+     {"float","shoreHeight","-1","Bank and rapid disturbance height in metres. -1 follows the spectrum, 0 disables surges and river foam."},
+     {"float","shorePeriod","3","Lifetime of a drifting river foam pattern in seconds, from 1 to 60."},
+     {"float","foam","1","Foam on banks, around obstacles and in rapids, from 0 to 2."}},
     {{"prim","surface","","Connect to water interactions or BindMaterial."}},{},{"water"}});
 
 struct WaterShore : INode {

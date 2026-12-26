@@ -1,5 +1,5 @@
 #pragma once
-#include "WaterShore.cuh"
+#include "WaterRiverFlow.cuh"
 
 namespace zeno::water::shore::riverbank {
 
@@ -13,7 +13,24 @@ struct Forcing {
     float time,phase,cycle;
     float3 k;
     float amplitude;
+    const Response* response;
 };
+
+// Compute the source before backtracing, so a sample crossing multiple
+// cells sees the current discharge everywhere. Only the solver reads bed.
+static __global__ void entrain(float4* bed,const Response* response,unsigned count,float speed) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count)return;
+    auto& p=bed[i];
+    const auto r=response[i];
+    // Squared Froude number. Suppress whitewater below the onset of
+    // critical flow. A separating wake also mixes at subcritical speeds.
+    const float fr2=speed*speed*(p.y*p.y+p.z*p.z)/(9.81f*fmaxf(.045f,p.x));
+    const float breaking=ramp(.36f,1.85f,fr2);
+    const float powered=ramp(.12f,1.9f,speed);
+    const float source=.79f*r.shoal*breaking+.91f*r.lee+.67f*r.drop;
+    p.w=(2.f*r.bank+powered*fminf(source,255.f))*(1.f/255.f);
+}
 
 __device__ inline float4 at(const Forcing& f,float x,float z) {
     x=fminf(float(f.n-1),fmaxf(0.f,x));z=fminf(float(f.n-1),fmaxf(0.f,z));
@@ -58,9 +75,9 @@ __device__ inline float parcel(float x,float z,float u,float v,float t) {
 
 __device__ inline float coverage(const Forcing& f,float x,float z,float4 p) {
     const float h=f.height;
-    if(h<=0.f || f.strength<=0.f || p.x<=-.24f*h || p.x>=2.9f*h)return 0.f;
+    if(h<=0.f || f.strength<=0.f || p.x<=-.24f*h || (p.x>=2.9f*h && p.w<=0.f))return 0.f;
     const float wet=ramp(-.24f*h,.17f*h,p.x);
-    const float outer=1.f-ramp(1.25f*h,2.9f*h,p.x);
+    const float outer=1.f-ramp(1.25f*h,2.9f*h,p.x)*(1.f-ramp(0.f,.055f,p.w));
     const float retained=history(f,x,z,p);
     const float u=p.y*f.speed*f.cycle,v=p.z*f.speed*f.cycle;
     x*=f.step;z*=f.step;
@@ -68,9 +85,25 @@ __device__ inline float coverage(const Forcing& f,float x,float z,float4 p) {
     const float a=parcel(x,z,u,v,t-.5f);
     const float b=parcel(x+13.1f,z-6.7f,u,v,t-floorf(t+.5f));
     const float noiseBand=a+(b-a)*ramp(0.f,1.f,fabsf(2.f*t-1.f));
-    const float lace=ramp(.38f,.74f,noiseBand+.052f*retained);
+    const float lace=ramp(.38f,.74f,noiseBand+.052f*fminf(retained,1.f));
     const float energy=.86f*retained+.14f*p.w;
     return 1.f-expf(-f.strength*wet*outer*energy*(.022f+1.87f*lace));
+}
+
+// A transition from a supercritical approach to a subcritical pool
+// supports a stationary roller. Use the conjugate-depth ratio to limit
+// the rise, leaving the authored grade and far-field water level intact.
+__device__ inline float jump(const Forcing& f,unsigned i,float4 p) {
+    const float v2=p.y*p.y+p.z*p.z;
+    const float speed2=f.speed*f.speed;
+    const float pool=speed2*v2/(9.81f*fmaxf(.045f,p.x));
+    if(pool>=1.24f || v2<.025f || p.x<=0.f)return 0.f;
+    const float reach=fmaxf(f.step,.45f)*rsqrtf(v2)/f.step;
+    const auto u=at(f,float(i%f.n)-reach*p.y,float(i/f.n)-reach*p.z);
+    if(u.x<=0.f || u.y*p.y+u.z*p.z<=0.f)return 0.f;
+    const float fr2=speed2*(u.y*u.y+u.z*u.z)/(9.81f*fmaxf(.045f,u.x));
+    const float rise=.5f*u.x*(sqrtf(1.f+8.f*fr2)-3.f);
+    return ramp(0.f,f.height,rise)*(1.f-ramp(.52f,1.24f,pool));
 }
 
 // Evaluate the river directly, without the ocean breaker pulse. Preserve
@@ -83,7 +116,10 @@ static __global__ void surface(Forcing f,const float4* coordinates,float4* out,u
     if(contact)contact[i]={};
     const float H=f.height;
     const float edge=ramp(0.f,1.5f*f.step,q.w);
-    const float gain=edge*(H>0.f?ramp(-.28f*H,1.75f*H,p.x):ramp(0.f,f.step,p.x));
+    const auto response=f.response[i];
+    const float active=ramp(.12f,1.9f,f.speed);
+    const float fall=active*response.drop*(1.f/255.f);
+    const float gain=edge*(H>0.f?ramp(-.28f*H,1.75f*H,p.x):ramp(0.f,f.step,p.x))*(1.f-.84f*fall);
     float level=q.x,rate=0.f;
     if(edge>0.f && p.x>-.4f*H) {
         const float x=q.y-f.speed*f.time,z=q.z;
@@ -95,6 +131,16 @@ static __global__ void surface(Forcing f,const float4* coordinates,float4* out,u
         const float a=f.amplitude*gain;
         level+=a*(.86f*s0+.65f*s1+.49f*s2);
         rate-=f.speed*a*(.86f*f.k.x*c0+.65f*f.k.y*c1+.49f*f.k.z*c2);
+        if(H>0.f && (response.shoal || response.lee || response.drop)) {
+            const float air=fmaxf(0.f,p.w-2.f*response.bank*(1.f/255.f));
+            const float roller=jump(f,i,p);
+            const float force=edge*ramp(.04f*H,1.9f*H,p.x)*fminf(.46f*p.x,H)*fminf(1.f,air+.43f*roller);
+            // Pin a crest to the obstruction while smaller waves pass
+            // through it. Track the derivative for the buoyancy query.
+            const float wave=.35f*s0+.23f*s1+.22f*s2;
+            level+=force*(.31f+.58f*roller-.47f*fall+wave);
+            rate-=force*f.speed*(.35f*f.k.x*c0+.23f*f.k.y*c1+.22f*f.k.z*c2);
+        }
         if(H>0.f && p.x<2.f*H) {
             // Irregular small surges travel down the guide. They fade
             // into the submerged ripples instead of cresting in unison.
@@ -105,7 +151,7 @@ static __global__ void surface(Forcing f,const float4* coordinates,float4* out,u
         }
     }
     float wash=0.f;
-    if(contact && H>0.f && p.x>-.52f*H && p.x<2.9f*H) {
+    if(contact && H>0.f && p.x>-.52f*H && (p.x<2.9f*H || p.w>0.f)) {
         const float c=coverage(f,float(i%f.n),float(i/f.n),p);
         // Wetness belongs to exposed sand and the draining film. The
         // submerged bed is already attenuated by water transmission.
@@ -137,47 +183,24 @@ static __global__ void refine(Forcing f,const unsigned* tiles,unsigned count,uns
 }
 
 struct Band {
+    Response* response=nullptr;
     unsigned* tiles=nullptr;
     unsigned count=0,rate=0;
     size_t samples() const {return rate?size_t(count)*(rate+1)*(rate+1):0;}
-    void prepare(std::vector<float4>& data,const float4* guide,unsigned n,float dx,float H,
+    void prepare(const std::vector<float4>& data,const std::vector<Response>& flow,unsigned n,float H,
                  std::vector<unsigned>& active) {
         if(H<=0.f)return;
-        const auto* sections=guide+n;
-        const auto* coords=sections+n;
-        const float scale=(n-1)/sections[n-1].y;
-        const auto smooth=[](float t) {
-            t=std::clamp(t,0.f,1.f);
-            return t*t*(3.f-2.f*t);
-        };
-        for(unsigned z=1;z+1<n;++z)for(unsigned x=1;x+1<n;++x) {
-            const unsigned i=z*n+x;
-            auto& p=data[i];
-            if(p.x<=-.8f*H)continue;
-            const float u=std::clamp(coords[i].y*scale,0.f,float(n-1));
-            const unsigned j=std::min(unsigned(u),n-2);
-            const float tx=sections[j].z+(u-j)*(sections[j+1].z-sections[j].z);
-            const float tz=sections[j].w+(u-j)*(sections[j+1].w-sections[j].w);
-            const float gx=(data[i+1].x-data[i-1].x)*(.5f/dx);
-            const float gz=(data[i+n].x-data[i-n].x)*(.5f/dx);
-            const float slope=std::hypot(gx,gz),inv=1.f/std::max(.04f,slope);
-            const float nx=gx*inv,nz=gz*inv,dot=nx*tx+nz*tz;
-            const float lateral=dot*(1.f-smooth(p.x/(2.6f*H)));
-            const float speed=.16f+.84f*smooth(p.x/(2.85f*H));
-            p.y=speed*(tx-lateral*nx);
-            p.z=speed*(tz-lateral*nz);
-            const float impact=std::max(0.f,-dot);
-            const float shear=smooth((slope-.065f)*3.f);
-            const float shelter=1.f-.98f*smooth((dot-.02f)*1.75f);
-            p.w=(.062f+.52f*shear+1.14f*impact)*shelter*smooth((p.x/H+.18f)*3.f)*
-                (1.f-smooth((p.x/H-.35f)/1.48f));
-        }
         // Include all corners straddling the band. Shared boundaries are
         // evaluated at the same coordinates in both adjacent tiles.
         for(unsigned z=0;z+1<n;++z)for(unsigned x=0;x+1<n;++x) {
             const unsigned i=z*n+x;
             const float a=data[i].x,b=data[i+1].x,c=data[i+n].x,d=data[i+n+1].x;
-            if(std::min({a,b,c,d})<2.9f*H && std::max({a,b,c,d})>-.18f*H)active.push_back(i);
+            const auto rapid=[&](unsigned j) {
+                const auto r=flow[j];
+                return r.lee || r.shoal || r.drop;
+            };
+            if((std::min({a,b,c,d})<2.9f*H && std::max({a,b,c,d})>-.18f*H) ||
+               rapid(i) || rapid(i+1) || rapid(i+n) || rapid(i+n+1))active.push_back(i);
         }
         count=unsigned(active.size());
         // Bound extra storage per render bank to 6 MiB for broad flats.
@@ -186,7 +209,7 @@ struct Band {
         if(!rate)active.clear();
     }
 
-    ShoreField update(const Settings& s,unsigned n,const float4* data,const float4* guide,
+    ShoreField update(const Settings& s,unsigned n,float4* data,const float4* guide,
                       float4* out,uint2* contact,cudaStream_t stream) const {
         const auto& a=s.shore;
         const float dx=a.width/(n-1),speed=a.current,loop=s.loopDuration*speed;
@@ -200,8 +223,9 @@ struct Band {
         const float3 k=make_float3(frequency(wavelength),frequency(1.41f*wavelength),frequency(2.25f*wavelength));
         const float drive=std::min(1.5f,.19f*speed*speed+1.9f*s.rmsHeight());
         const Forcing f{data,n,dx,a.height,speed,a.foam*drive,s.time,phase-std::floor(phase),cycle,k,
-                        std::min(.65f*s.rmsHeight(),.006f*speed*speed)};
+                        std::min(.65f*s.rmsHeight(),.006f*speed*speed),response};
         const unsigned pixels=n*n;
+        entrain<<<(pixels+255)/256,256,0,stream>>>(data,response,pixels,speed);
         auto* depth=contact?reinterpret_cast<float*>(contact+pixels+samples()):reinterpret_cast<float*>(out+pixels);
         surface<<<(pixels+255)/256,256,0,stream>>>(f,guide+2*n,out,contact,depth);
         if(contact && samples())
