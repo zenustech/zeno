@@ -1,4 +1,6 @@
 #include "WaterQuery.h"
+#include "WaterLake.h"
+#include <zeno/funcs/PrimitiveUtils.h>
 #include "WaterHull.h"
 #include "WaterHydrostatics.h"
 #include <zeno/zeno.h>
@@ -7,6 +9,7 @@
 #include <tinygltf/json.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <deque>
 
 namespace zeno {
@@ -314,10 +317,96 @@ ZENDEFNODE(FloatOnWater,{
     {},{"water"}
 });
 
+struct WaterLake : INode {
+    uint64_t previous=0;
+    size_t minimumClusters=0;
+    float x=0,z=0,width=0;
+    std::string file;
+
+    void apply() override {
+        auto surface=get_input<PrimitiveObject>("surface");
+        const auto terrain=get_input<PrimitiveObject>("terrain");
+        auto json=descriptor(surface);
+        const auto s=water::readSettings(json);
+        if(!s.shore.file.empty() || !s.wakes.empty() || s.planetRadius>0)
+            throw std::runtime_error("Use WaterLake on a planar MakeWaterSurface before adding interactions");
+        const auto seed=get_input2<vec2f>("seedXZ");
+        const float level=get_input2<float>("waterLevel");
+        const int cells=get_input2<int>("resolution");
+        float height=get_input2<float>("shoreHeight");
+        if(height==-1.f)height=std::min(50.f,2.f*s.rmsHeight());
+        // Mesh identity alone misses in-place edits. Ignore presentation
+        // attributes, changes to wind and the animated surface clock.
+        uint64_t key=14695981039346656037ULL;
+        const auto hash=[&](const auto& value) {
+            const auto* bytes=reinterpret_cast<const unsigned char*>(&value);
+            for(size_t i=0;i<sizeof(value);++i)key=(key^bytes[i])*1099511628211ULL;
+        };
+        const auto append=[&](const auto& data) {
+            hash(data.size());
+            const auto* bytes=reinterpret_cast<const unsigned char*>(data.data());
+            const size_t size=data.size()*sizeof(data[0]);
+            size_t i=0;
+            for(;i+8<=size;i+=8) {
+                uint64_t word;
+                std::memcpy(&word,bytes+i,sizeof(word));
+                key=(key^word)*1099511628211ULL;
+            }
+            for(;i<size;++i)hash(bytes[i]);
+        };
+        hash(seed);hash(level);hash(cells);hash(height);
+        append(terrain->verts);append(terrain->tris);append(terrain->quads);
+        append(terrain->polys);append(terrain->loops);
+        if(previous!=key || file.empty() || !std::filesystem::exists(std::filesystem::u8path(file))) {
+            auto mesh=terrain;
+            if(mesh->polys.size() || mesh->quads.size()) {
+                mesh=std::make_shared<PrimitiveObject>(*terrain);
+                if(mesh->polys.size())primTriangulate(mesh.get(),false,false,false);
+                if(mesh->quads.size())primTriangulateQuads(mesh.get());
+            }
+            std::vector<water::lake::Point> points;
+            std::vector<water::lake::Face> faces;
+            points.reserve(mesh->size());faces.reserve(mesh->tris.size());
+            for(const auto& v:mesh->verts)points.push_back({v[0],v[1],v[2]});
+            for(const auto& f:mesh->tris)faces.push_back({unsigned(f[0]),unsigned(f[1]),unsigned(f[2])});
+            auto b=water::lake::extract(points,faces,level,seed[0],seed[1],cells);
+            const unsigned required=water::lake::cut(b.depth,b.size,height,[](unsigned,unsigned,unsigned){});
+            file=water::lake::publish(b);
+            minimumClusters=required;
+            x=b.x;z=b.z;width=b.width;previous=key;
+        }
+        if(minimumClusters>s.maxClusters)
+            throw std::runtime_error("WaterLake shoreline needs "+std::to_string(minimumClusters)+
+                " clusters. Increase maxClusters or reduce the lake resolution");
+        const auto wind=std::hypot(s.wind[0],s.wind[1])>0.f?s.wind:std::array<float,2>{1,0};
+        json["center"]={x,level,z};json["size"]={width,width};
+        json["ellipse"]=0;json["infinite"]=false;json["boundaryWidth"]=0.f;
+        json["shore"]={{"file",file},{"lake",true},{"width",width},{"center",{x,z}},
+                       {"direction",wind},{"period",get_input2<float>("shorePeriod")},
+                       {"height",height},{"foam",get_input2<float>("foam")}};
+        water::readSettings(json);
+        auto out=std::make_shared<PrimitiveObject>(*surface);
+        out->userData().set2("waterSettings",json.dump());
+        set_output("surface",std::move(out));
+    }
+};
+ZENDEFNODE(WaterLake,{
+    {{"prim","surface","","Connect MakeWaterSurface. The lake replaces its shape, size and center."},
+     {"prim","terrain","","Single-valued +Y terrain in water-local coordinates. Add the terrain to the scene separately."},
+     {"float","waterLevel","0","Local Y elevation of the still surface in metres."},
+     {"vec2f","seedXZ","0,0","A submerged point in the desired basin."},
+     {"int","resolution","256","Shoreline cells across the basin. Power of two from 32 to 1024."},
+     {"float","shoreHeight","-1","Incoming wave height in metres. -1 follows the spectrum, 0 disables breakers."},
+     {"float","shorePeriod","3","Seconds between breakers, from 1 to 60."},
+     {"float","foam","1","Shoreline foam strength from 0 to 2."}},
+    {{"prim","surface","","Connect to water interactions or BindMaterial."}},{},{"water"}});
+
 struct WaterShore : INode {
     void apply() override {
         auto water=get_input<PrimitiveObject>("surface");
         auto json=descriptor(water);
+        if(json.contains("shore") && json.at("shore").value("lake",false))
+            throw std::runtime_error("WaterLake already supplies bathymetry. Set shoreline waves on WaterLake.");
         auto c=get_input2<vec2f>("center"),d=get_input2<vec2f>("direction");
         json["shore"]={{"file",get_input2<std::string>("bathymetry")},{"width",get_input2<float>("width")},
                        {"center",{c[0],c[1]}},{"direction",{d[0],d[1]}},{"period",get_input2<float>("period")},

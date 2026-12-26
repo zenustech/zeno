@@ -190,6 +190,7 @@ __device__ float2 restXZ(const Receiver& r,float x,float z) {
     return {x*r.inv[0]+z*r.inv[1]+r.inv[2],x*r.inv[3]+z*r.inv[4]+r.inv[5]};
 }
 __device__ bool contains(const Surface& s,float2 q) {
+    if(s.shore.lakeDepth)return lakeContains(s.shore,q.x,q.y);
     if(s.ocean.radius>0.f)return planetContains(s,q.x,q.y);
     if(isOcean(s))return true;
     const float u=2.f*(q.x-s.center[0])/s.size[0],v=2.f*(q.y-s.center[2])/s.size[1];

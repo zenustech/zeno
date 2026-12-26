@@ -19,6 +19,16 @@ __device__ __forceinline__ bool hasShore(const Surface& s) {
 #endif
 }
 
+// The same signed bathymetry gates probes, precipitation and caustics.
+__device__ __forceinline__ bool lakeContains(const ShoreField& g,float x,float z) {
+    const float u=(x-g.x)*g.scale,v=(z-g.z)*g.scale;
+    if(!(u>=0.f && v>=0.f && u<g.size-1 && v<g.size-1))return false;
+    const unsigned i=unsigned(u),j=unsigned(v);
+    const auto* h=g.lakeDepth+j*g.size+i;
+    const float a=u-i,b=v-j;
+    return (1.f-b)*((1.f-a)*h[0]+a*h[1])+b*((1.f-a)*h[g.size]+a*h[g.size+1])>0.f;
+}
+
 __device__ __forceinline__ float3 transformPoint(const float* m,float3 p) {
     return make_float3(m[0]*p.x+m[1]*p.y+m[2]*p.z+m[3],m[4]*p.x+m[5]*p.y+m[6]*p.z+m[7],m[8]*p.x+m[9]*p.y+m[10]*p.z+m[11]);
 }

@@ -59,6 +59,7 @@ struct ShoreField {
     const uint2* contact;
     // Survives in the position-only motion history. Zero for liquid queries.
     float foamLift;
+    const float* lakeDepth; // Signed metres, only for a terrain-derived lake.
 };
 constexpr int FlowSize=512;
 constexpr int FilmScale=4,FilmSize=FlowSize*FilmScale;

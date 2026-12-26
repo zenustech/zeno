@@ -17,6 +17,8 @@ struct TessellationInput {
     unsigned int transformed;
     const float* instanceTransforms;
     unsigned int instanceCount;
+    const zeno_water_device::Patch* lakeRoots;
+    unsigned lakeCount;
 };
 struct TessellationStats {
     unsigned int clusters,minDepth,maxDepth,limited;
@@ -357,18 +359,20 @@ __device__ void selectSurface(Group group,unsigned surface,const TessellationInp
     const unsigned depthLimit=planet?zeno_water_device::PlanetMaxDepth:s.oceanFadeEnd>0.f?OceanMaxDepth:MaxDepth;
     for(unsigned retry=0;retry<64;++retry,pixels*=1.5f) {
         if(retry)group.sync();
-        if(!rank) {
-            a[0]={0,0,0,0,surface};
-            state={1,depthLimit,0};
+        unsigned count=s.lakeCount?s.lakeCount:1;
+        if(!rank)state={count,depthLimit,0};
+        for(unsigned i=rank;i<count;i+=stride) {
+            auto root=s.lakeCount?s.lakeRoots[i]:Patch{};
+            root.surface=surface;a[i]=root;
         }
-        unsigned count=1;
         for(unsigned level=0;level<depthLimit;++level) {
             group.sync();
             for(unsigned i=rank;i<count;i+=stride) {
                 const auto p=a[i];
                 // Accepted leaves are final until balancing or a budget retry.
                 if(p.coarseEdges)continue;
-                if(projected(s,p)>pixels)subdivide(a,i,p,s.capacity,state);
+                if(p.depth<depthLimit && !(s.lakeCount && retry==63) && projected(s,p)>pixels)
+                    subdivide(a,i,p,s.capacity,state);
                 else a[i].coarseEdges=1;
             }
             group.sync();
@@ -416,6 +420,7 @@ __device__ void selectSurface(Group group,unsigned surface,const TessellationInp
         if(!rank)statistics[surface]={count,state.minDepth,state.maxDepth,retry!=0,pixels};
         return;
     }
+    // A lake always fits the final retry using its pre-balanced starting cut.
     if(!rank){a[0]={0,0,0,0,surface};statistics[surface]={1,0,0,1,pixels};}
 }
 __global__ void select(const TessellationInput* inputs,Patch* cut,Key* hashKeys,unsigned* hashValues,

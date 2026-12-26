@@ -126,7 +126,7 @@ static __global__ void transport(State s,const Sheet* sheet,Sheet* next,float2* 
 
 __device__ inline unsigned byteCoverage(float x) { return unsigned(__saturatef(x)*255.f+.5f); }
 static __global__ void publishSheet(State s,const Sheet* sheet,const Sheet* previous,const float2* previousFlow,const float4* map,
-                                   float4* wave,uint2* contact,float strength,float fraction) {
+                                   float4* wave,uint2* contact,float strength,float fraction,bool lake) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=s.count)return;
     const Cell c=s.cells[i];
@@ -179,7 +179,11 @@ static __global__ void publishSheet(State s,const Sheet* sheet,const Sheet* prev
     const auto thickness=[&](float depth) {
         return depth-clearance*(1.f-ramp(0.f,.5f*band,depth));
     };
-    const float level=thickness(h)-c.depth;
+    // On mesh banks, interpolating the elevation of a completely dry
+    // sample can bridge a crease and leave a suspended film. Return the
+    // empty part of the run-up to the still plane below the bank.
+    const float retreat=lake && c.depth<0.f ? -c.depth*(1.f-ramp(0.f,.5f*band,h)) : 0.f;
+    const float level=thickness(h)-c.depth-retreat;
     const float dx=lerp(b.drift.x,a.drift.x),dz=lerp(b.drift.y,a.drift.y);
     // Move floating clumps with the bubbles inside them. Preserve the
     // transfer to wet sand until the foam is completely afloat.
@@ -281,6 +285,7 @@ struct Swash {
     float2* previousFlow=nullptr;
     float2* initialFlow=nullptr;
     float4* terrain=nullptr;
+    const Patch* roots=nullptr;
     int frequency=0;
     int64_t tick=0,checkpoint=0;
     bool seeded=false;
@@ -299,7 +304,7 @@ struct Swash {
         std::vector<Cell> cells;
         for(unsigned i=0;i<data.size();++i) {
             const auto& v=data[i];
-            if(v.w<=0.f || v.x<=-.8f*a.height || v.x>=.75f*a.height)continue;
+            if(v.w<=0.f || !swashCell(v.x,a.height))continue;
             lookup[i]=int(cells.size());
             cells.push_back({-1,-1,-1,-1,i,v.x});
         }
@@ -310,7 +315,11 @@ struct Swash {
         }
         const size_t bytes=data.size()*sizeof(float4)+cells.size()*(sizeof(Cell)+3*sizeof(Sheet)+3*sizeof(float2));
         map.size=0;
-        terrain=reserve((bytes+sizeof(float4)-1)/sizeof(float4));
+        const size_t rootBytes=map.roots.size()*sizeof(Patch);
+        terrain=reserve((bytes+rootBytes+sizeof(float4)-1)/sizeof(float4));
+        auto* start=reinterpret_cast<Patch*>(reinterpret_cast<char*>(terrain)+bytes);
+        roots=rootBytes?start:nullptr;
+        if(rootBytes)check(cudaMemcpyAsync(start,map.roots.data(),rootBytes,cudaMemcpyHostToDevice,stream));
         auto* band=reinterpret_cast<Cell*>(terrain+data.size());
         // Keep the float2 arrays aligned for an odd number of active cells.
         auto* flow=reinterpret_cast<float2*>(band+cells.size());
@@ -369,7 +378,7 @@ struct Swash {
         advance(tick,target,stream);
         tick=target;
         publishSheet<<<blocks,128,0,stream>>>(state,current,previous,previousFlow,terrain,out,contact,s.shore.foam,
-                                             float(position-(target-1)));
+                                             float(position-(target-1)),s.shore.lake);
         check(cudaGetLastError());
         return field;
     }

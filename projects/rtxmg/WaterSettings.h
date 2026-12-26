@@ -24,10 +24,11 @@ struct SeaState {
 };
 struct ShoreSettings {
     std::string file;
+    bool lake=false;
     std::array<float,2> center{0,0},direction{0,-1};
     float width=100, height=1, period=5, foam=1;
     bool operator==(const ShoreSettings& b) const {
-        return file==b.file && center==b.center && direction==b.direction &&
+        return lake==b.lake && file==b.file && center==b.center && direction==b.direction &&
                width==b.width && height==b.height && period==b.period && foam==b.foam;
     }
 };
@@ -269,11 +270,13 @@ Settings readSettings(const Json& json) {
     s.time=json.at("time");s.edgePixels=json.at("edgePixels");
     s.loopDuration=json.value("loopDuration",0.f);
     s.infinite=json.value("infinite",false);
+    s.ellipse=json.at("ellipse");
     if(s.infinite)s.planetRadius=json.value("planetRadius",0.f);
     s.stabilizeRR=json.value("stabilizeRR",false);
     if(json.contains("shore")) {
         const auto& a=json.at("shore");
         auto& b=s.shore;
+        b.lake=a.value("lake",false);
         b.file=a.at("file").template get<std::string>();
         b.center=a.at("center").template get<std::array<float,2>>();
         b.direction=a.at("direction").template get<std::array<float,2>>();
@@ -281,7 +284,9 @@ Settings readSettings(const Json& json) {
         const float length=std::hypot(b.direction[0],b.direction[1]);
         if(b.file.empty() || !std::isfinite(length) || length<1.e-5f ||
            !std::isfinite(b.center[0]) || !std::isfinite(b.center[1]) ||
-           !(b.width>=1 && b.width<=100000 && b.height>0 && b.height<=50 &&
+           (b.lake && (s.infinite || s.ellipse || s.size[0]!=b.width || s.size[1]!=b.width ||
+                       s.center[0]!=b.center[0] || s.center[2]!=b.center[1])) ||
+           !(b.width>=1 && b.width<=100000 && (b.height>0 || (b.lake && b.height==0)) && b.height<=50 &&
              b.period>=1 && b.period<=60 && b.foam>=0 && b.foam<=2))
             throw std::runtime_error("Invalid WaterShore bathymetry, direction or breaker settings");
         b.direction[0]/=length;b.direction[1]/=length;
@@ -324,7 +329,7 @@ Settings readSettings(const Json& json) {
         throw std::runtime_error("Invalid water interaction parameters");
     s.cascades=json.value("cascades",1u);
     s.boundaryWidth=json.at("boundaryWidth");s.resolution=json.at("resolution");s.seed=json.at("seed");
-    s.maxClusters=json.at("maxClusters");s.ellipse=json.at("ellipse");
+    s.maxClusters=json.at("maxClusters");
     const auto append=[&](const auto& w) {
         if(s.wakes.size()>=zeno_water_device::MaxWakes)
             throw std::runtime_error("Too many WaterWake sources on one surface");

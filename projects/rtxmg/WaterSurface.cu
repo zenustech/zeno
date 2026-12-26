@@ -627,6 +627,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         t.choppiness=p.spectra[i]->strength(s.choppiness);
         t.projection=view.projection;t.amplitude=s.rmsHeight()+.125f*s.wakeAmplitude();t.edgePixels=s.edgePixels;t.ellipse=s.ellipse;t.capacity=s.maxClusters;t.offset=offset;t.hashOffset=hashCapacity;
         t.amplitude+=s.rainExtent();
+        if(s.shore.lake)t.amplitude+=.25f*s.shore.height;
         if(s.infinite) {
             if(s.rainRate>0.f) {
                 // A separate band keeps the tiny impact radius from driving
@@ -697,7 +698,6 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         p.hashKeys.reserve(hashCapacity*sizeof(tessellation::Key),p.stream);p.hashValues.reserve(hashCapacity*sizeof(unsigned int),p.stream);
         b.tessellationInputs.reserve(settings.size()*sizeof(TessellationInput),p.stream);
         b.tessellationStats.reserve(settings.size()*sizeof(TessellationStats),p.stream);
-        check(cudaMemcpyAsync(ptr<void>(b.tessellationInputs.p),b.uploadTessellation.data,settings.size()*sizeof(TessellationInput),cudaMemcpyHostToDevice,p.stream));
     }
     b.begin.record(p.stream);
     for(size_t i=0;i<settings.size();++i) {
@@ -757,7 +757,15 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             },p.stream);
             if(!surf)surf=std::make_unique<Buffer>();
             const size_t pixels=map->solver.pixels();
-            surf->reserve(pixels*(sizeof(float4)+sizeof(uint2)),p.stream);
+            if(s.shore.lake && selectTopology) {
+                auto& input=b.uploadTessellation.data[i];
+                input.lakeCount=unsigned(map->solver.map.roots.size());
+                if(input.lakeCount>input.capacity)
+                    throw std::runtime_error("WaterLake shoreline needs "+std::to_string(input.lakeCount)+
+                        " clusters. Increase maxClusters or reduce the lake resolution");
+                input.lakeRoots=map->solver.roots;
+            }
+            surf->reserve(pixels*(sizeof(float4)+sizeof(uint2)+(s.shore.lake?sizeof(float):0)),p.stream);
             auto* waves=ptr<float4>(surf->p);
             d.shore=map->solver.update(s,waves,reinterpret_cast<uint2*>(waves+pixels),p.stream);
             check(cudaGetLastError());
@@ -847,6 +855,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     unsigned int fillClusters=unsigned(capacity);
     if(selectTopology) {
         auto* inputs=ptr<TessellationInput>(b.tessellationInputs.p);
+        check(cudaMemcpyAsync(inputs,b.uploadTessellation.data,settings.size()*sizeof(TessellationInput),cudaMemcpyHostToDevice,p.stream));
         auto* cut=ptr<zeno_water_device::Patch>(p.workCut.p);
         auto* keys=ptr<tessellation::Key>(p.hashKeys.p);
         auto* values=ptr<unsigned>(p.hashValues.p);
@@ -961,6 +970,7 @@ void Runtime::commitMotion() {
             if(!sameFields)check(cudaMemcpyAsync(ptr<void>(dst),surface.shore.cells,size,cudaMemcpyDeviceToDevice,0));
             surface.shore.cells=ptr<const float4>(dst);
             surface.shore.contact=nullptr;
+            surface.shore.lakeDepth=nullptr;
             dst+=size;
         }
         if(surface.flow.cells) {

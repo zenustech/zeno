@@ -86,6 +86,7 @@ __device__ __forceinline__ float4 opticalWave(const Surface& s,float2 q,float va
             addInteraction(s,q.x,q.y,wave,&d,&foam,&guide,nullptr,&air);
         *clear=__saturatef(1.f-foam-.5f*air);
         const auto& shore=s.shore;
+        if(shore.lakeDepth && !lakeContains(shore,q.x,q.y))*clear=0.f;
         if(shore.contact) {
             const float x=(q.x-shore.x)*shore.scale,z=(q.y-shore.z)*shore.scale;
             if(x>=0.f && z>=0.f && x<shore.size-1 && z<shore.size-1) {
@@ -159,6 +160,7 @@ __global__ void projectCells(const Surface* surface,CausticMap map,float spacing
         rows[j][i]=.5f*cols[j][i]+.25f*(cols[j-1][i]+cols[j+1][i]);
     __syncthreads();
     if(i<1 || j<1 || i>int(Interior) || j>int(Interior) || x>=int(CausticSize) || y>=int(CausticSize))return;
+    if(surface->shore.lakeDepth && !lakeContains(surface->shore,q.x,q.y))return;
     // Four quadrature points from the shared corners for expanded wave cells.
     #pragma unroll 1
     for(unsigned k=0;k<4;++k) {

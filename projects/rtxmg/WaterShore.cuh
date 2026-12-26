@@ -1,12 +1,15 @@
 #pragma once
 #include "WaterSettings.h"
 #include "WaterDevice.h"
+#include "WaterLake.h"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
 
 namespace zeno::water::shore {
 using zeno_water_device::ShoreField;
+using zeno_water_device::Patch;
+
 inline float wavePeriod(const Settings& s) {
     return s.loopDuration>0.f?s.loopDuration/std::max(1.f,std::round(s.loopDuration/s.shore.period)):s.shore.period;
 }
@@ -16,11 +19,12 @@ inline float wavePeriod(const Settings& s) {
 // map or offshore wave train changes, never as a function of camera or time.
 struct Map {
     ShoreSettings key;
+    std::vector<Patch> roots;
     float period=0;
     unsigned size=0;
     bool matches(const Settings& s) const {
         const auto& a=s.shore;
-        return size && period==wavePeriod(s) && key.file==a.file && key.width==a.width &&
+        return size && period==wavePeriod(s) && key.file==a.file && key.lake==a.lake && key.width==a.width &&
                key.direction==a.direction && key.height==a.height;
     }
     std::vector<float4> load(const Settings& s) {
@@ -44,15 +48,24 @@ struct Map {
         for(unsigned z=0;z<n;++z)for(unsigned x=0;x<n;++x) {
             const unsigned k=z*n+x;
             const float h=-scale*depth[k];
-            if(!(std::abs(h)<1.e6f))throw std::runtime_error("Invalid WaterShore depth");
-            const bool source=(!x && a.direction[0]>0) || (x+1==n && a.direction[0]<0) ||
-                              (!z && a.direction[1]>0) || (z+1==n && a.direction[1]<0);
+            const bool excluded=a.lake && h==lake::ExcludedDepth;
+            depth[k]=h;
+            if(!excluded && !(std::abs(h)<1.e6f))throw std::runtime_error("Invalid WaterShore depth");
+            // An enclosed lake has no incoming edge. The interior feeds
+            // traveling waves into the same shallow-water solver as the sea.
+            const bool source=a.lake?h>=.9f*a.height:
+                ((!x && a.direction[0]>0) || (x+1==n && a.direction[0]<0) ||
+                 (!z && a.direction[1]>0) || (z+1==n && a.direction[1]<0));
             // Interpolate from sqrt(g*h) in shallow water to g*T/(2*pi).
             const float c=deep*std::tanh(std::sqrt(9.81f*std::max(.14f*a.height,h))/deep);
-            cost[k]=h<-.65f*a.height?farTime:step/c;
-            const float t=std::min(1.f,20.f*float(std::min({x,z,n-1-x,n-1-z}))/(n-1));
+            cost[k]=h<-.65f*a.height || c==0.f?farTime:step/c;
+            const float t=excluded?0.f:std::min(1.f,20.f*float(std::min({x,z,n-1-x,n-1-z}))/(n-1));
             cells[k]=make_float4(h,source && h>0.f?arrival(x,z):farTime,1.f,t*t*(3.f-2.f*t));
         }
+        roots.clear();
+        if(a.lake)lake::cut(depth,n,a.height,[this](unsigned x,unsigned z,unsigned level) {
+            roots.push_back({x,z,level,0,0});
+        });
         // Four alternating sweeps per cycle carry the fronts around islands.
         for(int cycle=0;cycle<4;++cycle) {
             bool changed=false;
@@ -130,6 +143,7 @@ __device__ inline float4 incident(const Forcing& boundary,unsigned k,float4 a,fl
     const float step=boundary.step,period=boundary.period,train=boundary.train,height=boundary.height;
     const auto dir=boundary.dir;
     const float depth=a.x;
+    if(height==0.f)return make_float4(0.f,ramp(0.f,step,depth),0.f,0.f);
     const float mix=a.w*(1.f-ramp(3.f,8.f,depth/height));
     if(mix==0.f)return make_float4(0,1,0,0);
     float x=float(k%n)*step,z=float(k/n)*step;
@@ -167,10 +181,13 @@ __device__ inline float4 incident(const Forcing& boundary,unsigned k,float4 a,fl
     const float rate=withRate?amp*(pulse(p+.001f,shallow)-pulse(p-.001f,shallow))/(.002f*period):0.f;
     return make_float4(sea,gain,__saturatef(coverage),rate);
 }
-static __global__ void evolve(const float4* map,float4* out,Forcing boundary,float time,float foam,bool render) {
+static __global__ void evolve(const float4* map,float4* out,Forcing boundary,float time,float foam,bool render,float* depth) {
     const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
     if(k>=boundary.n*boundary.n)return;
-    auto value=incident<true>(boundary,k,map[k],time,foam);
+    const auto cell=map[k];
+    if(depth)depth[k]=cell.x;
+    auto value=incident<true>(boundary,k,cell,time,foam);
+    if(depth && cell.x<=0.f)value=make_float4(0.f,0.f,0.f,0.f);
     if(render)value.w=.55f*value.z;
     out[k]=value;
 }
@@ -199,9 +216,13 @@ inline ShoreField evaluate(const Settings& s,const Map& map,const float4* src,fl
     const Forcing boundary{map.size,step,map.period,s.loopDuration>0.f?s.loopDuration:4.f*map.period,
                            a.height,make_float2(a.direction[0],a.direction[1])};
     const unsigned blocks=(map.size*map.size+255)/256;
-    evolve<<<blocks,256,0,stream>>>(src,out,boundary,s.time,a.foam,contact!=nullptr);
+    const auto count=map.size*map.size;
+    // Each render bank owns its sampled depths. The solver's input can
+    // change while the previous bank is still serving weather rays.
+    float* depth=a.lake?(contact?reinterpret_cast<float*>(contact+count):reinterpret_cast<float*>(out+count)):nullptr;
+    evolve<<<blocks,256,0,stream>>>(src,out,boundary,s.time,a.foam,contact!=nullptr,depth);
     if(contact)offshoreFlow<<<blocks,256,0,stream>>>(src,contact,boundary,s.time);
     const float lift=contact && a.foam>0.f ? .036f*std::min(1.f,a.height) : 0.f;
-    return {out,a.center[0]-.5f*a.width,a.center[1]-.5f*a.width,1.f/step,map.size,contact,lift};
+    return {out,a.center[0]-.5f*a.width,a.center[1]-.5f*a.width,1.f/step,map.size,contact,lift,depth};
 }
 }

@@ -40,6 +40,7 @@ __global__ void packVelocity(const float2* src,float4* field,unsigned count,unsi
 }
 
 __device__ bool contains(const Surface& s,float x,float z) {
+    if(s.shore.lakeDepth)return lakeContains(s.shore,x,z);
     if(s.ocean.radius>0.f)return planetContains(s,x,z);
     if(s.ocean.width)return true;
     const float u=2.f*(x-s.center[0])/s.size[0],v=2.f*(z-s.center[2])/s.size[1];
@@ -190,7 +191,7 @@ struct QueryField::Impl {
                 bathymetry.reserve(count);
                 return bathymetry.data;
             },stream);
-            surf.reserve(swash.pixels());
+            surf.reserve(swash.pixels()+(s.shore.lake?(swash.pixels()+3)/4:0));
             surface.shore=swash.update(s,surf.data,nullptr,stream);
             check(cudaGetLastError());
         }
