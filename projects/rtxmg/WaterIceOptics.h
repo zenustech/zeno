@@ -135,7 +135,7 @@ __device__ __forceinline__ IceOptics bareIce(const IceField& field,const IceSamp
         air=locked*(air+path*density*(.36f+.57f*pockets));
     }
     const float frostDepth=path*(.06f+16.f*haze*haze+frost*(.38f+10.f*haze));
-    const float tau=frostDepth+1.34f*fracture+air*1.11f+chips*.42f;
+    const float tau=frostDepth+1.34f*fracture+air*1.11f+chips*.42f+.39f*ice.stress;
     const float slush=ice.slush*(.22f+.37f*strand)*(1.f-rim);
     const float scatter=1.f-(1.f-slush)*(1.f-ice.solid*(1.f-expf(-tau)));
     const float relief=(.0015f+.0031f*frost+.005f*chips+.004f*lip)*locked*ice.solid+.011f*slush;

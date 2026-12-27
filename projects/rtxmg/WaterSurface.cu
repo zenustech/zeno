@@ -40,7 +40,7 @@ bool Settings::operator==(const Settings& b) const {
        bubbleScattering!=b.bubbleScattering || bubbleFeedback!=b.bubbleFeedback ||
        (!wakes.empty() && !(conditions==b.conditions)) ||
        waterlines!=b.waterlines || profiles!=b.profiles || foamSources!=b.foamSources)return false;
-    const auto fields=[](const auto& w){return std::tie(w.x,w.z,w.fx,w.fz,w.speed,w.width,w.length,w.hullLength,w.wavelength,w.amplitude,w.foam,w.phase,w.phaseRate,w.propeller,w.impulseDuration,w.groupSpeed,w.entryAspect);};
+    const auto fields=[](const auto& w){return std::tie(w.x,w.z,w.fx,w.fz,w.speed,w.width,w.length,w.hullLength,w.wavelength,w.amplitude,w.foam,w.phase,w.phaseRate,w.propeller,w.impulseDuration,w.groupSpeed,w.entryAspect,w.iceLoad);};
     if(wakes.size()!=b.wakes.size())return false;
     for(size_t i=0;i<wakes.size();++i)if(fields(wakes[i])!=fields(b.wakes[i]))return false;
     return sea==b.sea && std::tie(center,size,wind,amplitude,choppiness,foamThreshold,foamLifetime,period,windSpeed,depth,time,loopDuration,edgePixels,boundaryWidth,resolution,seed,maxClusters,ellipse,infinite,stabilizeRR,cascades,sbt,clusterIdBase,objectToGeometry,poolToWorld,instanceTransforms)==
@@ -104,14 +104,15 @@ bool sameSpectrum(const Settings& a,const Settings& b) {
 // the cut until the emitter crosses a cell boundary. Surround the two
 // wave trains and the propeller trail, including horizontal FFT motion.
 std::array<float,4> wakeBounds(const Settings& s,const zeno_water_device::Wake& w) {
-    if(!(w.amplitude>0.f))return {};
+    if(!(w.amplitude>0.f || w.iceLoad>=1.f))return {};
     const float cell=std::max(1.f,2.f*w.width);
     const float radius=w.speed>0.f?kelvin::across(w):w.length*std::sqrt(std::max(1.f,w.entryAspect));
     auto axis=[&](float x,float f,float lateral) {
         const float begin=std::floor(x/cell)*cell;
         const float span=w.speed>0.f?-w.length*f:0.f;
         const float bow=w.speed>0.f?kelvin::ahead(w)*f:0.f;
-        const float pad=radius*(w.speed>0.f?std::abs(lateral):1.f)+8.f*s.choppiness*s.rmsHeight();
+        const float gap=w.iceLoad>=1.f?(w.speed>0.f?1.5f:4.5f)*w.width:0.f;
+        const float pad=radius*(w.speed>0.f?std::abs(lateral):1.f)+gap+8.f*s.choppiness*s.rmsHeight();
         return std::make_pair(begin+std::min(bow,span)-pad,begin+cell+std::max(bow,span)+pad);
     };
     const auto x=axis(w.x,w.fx,w.fz),z=axis(w.z,w.fz,w.fx);
@@ -716,13 +717,13 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
                 region.variance=make_float3(h2,12.f*h2,144.f*h2);
                 region.bounds=make_float4(interaction.x,interaction.z,interaction.x+span,interaction.z+span);
             }
-            for(const auto& w:s.wakes)if(w.amplitude>0.f) {
+            for(const auto& w:s.wakes)if(w.amplitude>0.f || w.iceLoad>=1.f) {
                 // A camera-independent bound also works on an otherwise flat ocean.
                 // An impact's radius controls its envelope, not its wavelength.
                 const float k=w.impulseDuration>0.f?
                     std::sqrt(std::max(1.f,w.entryAspect))*std::hypot(6.2831853f/w.wavelength,1.f/(.86f*w.width)):
                     6.2831853f/std::min(w.width,w.wavelength);
-                const float h2=w.amplitude*w.amplitude;
+                const float h2=std::max(w.amplitude*w.amplitude,w.iceLoad>=1.f?.0004f:0.f);
                 auto& region=t.wakes[t.wakeCount++];
                 region.variance=make_float3(h2,h2*k*k,h2*k*k*k*k);
                 const auto box=wakeBounds(s,w);
@@ -896,15 +897,13 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             if(map){map->cells.release(p.stream);map.reset();}
         }
         auto& ice=b.iceFields[i];
-        const auto iceSize=shore::iceBytes(s.ice,d.shore.size);
+        const auto iceSize=shore::iceBytes(s,d.shore.size);
         if(iceSize) {
             if(!ice)ice=std::make_unique<Buffer>();
             ice->reserve(iceSize,p.stream);
         } else if(ice) {
             ice->release(p.stream);ice.reset();
         }
-        shore::prepareIce(d,b.settings[i],map?&map->solver:nullptr,
-                          ice?ptr<unsigned char>(ice->p):nullptr,p.stream);
         d.wakeCount=unsigned(s.wakes.size());
         auto& interaction=p.flows[i];
         auto& output=b.flowFields[i];
@@ -982,6 +981,8 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             const auto axis=spectrum.direction[band];
             d.slopeMoments[band]={m.y,m.y>0.f?m.z/m.y:0.f,axis.x,axis.y};
         }
+        shore::prepareIce(d,b.settings[i],map?&map->solver:nullptr,
+                          ice?ptr<unsigned char>(ice->p):nullptr,p.stream);
     }
     b.fftEnd.record(p.stream);
     unsigned int fillClusters=unsigned(capacity);
@@ -1089,7 +1090,7 @@ void Runtime::commitMotion() {
         const auto bytes=size_t(surface.resolution)*surface.resolution*surface.cascades*sizeof(float4);
         const auto profileBytes=surface.fall.count*sizeof(float4);
         const auto fallBytes=profileBytes+(surface.fall.impact?FallMapSize*FallMapSize*sizeof(float):0);
-        const auto iceBytes=shore::iceBytes(bank.settings[i].ice,surface.shore.size);
+        const auto iceBytes=shore::iceBytes(bank.settings[i],surface.shore.size);
         if(!sameFields) {
             size_t total=bytes+fallBytes+size_t(surface.shore.size)*surface.shore.size*sizeof(float4)+iceBytes;
             if(surface.flow.cells)total+=flow::outputBytes;
@@ -1135,7 +1136,12 @@ void Runtime::commitMotion() {
             if(!sameFields)check(cudaMemcpyAsync(ptr<void>(dst),ptr<void>(bank.iceFields[i]->p),
                                                 iceBytes,cudaMemcpyDeviceToDevice,0));
             if(surface.ice.bed)surface.ice.bed=ptr<const float3>(dst);
-            if(surface.ice.mask)surface.ice.mask=ptr<const unsigned char>(dst+size_t(surface.shore.size)*surface.shore.size*sizeof(float3));
+            dst+=size_t(surface.shore.size)*surface.shore.size*sizeof(float3);
+            if(surface.ice.breaks) {
+                surface.ice.breaks=ptr<const zeno_water_device::IceBreak>(dst);
+                dst+=surface.wakeCount*sizeof(zeno_water_device::IceBreak);
+            }
+            if(surface.ice.mask)surface.ice.mask=ptr<const unsigned char>(dst);
         }
         surface.foamLifetime=0.f; // Previous positions never sample whitecap history.
         surface.field=ptr<const float4>(p.motionFields[i]->p);p.motionUpload.data[i]=surface;

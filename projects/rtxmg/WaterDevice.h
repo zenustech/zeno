@@ -103,6 +103,19 @@ struct FlowField {
     const unsigned char* film; // Fine coverage, for shading only.
     const unsigned* bubbleLayers; // Two planes of four packed extinction samples. Render banks only.
 };
+// A bounded set of rigid plates in the water height field. Store one pose
+// per plate so tessellation, ray hits and probes all see the same plane.
+struct IcePlate {
+    float x,z,radius,c,s;
+    float lift,dx,dz;
+};
+constexpr unsigned IceRows=24,ImpactPlates=12;
+struct IceBreak {
+    float dx,dz;             // Integrated current from the impact point.
+    float radius,life;
+    float rowLength,firstRow;
+    IcePlate plates[2*IceRows];
+};
 struct IceField {
     float amount,thickness,patchSize,shore,flow,slush;
     unsigned seed,width,height;
@@ -112,6 +125,8 @@ struct IceField {
     float snowCover;
     float2 snowWind;
     unsigned snowSeed;
+    const IceBreak* breaks;
+    float refreeze;
 };
 struct Surface {
     FallField fall;

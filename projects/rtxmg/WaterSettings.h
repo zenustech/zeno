@@ -205,12 +205,14 @@ struct IceSettings {
     float amount=0.f,thickness=0.f,patchSize=0.f,shore=0.f,flow=0.f,slush=0.f;
     float clarity=.68f,bubbles=.55f,cracks=.55f;
     float snowRetention=1.f;
+    float resistance=1.f,refreezeTime=30.f;
     unsigned seed=0,width=0,height=0;
     std::vector<unsigned char> mask;
     bool operator==(const IceSettings& b) const {
         return enabled==b.enabled && amount==b.amount && thickness==b.thickness && patchSize==b.patchSize &&
             shore==b.shore && flow==b.flow && slush==b.slush && seed==b.seed &&
             clarity==b.clarity && bubbles==b.bubbles && cracks==b.cracks && snowRetention==b.snowRetention &&
+            resistance==b.resistance && refreezeTime==b.refreezeTime &&
             width==b.width && height==b.height && mask==b.mask;
     }
 };
@@ -244,9 +246,13 @@ struct Settings {
     // these displacements, keeping the river grade outside the comparison.
     float iceExtent() const {
         const float pad=.02f*ice.thickness;
-        if(iceSnow()<=0.f)return pad;
+        float top=iceSnow()>0.f?.064f:0.f;
+        // Free plates have bounded heave and tilt, even on still water
+        // after the impulse has decayed. Reserve this throughout the shot.
+        for(const auto& w:wakes)if(w.iceLoad>=1.f){top+=.22f;break;}
+        if(top==0.f)return pad;
         const float waves=rmsHeight()+(shore.bounded()?.25f*shore.height:0.f);
-        return std::fmax(pad,.125f*(.095f*ice.thickness+.064f)-waves);
+        return std::fmax(pad,.125f*(.095f*ice.thickness+top)-waves);
     }
     float extentScale() const {
         return rmsHeight()+wakeAmplitude()+rainExtent()+iceExtent()+(shore.file.empty()?0.f:shore.height)+
@@ -454,6 +460,16 @@ Settings readSettings(const Json& json) {
                 w.at("length"),w.at("wavelength"),w.at("amplitude"),w.at("foam"),w.at("phase"),w.at("phaseRate"),
                 w.value("hullLength",0.f),w.value("propeller",true),w.value("impulseDuration",0.f),w.value("groupSpeed",0.f),w.value("entryAspect",0.f)});
         auto& wake=s.wakes.back();
+        if(s.ice.amount>0.f && s.ice.resistance>0.f) {
+            // Artist calibration in equivalent metres of ice. Drops have a
+            // separate load from the contact query, including partial ice.
+            const float capacity=s.ice.thickness*std::sqrt(s.ice.resistance);
+            const float drive=wake.impulseDuration>0.f?w.value("impactStrength",wake.amplitude):
+                .17f*std::sqrt(wake.speed*wake.width*wake.amplitude);
+            wake.iceLoad=w.value("iceLoad",drive/capacity);
+            if(!(wake.iceLoad>=0.f && std::isfinite(wake.iceLoad)))
+                throw std::runtime_error("Invalid ice interaction load");
+        }
         const auto& g=s.foamSources[s.wakes.size()-1];
         if(g.bow==0.f && g.hull==0.f && g.breaker==0.f && (!wake.propeller || g.propeller==0.f))
             wake.foam=0.f;
@@ -468,11 +484,14 @@ Settings readSettings(const Json& json) {
         i.bubbles=j.value("bubbleDensity",i.bubbles);
         i.cracks=j.value("crackDensity",i.cracks);
         i.snowRetention=j.value("snowRetention",i.snowRetention);
+        i.resistance=j.value("fractureResistance",i.resistance);
+        i.refreezeTime=j.value("refreezeTime",i.refreezeTime);
         i.seed=unsigned(j.at("seed").template get<int>());
         if(!(i.amount>=0 && i.amount<=1 && i.thickness>=.001f && i.thickness<=2 &&
              i.patchSize>=.25f && i.patchSize<=1000 && i.shore>=0 && i.shore<=1 &&
              i.flow>=0 && i.flow<=1 && i.slush>=0 && i.slush<=1 &&
              i.clarity>=0 && i.clarity<=1 && i.bubbles>=0 && i.bubbles<=1 && i.cracks>=0 && i.cracks<=1 &&
+             i.resistance>=0 && i.resistance<=10 && i.refreezeTime>=0 && i.refreezeTime<=86400 &&
              i.snowRetention>=0 && i.snowRetention<=1))
             throw std::runtime_error("Invalid WaterIce controls");
         if(j.contains("mask")) {

@@ -928,6 +928,8 @@ struct WaterIce : INode {
         };
         parameter("freezeAmount",0.f,1.f);
         parameter("thickness",.001f,2.f);
+        parameter("fractureResistance",0.f,10.f);
+        parameter("refreezeTime",0.f,86400.f);
         parameter("patchSize",.25f,1000.f);
         for(auto name:{"shoreInfluence","flowInfluence","slushAmount","clarity","bubbleDensity","crackDensity","snowRetention"})
             parameter(name,0.f,1.f);
@@ -969,6 +971,8 @@ ZENDEFNODE(WaterIce,{
      {"float","bubbleDensity","0.55","Trapped air inside the ice [0,1]."},
      {"float","crackDensity","0.55","Stress fractures in solid ice [0,1]."},
      {"float","snowRetention","1","Fraction of snow retained on solid ice [0,1]. Connect MakePrecipitation (Snow) to the water surface. Zero keeps ice bare."},
+     {"float","fractureResistance","1","Resistance to WaterInteraction impacts and moving hulls [0,10]. Higher values make ice harder to break. Zero disables interaction."},
+     {"float","refreezeTime","30","Seconds for broken ice to close after contact [0,86400]. Zero leaves the opening in the interaction region."},
      {"int","seed","42"}},
     {{"WaterIce","ice"}},{},{"water"}
 });

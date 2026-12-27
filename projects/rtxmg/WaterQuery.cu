@@ -107,7 +107,8 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
         applyBoundary(s,x,z,dv,nullptr);
         v.y+=dv.height;
     }
-    const float liquid=addInteraction(s,x,z,wave,&d,nullptr,nullptr,&v);
+    IceSample ice{};
+    const float liquid=addInteraction(s,x,z,wave,&d,nullptr,nullptr,&v,nullptr,s.ice.amount>0.f?&ice:nullptr);
     d.slopes(wave.dx,wave.dz);
     const bool valid=best<=16.f*tol*tol && contains(s,x,z);
     float restY=s.center[1];
@@ -145,7 +146,7 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
         delta.y+=planetRise(s.ocean.radius,up);
     }
     contacts[i]={x+delta.x,s.center[1]+delta.y,z+delta.z,normal.x,normal.y,normal.z,
-                 v.x,v.y,v.z,x,z,sqrtf(best),int(valid),restY};
+                 v.x,v.y,v.z,x,z,sqrtf(best),int(valid),restY,ice.thickness*ice.solid};
 }
 } // namespace
 
@@ -223,8 +224,7 @@ struct QueryField::Impl {
             surface.shore=swash.update(s,surf.data,nullptr,stream);
             check(cudaGetLastError());
         }
-        ice.reserve(shore::iceBytes(s.ice,surface.shore.size));
-        shore::prepareIce(surface,s,&swash,ice.data,stream);
+        ice.reserve(shore::iceBytes(s,surface.shore.size));
         surface.wakeCount=unsigned(s.wakes.size());
         const auto frame=interaction.plan(s);
         if(frame.mask) {
@@ -238,6 +238,7 @@ struct QueryField::Impl {
             wakeHeights[i].reserve(WakeCols*WakeRows);
             source.grid=wakes[i].update(s,source.wake,wakeHeights[i].data,stream);
         }
+        shore::prepareIce(surface,s,&swash,ice.data,stream);
         check(cudaMemcpyAsync(input.data,probes,n*sizeof(Probe),cudaMemcpyHostToDevice,stream));
         query<<<(n+127)/128,128,0,stream>>>(surface,rates,input.data,output.data,n,rest,
                                            s.rainField(-rainStep),s.rainField(rainStep),s.shore.current,

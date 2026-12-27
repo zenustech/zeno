@@ -11,6 +11,7 @@ struct Contact {
     float restX,restZ,residual;
     int valid;
     float restY;          // Undisturbed local water elevation, including the river grade
+    float iceThickness;   // Load-bearing thickness at the probe, in metres
 };
 
 // Batched graph-runner interface. Only probe inputs and results cross the

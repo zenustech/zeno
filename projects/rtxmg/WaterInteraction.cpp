@@ -709,7 +709,9 @@ struct ImpactSource : IObjectClone<ImpactSource,WaterSourceObject> {
     vec2f pos;
     float start,duration,radius,strength,foam;
     Json evaluate(const Json& surface) const override {
-        return impulse(surface.at("time"),surface.at("depth"),pos,start,duration,radius,strength,foam);
+        auto hit=impulse(surface.at("time"),surface.at("depth"),pos,start,duration,radius,strength,foam);
+        if(surface.contains("ice"))hit["impactStrength"]=strength;
+        return hit;
     }
 };
 
@@ -717,7 +719,7 @@ struct EntryCache {
     std::mutex mutex;
     water::QueryField field;
     Json last;
-    float flight=0.f,relative=0.f;
+    float flight=0.f,relative=0.f,iceThickness=0.f;
 };
 
 struct DropSource : IObjectClone<DropSource,WaterSourceObject> {
@@ -728,7 +730,9 @@ struct DropSource : IObjectClone<DropSource,WaterSourceObject> {
 
     Json evaluate(const Json& json) const override {
         auto s=water::readSettings(json);
-        const float time=s.time;
+        // readSettings can hold the FFT clock on a completely frozen sheet.
+        // The source is evaluated before it is added to the surface.
+        const float time=json.at("time");
         if(body->size()<3 || !(mass>0.f && height>0.f && foam>=0.f && foam<=1.f &&
            std::isfinite(release+height+mass+pos[0]+pos[1])))
             throw std::runtime_error("WaterInteraction drop needs a mesh, positive height and mass, and a valid entry position");
@@ -785,6 +789,7 @@ struct DropSource : IObjectClone<DropSource,WaterSourceObject> {
             }
             flight=b;
             const auto hit=sample(flight);
+            cache->iceThickness=hit.iceThickness;
             if(y-.5f*gravity*b*b>hit.y)throw std::runtime_error("WaterInteraction drop did not reach water");
             const float rise=hit.vy+(hit.vx*hit.nx+hit.vz*hit.nz)/std::max(.2f,hit.ny);
             relative=std::max(0.f,gravity*flight+rise);
@@ -799,12 +804,18 @@ struct DropSource : IObjectClone<DropSource,WaterSourceObject> {
         const float amplitude=std::min(.92f*radius,std::sqrt(.095f*transferred/(1000.f*gravity*area)));
         const float aeration=foam*std::min(1.f,2.2f*amplitude/radius);
         const float start=release+flight;
+        // Visual fracture model. Compare impact work with a capacity
+        // proportional to sheet thickness squared and contact perimeter.
+        const bool onIce=cache->iceThickness>.001f && s.ice.resistance>0.f;
+        const float load=onIce?std::sqrt(energy/(300000.f*(radius+.1f)*s.ice.resistance))/cache->iceThickness:0.f;
+        const bool supported=onIce && load<1.f;
         auto entry=impulse(time,s.depth,pos,start,duration,radius,
-            amplitude,aeration,std::min(8.f,major/minor),axis);
+            supported?0.f:amplitude,supported?0.f:aeration,std::min(8.f,major/minor),axis);
+        if(s.ice.amount>0.f)entry["iceLoad"]=load;
         // Quadratic drag after contact. Position and speed are continuous.
         const float t=std::clamp(time-release,0.f,flight);
         const float drag=.5f*1000.f*.65f*area/mass;
-        const float travel=gravity*flight*std::max(0.f,time-start);
+        const float travel=supported?0.f:gravity*flight*std::max(0.f,time-start);
         const float immersion=drag>0.f?std::log1p(drag*travel)/drag:travel;
         entry["drop"]={{"x",pos[0]-center[0]},{"y",s.center[1]+height-lo[1]-.5f*gravity*t*t-immersion},
                        {"z",pos[1]-center[2]},{"impactTime",start},{"energy",energy}};
