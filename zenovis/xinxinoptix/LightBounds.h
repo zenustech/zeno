@@ -222,7 +222,9 @@ inline DirectionCone BoundSubtendedDirections(const Bounds3f &b, Vector3f p) {
 
 inline float BoundAsThin(const Vector3f &p, const Bounds3f &bbox, const Vector3f &center, const Vector3f &axis) {
     
-    const auto link = normalize(center - p);
+    const auto toCenter = center - p;
+    if (lengthSquared(toCenter) == 0) return -1.0f;
+    const auto link = normalize(toCenter);
     float cosTheta_b = 1;
 
     for (int i = 0; i < 8; ++i) {
@@ -233,9 +235,13 @@ inline float BoundAsThin(const Vector3f &p, const Bounds3f &bbox, const Vector3f
         // Project corner onto emitter plane
         float dist = pbrt::Dot(corner - center, axis);
         Vector3f drop = corner - dist * axis;
-        Vector3f test = normalize(drop - p);
+        const auto toCorner = drop - p;
+        if (lengthSquared(toCorner) == 0) return -1.0f;
+        Vector3f test = normalize(toCorner);
         float cosTerm = pbrt::Dot(link, test);
-        if (cosTerm <= 0) continue;
+        // Only an acute cone is guaranteed to contain the whole projected face
+        // from its corners. Beyond 90 degrees, keep every direction eligible.
+        if (cosTerm <= 0) return -1.0f;
 
         cosTheta_b = fminf(cosTheta_b, cosTerm);
     }
