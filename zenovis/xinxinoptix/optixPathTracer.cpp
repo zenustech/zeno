@@ -1852,7 +1852,8 @@ void buildLightTree() {
 
 }
 
-using ShaderCoreBaseKey = std::tuple<std::string, ShaderMark, MegaGeometryKind>;
+// Additive layers share the mesh decoder, but never run a BSDF or trace a shadow.
+using ShaderCoreBaseKey = std::tuple<std::string, ShaderMark, MegaGeometryKind, bool>;
 using ShaderCoreKey = std::pair<ShaderCoreBaseKey, unsigned int>;
 inline std::map<ShaderCoreBaseKey, unsigned int> selectedShaderFeatures;
 inline std::optional<bool> compiledShaderSharcSupport;
@@ -1915,13 +1916,16 @@ bool shaderFeaturesNeedUpdate()
            (compiledWaterFeatures && *compiledWaterFeatures != waterFeatures());
 }
 
-static ShaderCoreKey shaderCoreKey(std::string filename, ShaderMark mark,
-                                   MegaGeometryKind kind = MegaGeometryKind::None)
+static ShaderCoreKey shaderCoreKey(ShaderCoreBaseKey base)
 {
-    ShaderCoreBaseKey base{std::move(filename), mark, kind};
     const auto it = selectedShaderFeatures.find(base);
     const auto features = it != selectedShaderFeatures.end() ? it->second : OptixUtil::ShaderFeaturesAll;
     return {std::move(base), features};
+}
+static ShaderCoreKey shaderCoreKey(std::string filename, ShaderMark mark,
+                                   MegaGeometryKind kind = MegaGeometryKind::None, bool additive = false)
+{
+    return shaderCoreKey({std::move(filename), mark, kind, additive});
 }
 inline std::map<ShaderCoreKey, std::shared_ptr<OptixUtil::OptixShaderCore>> shaderCoreLUT {};
 // The render thread fixes the callable interface when a hit variant is built.
@@ -1990,24 +1994,31 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     // material block identifies the return width and the channel destinations.
     std::map<ShaderCoreBaseKey, surface::ChannelGroup> channelGroups;
     std::map<ShaderCoreBaseKey, const surface::Program*> selected;
+    std::vector<ShaderCoreBaseKey> bases;
+    bases.reserve(shaders.size());
     for (size_t i = 0; i < shaders.size(); ++i) {
         auto& shader = *shaders[i];
-        if (shader.filename != "DeflMatShader.cu" || usesFallbackCallable(shader.matid) ||
-            !globalShaderBufferGroup.code(shader.callable).empty()) continue;
+        const bool graph = shader.filename == "DeflMatShader.cu" && !usesFallbackCallable(shader.matid);
+        const auto parameters = graph && !shader.parameters.empty()
+            ? nlohmann::json::parse(shader.parameters) : nlohmann::json::object();
+        const bool additive = shader.mark == ShaderMark::Mesh && shader.megaGeometry == MegaGeometryKind::None &&
+            parameters.is_object() && parameters.value("additiveEmission", false);
+        bases.emplace_back(shader.filename, shader.mark, shader.megaGeometry, additive);
+        if (!graph || !globalShaderBufferGroup.code(shader.callable).empty()) continue;
         auto& program = programs[i];
-        program = surface::prepare(shader.callable);
+        // With no BSDF live across the call we can pass UV, color and
+        // incidence by value instead of spilling a complete MatInput.
+        program = surface::prepare(shader.callable, additive ? 8 : 4);
         // MNEE evaluates caster materials directly, using the full callable ABI.
         if (program.layout.empty() || (shader.mark != ShaderMark::Mesh && shader.mark != ShaderMark::Sphere) ||
             (shader.megaGeometry != MegaGeometryKind::None && shader.megaGeometry != MegaGeometryKind::Water &&
              !(OptixUtil::BoundSurfacesOnly && shader.megaGeometry == MegaGeometryKind::Surface)) ||
-            (!shader.parameters.empty() &&
-             nlohmann::json::parse(shader.parameters).value("causticCaster", false))) {
+            (parameters.is_object() && parameters.value("causticCaster", false))) {
             program.layout.clear();
             program.reduced.clear();
             continue;
         }
-        const ShaderCoreBaseKey key{shader.filename, shader.mark, shader.megaGeometry};
-        channelGroups[key].include(program);
+        channelGroups[bases[i]].include(program);
     }
     const bool sharcSupport = shaderSharcSupport();
     compiledShaderSharcSupport = sharcSupport;
@@ -2020,10 +2031,17 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             return shader && shader->filename == "Light.cu";
         });
     selectedShaderFeatures.clear();
+    const bool dedicatedClas = std::any_of(shaders.begin(), shaders.end(),
+        [](const auto& shader) { return shader->megaGeometry == MegaGeometryKind::Indexed; });
     bool waterSun=false, waterReflection=false;
-    for (const auto& shader : shaders) {
-        if (!shader) continue;
-        auto& features = selectedShaderFeatures[ShaderCoreBaseKey{shader->filename, shader->mark, shader->megaGeometry}];
+    for (size_t i = 0; i < shaders.size(); ++i) {
+        const auto& shader = shaders[i];
+        auto& features = selectedShaderFeatures[bases[i]];
+        // The generic CLAS fallback can use the default mesh record. Keep
+        // that decoder unless CLAS owns a separate record or this is additive.
+        if ((dedicatedClas || std::get<3>(bases[i])) && shader->megaGeometry == MegaGeometryKind::None &&
+            shader->mark == ShaderMark::Mesh && shader->filename == "DeflMatShader.cu")
+            features |= OptixUtil::ShaderFeatureMeshOnly;
         if (sharcSupport) features |= OptixUtil::ShaderFeatureSharc;
         if (shader->megaGeometry == MegaGeometryKind::Water)
             features |= *compiledWaterFeatures & ~OptixUtil::ShaderFeatureMeshWeather;
@@ -2124,8 +2142,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     for (size_t i = 0; i < shaders.size(); ++i) {
         auto& program = programs[i];
         if (program.layout.empty()) continue;
-        const auto& shader = *shaders[i];
-        const auto key = shaderCoreKey(shader.filename, shader.mark, shader.megaGeometry);
+        const auto key = shaderCoreKey(bases[i]);
         const auto& group = compiledChannelGroups.try_emplace(key, channelGroups.at(key.first)).first->second;
         if (!group.accepts(program)) {
             program.layout.clear();
@@ -2142,8 +2159,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     std::set<ShaderCoreKey> required;
     if (refresh) {
         for (size_t i = 0; i < shaders.size(); ++i) {
-            const auto& shader = *shaders[i];
-            auto key = shaderCoreKey(shader.filename, shader.mark, shader.megaGeometry);
+            auto key = shaderCoreKey(bases[i]);
             const auto& program = programs[i];
             if (!program.layout.empty() && selected.at(key.first)->layout == program.layout) {
                 key.second |= program.reduced.empty() ? OptixUtil::ShaderFeatureMaterialChannels
@@ -2154,7 +2170,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     }
     auto queueSurface = [&](ShaderCoreKey key, unsigned index, std::vector<std::string> macros) {
         if (!refresh && (pendingSurfacePrograms.count(key) || findShaderCore(key))) return;
-        if (OptixUtil::BoundSurfacesOnly)
+        if (OptixUtil::BoundSurfacesOnly || (key.second & OptixUtil::ShaderFeatureMeshOnly))
             macros.emplace_back("--define-macro=ZENO_GRAPH_MATERIALS_ONLY=1");
         auto enqueue = [&](unsigned feature, std::string layout) {
             auto variant = key;
@@ -2198,6 +2214,10 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         if (!program.reduced.empty())
             enqueue(OptixUtil::ShaderFeatureReducedBsdf, program.reduced);
     };
+    const auto additiveKey = shaderCoreKey("DeflMatShader.cu", ShaderMark::Mesh, MegaGeometryKind::None, true);
+    if (selectedShaderFeatures.count(additiveKey.first))
+        queueSurface(additiveKey, 9, {"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=0",
+                                      "--define-macro=ZENO_ADDITIVE_ONLY=1"});
     if (requireSphereObj)
         queueSurface(shaderCoreKey("DeflMatShader.cu", ShaderMark::Sphere), 1,
                      {"--undefine-macro=_P_TYPE_", "--define-macro=_P_TYPE_=1"});
@@ -2321,8 +2341,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     // The two compact variants have identical call signatures. Check the
     // complete layout before binding either one during incremental edits.
     const auto coreFor = [&](size_t i) {
-        const auto& shader = *shaders[i];
-        auto key = shaderCoreKey(shader.filename, shader.mark, shader.megaGeometry);
+        auto key = shaderCoreKey(bases[i]);
         if (!programs[i].layout.empty() && !programs[i].reduced.empty()) {
             auto reduced = key;
             reduced.second |= OptixUtil::ShaderFeatureReducedBsdf;
@@ -2345,8 +2364,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         if (!refresh && !current.dirty && !shader_source_dirty && current.core == shaderCore) continue;
         // Match the callable ABI to the selected hit program, also during a
         // full refresh when hit and callable compilation run concurrently.
-        const auto& shader = *shaders[i];
-        const auto base = ShaderCoreBaseKey{shader.filename, shader.mark, shader.megaGeometry};
+        const auto& base = bases[i];
         const bool compact = !programs[i].layout.empty() && (refresh
             ? selected.at(base)->layout == programs[i].layout : shaderCore && !shaderCore->materialLayout.empty());
         OptixUtil::_compile_group.run([&shaders, i, shader_source_dirty, shaderCore, refresh, &programs, compact] {
@@ -2471,8 +2489,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         if (refresh) binding.core = coreFor(i);
         // Never mix ABIs when either half of a compact program was rejected.
         if (programs[i].retryFull || (binding.uniformOffset && binding.core && binding.core->materialLayout.empty())) {
-            const auto& shader = *shaders[i];
-            binding.core = selectShaderCore(shaderCoreKey(shader.filename, shader.mark, shader.megaGeometry));
+            binding.core = selectShaderCore(shaderCoreKey(bases[i]));
             binding.materialValues.resize(binding.uniformOffset);
             binding.uniformOffset = 0;
             binding.callable_src.erase(0, programs[i].channels.size());

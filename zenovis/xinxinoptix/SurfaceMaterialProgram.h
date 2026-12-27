@@ -58,9 +58,9 @@ inline bool indexOf(std::string_view expr, std::string_view prefix, size_t& inde
     return result.ec == std::errc{} && result.ptr == end;
 }
 
-// Pass up to four components by value when all attribute reads are plain
+// Pass a small set of components by value when all attribute reads are plain
 // generated casts. Sort by name so graph traversal order cannot change the ABI.
-inline ChannelInputs channelInputs(std::string_view graph)
+inline ChannelInputs channelInputs(std::string_view graph, unsigned limit = 4)
 {
     if (graph.find("attrs") != graph.npos || graph.find("zenotex") != graph.npos ||
         graph.find("parallaxCall") != graph.npos || graph.find('#') != graph.npos) return {};
@@ -79,7 +79,7 @@ inline ChannelInputs channelInputs(std::string_view graph)
         const auto [it, added] = inputs.try_emplace(std::string(graph.substr(start, end - start)), width);
         if (it->second != width) return {};
         if (added) components += width;
-        if (components > 4) return {};
+        if (components > limit) return {};
     }
     return inputs;
 }
@@ -99,7 +99,8 @@ inline bool controlsBsdfFeature(std::string_view name)
 
 // Consume ShaderFinalize declarations only. The resolver never includes graph
 // math or common functions. Unsupported layouts retain the full callable.
-inline void splitOutputs(Program& result, std::string_view code, const std::vector<Constant>& constants)
+inline void splitOutputs(Program& result, std::string_view code, const std::vector<Constant>& constants,
+                         unsigned inputLimit = 4)
 {
     size_t pos = code.find("float mat_base = ");
     if (pos == std::string_view::npos) return;
@@ -195,7 +196,7 @@ inline void splitOutputs(Program& result, std::string_view code, const std::vect
     const unsigned width = channels.empty() ? 0 : channels.size() <= 2 ? 2 :
                            channels.size() <= 4 ? 4 : channels.size() <= 8 ? 8 : 16;
     uniforms[1] = width;
-    result.input = channelInputs(graph);
+    result.input = channelInputs(graph, inputLimit);
     // A zero-width material needs a valid SBT entry, but never calls it.
     const auto type = "MaterialChannels<" + std::to_string(width ? width : 2) + ">";
     std::string args;
@@ -262,7 +263,7 @@ inline void bindChannels(Program& p, const ChannelGroup& group)
 
 // Move editable constants into a per-material GPU block without changing
 // their bit patterns. Unknown code generation formats use the original shader.
-inline Program prepare(std::string_view source)
+inline Program prepare(std::string_view source, unsigned inputLimit = 4)
 {
     constexpr std::string_view marker = "#elif defined(ZENO_MATERIAL_VALUES)";
     auto pos = source.find(marker);
@@ -316,7 +317,7 @@ inline Program prepare(std::string_view source)
     const auto suffix = rest.substr(tail);
     rest = rest.substr(0, tail);
     if (rest.find("bool mat_") == rest.npos) return {};
-    splitOutputs(result, rest, constants);
+    splitOutputs(result, rest, constants, inputLimit);
 
     // Keep literal switches editable without changing the compiled source.
     // Skip temporary bool variables emitted by connected graph expressions.

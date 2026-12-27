@@ -101,6 +101,7 @@ enum ShaderCompileFeature : unsigned int {
     ShaderFeatureSunReceiver = 256u,
     ShaderFeatureOpenOcean = 512u,
     ShaderFeatureWaterReflection = 1024u,
+    ShaderFeatureMeshOnly = 2048u,
     ShaderFeatureWaterCrest = 4096u,
     ShaderFeatureWaterRain = 8192u,
     ShaderFeatureMeshRain = 16384u,
@@ -2249,34 +2250,47 @@ inline void createPipeline(uint tree_depth, bool shaderDirty)
                 &pipeline
                 ) );
 
-    OptixStackSizes stack_sizes = {};
+    // Only occlusion programs can run as nested closest hits. Keep their
+    // requirements separate, including the alternate sphere shadow entry.
+    OptixStackSizes shadow = {};
+    OPTIX_CHECK(optixUtilAccumulateStackSizes(occlusion_miss_group, &shadow, pipeline));
+    for (const auto& shader : rtMaterialShaders) {
+        OPTIX_CHECK(optixUtilAccumulateStackSizes(shader.core->m_occlusion_hit_group, &shadow, pipeline));
+        if (auto alpha = shader.core->m_sphere_alpha_group.handle)
+            OPTIX_CHECK(optixUtilAccumulateStackSizes(alpha, &shadow, pipeline));
+    }
+    OptixStackSizes stack_sizes = shadow;
     OPTIX_CHECK( optixUtilAccumulateStackSizes( raygen_prog_group,    &stack_sizes, pipeline ) );
     if (textureLibrary) OPTIX_CHECK(optixUtilAccumulateStackSizes(cluster_texture_library_group, &stack_sizes, pipeline));
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
     if (sharc_update_raygen_prog_group.handle) OPTIX_CHECK( optixUtilAccumulateStackSizes( sharc_update_raygen_prog_group, &stack_sizes, pipeline ) );
 #endif
     OPTIX_CHECK( optixUtilAccumulateStackSizes( radiance_miss_group,  &stack_sizes, pipeline ) );
-    OPTIX_CHECK( optixUtilAccumulateStackSizes( occlusion_miss_group, &stack_sizes, pipeline ) );
     for(int i=0;i<rtMaterialShaders.size();i++)
     {
         OPTIX_CHECK( optixUtilAccumulateStackSizes( rtMaterialShaders[i].core->m_radiance_hit_group, &stack_sizes, pipeline ) );
-        OPTIX_CHECK( optixUtilAccumulateStackSizes( rtMaterialShaders[i].core->m_occlusion_hit_group, &stack_sizes, pipeline ) );
-        if (auto alpha = rtMaterialShaders[i].core->m_sphere_alpha_group.handle)
-            OPTIX_CHECK( optixUtilAccumulateStackSizes(alpha, &stack_sizes, pipeline) );
         OPTIX_CHECK( optixUtilAccumulateStackSizes( rtMaterialShaders[i].callable_prg->prog_group, &stack_sizes, pipeline ) );
     }
-    uint32_t max_trace_depth = 2;
-    uint32_t max_cc_depth = 0;
-    uint32_t max_dc_depth = 1;
+    // PTKernel iterates radiance bounces in raygen. A hit can trace a shadow
+    // or traverse without invoking a radiance program. Budget one outer frame
+    // plus the SDK's one-level bound for that nested trace. Retain the global
+    // intersection, any-hit and direct-callable maxima for both paths.
+    const auto outer = std::max(stack_sizes.cssCH, stack_sizes.cssMS);
+    stack_sizes.cssCH = shadow.cssCH;
+    stack_sizes.cssMS = shadow.cssMS;
+    constexpr uint32_t nested_trace_depth = 1;
+    constexpr uint32_t max_cc_depth = 0;
+    constexpr uint32_t max_dc_depth = 1;
     OPTIX_CHECK( optixUtilComputeStackSizes(
                 &stack_sizes,
-                max_trace_depth,
+                nested_trace_depth,
                 max_cc_depth,
                 max_dc_depth,
                 &pipelineStackRequirements.fromTraversal,
                 &pipelineStackRequirements.fromState,
                 &pipelineStackRequirements.continuation
                 ) );
+    pipelineStackRequirements.continuation += outer;
 
     const uint32_t max_traversal_depth = tree_depth;
     OPTIX_CHECK( optixPipelineSetStackSize(

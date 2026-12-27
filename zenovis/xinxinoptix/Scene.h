@@ -571,6 +571,24 @@ public:
         lightIasDirty |= lightIndex(shader_indice_table, ShaderMark::Mesh) != lightIndex(table, ShaderMark::Mesh)
             || lightIndex(shader_indice_table, ShaderMark::Sphere) != lightIndex(table, ShaderMark::Sphere);
 
+        // Adding/removing a binding can shift indices on unchanged geometry.
+        // Single-material meshes store one index, multi-material GASes store
+        // per-triangle offsets. Rebind only the meshes whose slots moved.
+        if (!shader_indice_table.empty()) {
+            auto moved = [&](const std::string& material) {
+                const auto key = std::make_tuple(material, ShaderMark::Mesh);
+                const auto next = table.find(key);
+                return next != table.end() && !shaderIndexMatches(key, next->second);
+            };
+            for (const auto& [name, mesh] : _meshes_) {
+                if (!mesh || (mesh->dirty & GeoChange::MateChange)) continue;
+                const auto& names = mesh->dat.mtlidList;
+                if (names.size() > 1 ? std::any_of(names.begin(), names.end(), moved) : moved(mesh->matid)) {
+                    mesh->dirty |= GeoChange::MateChange;
+                    meshesDirty.insert(name);
+                }
+            }
+        }
         shader_indice_table = table;
         candidateBindingsDirty = true;
 
@@ -1392,8 +1410,6 @@ public:
         // Retain the default material as a template for structured geometry,
         // without treating that template as an ordinary triangle hit program.
         shader_key_set[""].insert(ShaderMark::Mesh);
-        if (geometryShaders && !_meshes_.empty())
-            geometryShaders->insert(std::make_tuple(std::string{}, ShaderMark::Mesh));
         for (auto& mat : uniqueMatsForMesh) {
             auto& cached = shader_key_set[mat];
             cached.insert( ShaderMark::Mesh );
@@ -1423,7 +1439,11 @@ public:
                     shader_key_set[material_str] = std::set<ShaderMark>();
                 }
                 shader_key_set[material_str].insert(geo_type);
-                if (geometryShaders) geometryShaders->insert(material_key);
+                // refreshCandidateBindings takes ordinary mesh bindings from mat_idx,
+                // including the empty ID for unbound meshes. Their instance
+                // JSON can still say "Default" when every face is assigned.
+                if (geometryShaders && (geo_type != ShaderMark::Mesh || !_meshes_.count(geo_name)))
+                    geometryShaders->insert(material_key);
             }
         }
 

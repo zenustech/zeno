@@ -203,7 +203,7 @@ void OptixScene::updateDrawObjects(uint16_t sbt_count) {
             dirtyTextures.insert( {v.path, false} );
         }
 
-        dirtyTasks[name] = [&, omm_cfgs=omm_binding_cfgs](OptixDeviceContext& context){
+        dirtyTasks[name] = [&, sbt_count, omm_cfgs=omm_binding_cfgs](OptixDeviceContext& context){
             if (nullptr == mesh || mesh->vertices.empty()) return 0ull;
 
             auto update = (mesh->dirty == GeoChange::ShapChange);            

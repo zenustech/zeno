@@ -3158,6 +3158,8 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
 
             std::vector<std::shared_ptr<ShaderPrepared>> allShaders{};
             allShaders.reserve(cached_shaders.size()+2);
+            const bool hasMeshBindings = std::any_of(required_geometry_shaders.begin(), required_geometry_shaders.end(),
+                [](const auto& key) { return std::get<1>(key) == ShaderMark::Mesh; });
 
             for (const auto& [key, shader] : cached_shaders) {
                 const bool structuredScene = defaultScene.clusterAsset ||
@@ -3165,7 +3167,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 const bool genericCluster = defaultScene.clusterAsset && specialized && std::string(specialized)=="0";
                 const bool ordinaryConsumer = required_geometry_shaders.count(key) ||
                     (genericCluster && key==std::make_tuple(std::string{},ShaderMark::Mesh));
-                if (structuredScene && shader->mark==ShaderMark::Mesh &&
+                if ((structuredScene || hasMeshBindings) && shader->mark==ShaderMark::Mesh &&
                     shader->megaGeometry==MegaGeometryKind::None &&
                     shader->filename==_default_shader_template.name && !ordinaryConsumer) {
                     shader->dirty=false;
