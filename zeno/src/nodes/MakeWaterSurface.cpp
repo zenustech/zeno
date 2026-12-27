@@ -107,7 +107,7 @@ ZENDEFNODE(MakePrecipitation,{
      {"float","clumping","0.68","Chance that a flake forms a clump, from 0 (never) to 1 (always) when clumpMaxSize is at least 2."},
      {"int","clumpMaxSize","6","Maximum flakes per clump, including the first (1 to 7). Set 1 to disable clumping. Sizes vary randomly from 2 to the limit."},
      {"float","meltTime","1.25","Seconds for individual flakes to melt after landing, 0 to 4. Zero disables settling."},
-     {"float","snowCover","0.65","Initial or manually animated snow cover, 0 to 1. Set to zero to begin with bare ground."},
+     {"float","snowCover","0.65","Initial or animated snow cover on exposed ground and connected ice, 0 to 1. Start at zero for a bare surface."},
      {"float","accumulationRate","0","Fresh snow in mm/s at rate 100, before terrain depthScale. Zero uses manual cover only. Animate rate to stop or restart snowfall. The particle loop and time offset do not reset deposits."},
      {"group-line","Animation"},
      {"bool","animate","1","Use the timeline clock."},
@@ -929,7 +929,7 @@ struct WaterIce : INode {
         parameter("freezeAmount",0.f,1.f);
         parameter("thickness",.001f,2.f);
         parameter("patchSize",.25f,1000.f);
-        for(auto name:{"shoreInfluence","flowInfluence","slushAmount","clarity","bubbleDensity","crackDensity"})
+        for(auto name:{"shoreInfluence","flowInfluence","slushAmount","clarity","bubbleDensity","crackDensity","snowRetention"})
             parameter(name,0.f,1.f);
         j["seed"]=get_input2<int>("seed");
         if(has_input("freezeMask")) {
@@ -968,6 +968,7 @@ ZENDEFNODE(WaterIce,{
      {"float","clarity","0.68","Clear ice at 1, cloudy ice at 0. Thickness controls the optical path."},
      {"float","bubbleDensity","0.55","Trapped air inside the ice [0,1]."},
      {"float","crackDensity","0.55","Stress fractures in solid ice [0,1]."},
+     {"float","snowRetention","1","Fraction of snow retained on solid ice [0,1]. Connect MakePrecipitation (Snow) to the water surface. Zero keeps ice bare."},
      {"int","seed","42"}},
     {{"WaterIce","ice"}},{},{"water"}
 });

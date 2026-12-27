@@ -56,10 +56,19 @@ __forceinline__ __device__ void iceMaterial(MatOutput& m,const IceSample& ice,co
     if(!shadow) {
         // Exchange only transmitted energy for ice scattering. The
         // material's original diffuse contribution stays intact.
-        const float diffuse=1.f-m.specTrans;
-        const float added=m.specTrans*layer.scatter;
+        const float diffuse=(1.f-m.specTrans)*(1.f-layer.powder);
+        const float added=m.specTrans*(layer.scatter-layer.powder);
         const vec3 white=vec3(.42f,.51f,.59f)+layer.scatter*vec3(.37f,.33f,.28f);
-        if(added>0.f)m.basecolor=(diffuse*vec3(m.basecolor)+added*white)/(diffuse+added);
+        const vec3 snow=vec3(.65f,.72f,.82f)*(1.f+.18f*(layer.roughness-.805f));
+        if(added+layer.powder>0.f)
+            m.basecolor=(diffuse*vec3(m.basecolor)+added*white+layer.powder*snow)/(diffuse+added+layer.powder);
+        if(layer.powder>0.f) {
+            m.specular=m.specular+layer.powder*(.75f-m.specular);
+            m.sheen=m.sheen+layer.powder*(.22f-m.sheen);
+            m.clearcoat=m.clearcoat*(1.f-layer.powder);
+            m.metallic=m.metallic*(1.f-layer.powder);
+            m.anisotropic=m.anisotropic*(1.f-layer.powder);
+        }
         m.nrm=normalize(float3(m.nrm)-t*layer.slope.x-b*layer.slope.y);
     }
     m.roughness+=(layer.roughness-m.roughness)*cover;

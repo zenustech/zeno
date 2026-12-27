@@ -10,6 +10,7 @@ namespace zeno_water_device {
 struct IceOptics {
     float scatter, roughness, absorption, clearMargin;
     float2 slope;
+    float powder;
 };
 
 // One layer of flattened air lenses. Jitter and maximum radius are bounded
@@ -67,7 +68,7 @@ __device__ __forceinline__ float iceSeam(float2 stress,float pixel,float width,f
 }
 
 template<bool shadow>
-__device__ __forceinline__ IceOptics iceOptics(const IceField& field,const IceSample& ice,
+__device__ __forceinline__ IceOptics bareIce(const IceField& field,const IceSample& ice,
                                               float3 incident,float pixel) {
     // incident is in the sheet's local tangent frame, +Y above the water.
     const float eta=incident.y<0.f?1.f/1.31f:1.333f/1.31f;
@@ -135,13 +136,42 @@ __device__ __forceinline__ IceOptics iceOptics(const IceField& field,const IceSa
     }
     const float frostDepth=path*(.06f+16.f*haze*haze+frost*(.38f+10.f*haze));
     const float tau=frostDepth+1.34f*fracture+air*1.11f+chips*.42f;
-    const float snow=ice.slush*(.22f+.37f*strand)*(1.f-rim);
-    const float scatter=1.f-(1.f-snow)*(1.f-ice.solid*(1.f-expf(-tau)));
-    const float relief=(.0015f+.0031f*frost+.005f*chips+.004f*lip)*locked*ice.solid+.011f*snow;
+    const float slush=ice.slush*(.22f+.37f*strand)*(1.f-rim);
+    const float scatter=1.f-(1.f-slush)*(1.f-ice.solid*(1.f-expf(-tau)));
+    const float relief=(.0015f+.0031f*frost+.005f*chips+.004f*lip)*locked*ice.solid+.011f*slush;
     const float2 slope=make_float2(
         ((.857f*g.x-.518f*g.y)*midFilter+.55f*(.824f*h.x+.567f*h.y)*fineFilter)*relief,
         ((.518f*g.x+.857f*g.y)*midFilter+.55f*(-.567f*h.x+.824f*h.y)*fineFilter)*relief);
-    return {scatter,.035f+locked*(.017f+.135f*frost+.069f*haze)+.12f*lip+.33f*snow,
-            path*ice.solid,rim*ice.solid,slope};
+    return {scatter,.035f+locked*(.017f+.135f*frost+.069f*haze)+.12f*lip+.33f*slush,
+            path*ice.solid,rim*ice.solid,slope,0.f};
+}
+
+template<bool shadow>
+__device__ __forceinline__ IceOptics iceOptics(const IceField& field,const IceSample& ice,
+                                              float3 incident,float pixel) {
+    if(ice.snowDepth<=0.f)return bareIce<shadow>(field,ice,incident,pixel);
+    // Loose grains break up the thin edge. Keep the subpixel mean when
+    // filtering and use the same attenuation for radiance and shadow rays.
+    const float x=ice.point.x,z=ice.point.y;
+    const float px=fmaxf(pixel,1.1920929e-7f*fmaxf(fabsf(x),fabsf(z)));
+    float2 a{},b{};
+    const float mid=1.f-wakeRamp(12.f*px),fine=1.f-wakeRamp(70.f*px);
+    const float ridges=mid*iceNoise(9.f*x-6.f*z,9.f*z+6.f*x,&a);
+    const float grains=fine*iceNoise(34.f*x+49.f*z,34.f*z-49.f*x,&b);
+    const float breakup=.005f*ridges+.003f*grains+.002f*(ice.frost-.5f);
+    const float powder=ice.solid*wakeRamp(ice.snowDepth/.0025f)*
+        wakeRamp(.5f+(ice.snowDepth-.0045f+breakup)/(.009f-.002f*mid-.001f*fine));
+    IceOptics l{};
+    if(powder<1.f)l=bareIce<shadow>(field,ice,incident,pixel);
+    l.powder=powder;
+    l.scatter+=powder*(1.f-l.scatter);
+    l.roughness+=powder*(.805f+.10f*ridges+.07f*grains-l.roughness);
+    if(!shadow) {
+        const float dx=.036f*mid*(.832f*a.x+.555f*a.y)+.051f*fine*(.57f*b.x-.821f*b.y);
+        const float dz=.036f*mid*(.832f*a.y-.555f*a.x)+.051f*fine*(.57f*b.y+.821f*b.x);
+        l.slope.x+=powder*(dx-l.slope.x);
+        l.slope.y+=powder*(dz-l.slope.y);
+    }
+    return l;
 }
 } // namespace zeno_water_device

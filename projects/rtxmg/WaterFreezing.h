@@ -7,6 +7,7 @@ struct IceSample {
     float solid,slush,frost;
     float thickness,margin;
     float2 point;
+    float snowDepth; // Optical depth in metres, including the grounded fringe.
 };
 struct IceScalar { float value,dx,dz; };
 // Compact radial kernels on a triangular lattice. Differentiate the same
@@ -36,6 +37,37 @@ __device__ __forceinline__ IceScalar iceBilinear(float l,float r,float b,float t
                                                 float u,float v,float sx,float sz) {
     const float a=l+u*(r-l),c=b+u*(t-b);
     return {a+v*(c-a),sx*((1.f-v)*(r-l)+v*(t-b)),sz*(c-a)};
+}
+
+// Wind stretches the large drifts, while shorter ridges cross them. Evaluate
+// in rest coordinates so a change of tessellation never moves a deposit.
+// Carry the exact spatial derivatives through the wind stretch and the
+// rounded toe of the drift. The supply scale matches MakePrecipitation.
+__device__ __forceinline__ IceScalar iceDrift(const IceField& ice,float x,float z) {
+    const auto key=foamHash(ice.snowSeed,159u);
+    const auto w=ice.snowWind;
+    const float along=.72f*(w.x*x+w.y*z);
+    const float X=x-w.x*along+float(key&65535)*.00037f;
+    const float Z=z-w.y*along+float(key>>16)*.00037f;
+    float2 a,b,c,g;
+    const float bend=iceNoise(.137f*x-.081f*z,.137f*z+.081f*x,&g);
+    const float u=X+.74f*bend,v=Z-.56f*bend;
+    const float bank=iceNoise(.41f*u+.27f*v,.41f*v-.27f*u,&a);
+    const float roll=iceNoise(1.16f*u-.83f*v,1.16f*v+.83f*u,&b);
+    const float fold=iceNoise(2.03f*x+2.69f*z+bank,2.03f*z-2.69f*x,&c);
+    const float supply=ice.snowCover-.34f+.34f*bank+.14f*roll+.044f*fold;
+    if(supply<=0.f)return {};
+    const float m=.34f+.044f*c.x;
+    const float du=m*(.41f*a.x-.27f*a.y)+.14f*(1.16f*b.x+.83f*b.y);
+    const float dv=m*(.41f*a.y+.27f*a.x)+.14f*(1.16f*b.y-.83f*b.x);
+    const float stretch=.72f*(w.x*du+w.y*dv);
+    const float turn=.74f*du-.56f*dv;
+    const float dx=du-w.x*stretch+.044f*(2.03f*c.x-2.69f*c.y)+turn*(.137f*g.x+.081f*g.y);
+    const float dz=dv-w.y*stretch+.044f*(2.03f*c.y+2.69f*c.x)+turn*(.137f*g.y-.081f*g.x);
+    const float scale=.064f*wakeRamp(6.f*ice.snowCover);
+    const float r=fminf(1.f,supply/.14f);
+    if(supply>=1.07f)return {scale};
+    return {scale*(supply-.07f*r*(2.f-r)),scale*r*dx,scale*r*dz};
 }
 
 // Smooth the mechanical transition over a wider band than the visible edge.
@@ -111,9 +143,27 @@ __device__ __forceinline__ float freezeWater(const Surface& s,float x,float z,Sa
         const float slope=bed.value>0.f?(.095f/.905f)*(1.f-q):0.f;
         bank=make_float2(slope*bed.dx,slope*bed.dz);
     }
-    const float rise=.095f*thickness;
+    float rise=.095f*thickness;
     const float slope=change*(wave.height-grade.value)+.095f*rate;
-    const float dx=slope*tx+(1.f-gain)*grade.dx+bank.x,dz=slope*tz+(1.f-gain)*grade.dz+bank.y;
+    float dx=slope*tx+(1.f-gain)*grade.dx+bank.x,dz=slope*tz+(1.f-gain)*grade.dz+bank.y;
+    float snow=0.f;
+    if(ice.snowCover>0.f && t>.045f && (thickness>0.f || (optical && bed.value>-.04f))) {
+        // A stationary sheet supports powder. Fade its load as the sheet
+        // thins at the bank or the freeze front retreats into slush.
+        const auto drift=iceDrift(ice,X,Z);
+        const float a=__saturatef((t-.045f)/.125f),b=__saturatef(thickness/.06f);
+        const float firm=a*a*(3.f-2.f*a),thick=b*b*(3.f-2.f*b);
+        const float support=firm*thick;
+        const float da=drift.value*thick*6.f*a*(1.f-a)/.125f;
+        const float db=drift.value*firm*6.f*b*(1.f-b)/.06f;
+        rise+=drift.value*support;
+        dx+=drift.dx*support+(da+db*rate)*tx+db*bank.x/.095f;
+        dz+=drift.dz*support+(da+db*rate)*tz+db*bank.y/.095f;
+        // The raised layer tapers to zero at the bed, but the exposed
+        // ground supports the same dusting up to the actual mesh contact.
+        // Use the undrafted thickness here so no bare ring outlines land.
+        if(optical)snow=drift.value*firm*wakeRamp(full/.06f)*wakeRamp(1.f+bed.value/.04f);
+    }
     wave={grade.value+gain*(wave.height-grade.value)+rise,gain*wave.dx+dx,gain*wave.dz+dz};
     auto damp=[&](Horizontal& a) {
         a.xx=gain*a.xx+a.x*change*tx;a.xz=gain*a.xz+a.x*change*tz;
@@ -142,7 +192,7 @@ __device__ __forceinline__ float freezeWater(const Surface& s,float x,float z,Sa
         const float slush=ice.slush*(.48f*rim+(1.f-.48f*rim)*pieces*(1.f-wakeRamp((edge+.01f)/.046f)));
         const float frost=__saturatef(.45f+.27f*fine+.46f*grain+.32f*chip+.19f*rim);
         const float margin=ice.bed?1.f-wakeRamp(bed.value/(.10f+.75f*ice.thickness)):0.f;
-        *optical={solid,slush,frost,thickness,margin,make_float2(X,Z)};
+        *optical={solid,slush,frost,thickness,margin,make_float2(X,Z),snow};
     }
     return gain;
 }

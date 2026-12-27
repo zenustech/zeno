@@ -29,6 +29,10 @@
 
 namespace zeno::water {
 bool Settings::operator==(const Settings& b) const {
+    // Only the deposit changes the ice geometry. The flake clock advances
+    // independently even on a fully frozen, stationary sheet.
+    if(iceSnow()!=b.iceSnow() || iceExtent()!=b.iceExtent() ||
+       (iceSnow()>0.f && (weather.wind!=b.weather.wind || weather.seed!=b.weather.seed)))return false;
     if(planetRadius!=b.planetRadius || rainRate!=b.rainRate || rainDropSize!=b.rainDropSize || (rainRate>0.f &&
        (weather.time!=b.weather.time || weather.seed!=b.weather.seed || weather.loopDuration!=b.weather.loopDuration)) ||
        wakeChop!=b.wakeChop || crestDepth!=b.crestDepth ||
@@ -114,7 +118,7 @@ std::array<float,4> wakeBounds(const Settings& s,const zeno_water_device::Wake& 
     return {x.first,z.first,x.second,z.second};
 }
 bool sameTopology(const Settings& a,const Settings& b) {
-    if(a.ice.thickness!=b.ice.thickness)return false;
+    if(a.iceExtent()!=b.iceExtent())return false;
     if(a.planetRadius!=b.planetRadius || !(a.fall==b.fall) || !(a.shore==b.shore) || a.rainExtent()!=b.rainExtent() || a.rainRate!=b.rainRate)return false;
     // The ocean selector uses the spectrum's slope and curvature. Advancing
     // wave time alone still allows both kinds of water to reuse the cut.
@@ -670,7 +674,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         std::copy(view.right.begin(),view.right.end(),t.right);std::copy(view.up.begin(),view.up.end(),t.up);std::copy(view.front.begin(),view.front.end(),t.front);t.tanX=view.tanX;t.tanY=view.tanY;
         t.choppiness=p.spectra[i]->strength(s.choppiness);
         t.projection=view.projection;t.amplitude=s.rmsHeight()+.125f*s.wakeAmplitude();t.edgePixels=s.edgePixels;t.ellipse=s.ellipse;t.capacity=s.maxClusters;t.offset=offset;t.hashOffset=hashCapacity;
-        t.amplitude+=s.rainExtent()+.02f*s.ice.thickness;
+        t.amplitude+=s.rainExtent()+s.iceExtent();
         // The planar selector bounds displacement by eight amplitudes.
         // A sloping feeder can still rise metres above a glassy receiver.
         if(s.shore.outlet)t.amplitude+=.125f*s.shore.relief;

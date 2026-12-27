@@ -33,6 +33,13 @@ inline void prepareIce(zeno_water_device::Surface& d,const Settings& s,const Swa
     auto& field=d.ice;
     field={i.amount,i.thickness,i.patchSize,i.shore,i.flow,i.slush,i.seed,i.width,i.height,
            nullptr,nullptr,i.clarity,i.bubbles,i.cracks};
+    field.snowCover=s.iceSnow();
+    if(field.snowCover>0.f) {
+        const auto& w=s.weather.wind;
+        const float inv=1.f/std::sqrt(.32f+w[0]*w[0]+w[1]*w[1]);
+        field.snowWind=make_float2(w[0]*inv,w[1]*inv);
+        field.snowSeed=s.weather.seed;
+    }
     const unsigned n=d.shore.size;
     if(n) {
         auto* bed=reinterpret_cast<float3*>(storage);

@@ -204,12 +204,13 @@ struct IceSettings {
     bool enabled=false;
     float amount=0.f,thickness=0.f,patchSize=0.f,shore=0.f,flow=0.f,slush=0.f;
     float clarity=.68f,bubbles=.55f,cracks=.55f;
+    float snowRetention=1.f;
     unsigned seed=0,width=0,height=0;
     std::vector<unsigned char> mask;
     bool operator==(const IceSettings& b) const {
         return enabled==b.enabled && amount==b.amount && thickness==b.thickness && patchSize==b.patchSize &&
             shore==b.shore && flow==b.flow && slush==b.slush && seed==b.seed &&
-            clarity==b.clarity && bubbles==b.bubbles && cracks==b.cracks &&
+            clarity==b.clarity && bubbles==b.bubbles && cracks==b.cracks && snowRetention==b.snowRetention &&
             width==b.width && height==b.height && mask==b.mask;
     }
 };
@@ -236,8 +237,19 @@ struct Settings {
     float rainRate=0.f, rainDropSize=3.f;
     // Eight times the extent scale bounds the short-lived central rebound.
     float rainExtent() const { return rainRate>0.f?.0004f*rainDropSize:0.f; }
+    float iceSnow() const {
+        return ice.amount>0.f && weather.snow ? ice.snowRetention*weather.snowCover : 0.f;
+    }
+    // Powder only rests where the waves have stopped. Bound the larger of
+    // these displacements, keeping the river grade outside the comparison.
+    float iceExtent() const {
+        const float pad=.02f*ice.thickness;
+        if(iceSnow()<=0.f)return pad;
+        const float waves=rmsHeight()+(shore.bounded()?.25f*shore.height:0.f);
+        return std::fmax(pad,.125f*(.095f*ice.thickness+.064f)-waves);
+    }
     float extentScale() const {
-        return rmsHeight()+wakeAmplitude()+rainExtent()+.02f*ice.thickness+(shore.file.empty()?0.f:shore.height)+
+        return rmsHeight()+wakeAmplitude()+rainExtent()+iceExtent()+(shore.file.empty()?0.f:shore.height)+
                (shore.outlet?.125f*shore.relief:0.f);
     }
     zeno_water_device::Rain rainField(double offset=0.) const {
@@ -455,11 +467,13 @@ Settings readSettings(const Json& json) {
         i.clarity=j.value("clarity",i.clarity);
         i.bubbles=j.value("bubbleDensity",i.bubbles);
         i.cracks=j.value("crackDensity",i.cracks);
+        i.snowRetention=j.value("snowRetention",i.snowRetention);
         i.seed=unsigned(j.at("seed").template get<int>());
         if(!(i.amount>=0 && i.amount<=1 && i.thickness>=.001f && i.thickness<=2 &&
              i.patchSize>=.25f && i.patchSize<=1000 && i.shore>=0 && i.shore<=1 &&
              i.flow>=0 && i.flow<=1 && i.slush>=0 && i.slush<=1 &&
-             i.clarity>=0 && i.clarity<=1 && i.bubbles>=0 && i.bubbles<=1 && i.cracks>=0 && i.cracks<=1))
+             i.clarity>=0 && i.clarity<=1 && i.bubbles>=0 && i.bubbles<=1 && i.cracks>=0 && i.cracks<=1 &&
+             i.snowRetention>=0 && i.snowRetention<=1))
             throw std::runtime_error("Invalid WaterIce controls");
         if(j.contains("mask")) {
             i.width=j.at("maskWidth");i.height=j.at("maskHeight");

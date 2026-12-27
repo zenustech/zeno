@@ -109,6 +109,9 @@ struct IceField {
     const float3* bed; // Freeze bias, undisturbed river grade and signed depth.
     const unsigned char* mask;
     float clarity,bubbles,cracks;
+    float snowCover;
+    float2 snowWind;
+    unsigned snowSeed;
 };
 struct Surface {
     FallField fall;
