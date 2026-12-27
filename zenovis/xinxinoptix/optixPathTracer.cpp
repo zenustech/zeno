@@ -1470,7 +1470,7 @@ void buildLightTree() {
                 light.intensity = LightEnergy::pointIntensity(dat.fluxFixed);
             }
 
-        } else if (light.shape == zeno::LightShape::TriangleMesh) {
+        } else if (light.shape == zeno::LightShape::TriMesh) {
 
             firstTriangleLightIdx = min(idx, firstTriangleLightIdx);
             light.setTriangleData(v0, v1, v2, light.N, dat.coordsBufferOffset, dat.normalBufferOffset);

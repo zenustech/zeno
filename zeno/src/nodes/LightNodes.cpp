@@ -65,6 +65,7 @@ struct LightNode : INode {
         auto typeOrder = magic_enum::enum_integer(typeEnum);
 
         std::string shapeString = get_input2<std::string>(lightShapeKey);
+        if (shapeString == "TriangleMesh") shapeString = "TriMesh"; // Legacy .zsg value
         auto shapeEnum = magic_enum::enum_cast<LightShape>(shapeString).value_or(LightShape::Plane);
         auto shapeOrder = magic_enum::enum_integer(shapeEnum);
 
@@ -78,7 +79,7 @@ struct LightNode : INode {
 
             if (mesh->tris->size() > 0) {
                 prim = mesh;
-                shapeEnum = LightShape::TriangleMesh;
+                shapeEnum = LightShape::TriMesh;
                 shapeOrder = magic_enum::enum_integer(shapeEnum);
             }
         } else {
@@ -449,7 +450,8 @@ ZENO_DEFNODE(LightNode)({
              {"Ellipse", {"Diffuse", "Direction"}},
              {"Sphere", {"Diffuse", "Direction"}},
              {"Point", {"Diffuse", "IES", "Spot", "Projector"}},
-             {"TriangleMesh", {"Diffuse"}}
+             {"TriMesh", {"Diffuse"}},
+             {"TriangleMesh", {"Diffuse"}} // Legacy .zsg value
          }), ChoicesBy(Connected("prim"), {"Diffuse"}), ChoicesBy(NonEmpty("profile"), {"IES"})}},
         {"PrimitiveObject", "prim"},
         {"readpath", "profile", "", "A nonempty profile overrides the selected light type with IES.",

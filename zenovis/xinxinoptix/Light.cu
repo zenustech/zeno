@@ -197,7 +197,7 @@ extern "C" __global__ void __closesthit__radiance()
         light.sphere.EvalAfterHit(&lsr, lightDirection, lightDistance, shadingP);
         cihouSphereLightUV(lsr, light); break;
     }
-    case zeno::LightShape::TriangleMesh: {
+    case zeno::LightShape::TriMesh: {
     
         float2 bary2 = optixGetTriangleBarycentrics();
         float3 bary3 = { 1.0f-bary2.x-bary2.y, bary2.x, bary2.y };

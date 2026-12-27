@@ -20,7 +20,7 @@ namespace zeno {
     };
 
     enum struct LightShape {
-        Plane=0u, Ellipse=1u, Sphere=2u, Point=3u, TriangleMesh=4u
+        Plane=0u, Ellipse=1u, Sphere=2u, Point=3u, TriMesh=4u
     };
 
     enum LightConfigMask {

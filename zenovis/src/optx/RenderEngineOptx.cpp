@@ -1009,7 +1009,7 @@ struct GraphicsManager {
                 };
 
                 const auto shapeEnum = magic_enum::enum_cast<zeno::LightShape>(shape);
-                if (shapeEnum == zeno::LightShape::TriangleMesh) { // Triangle mesh Light
+                if (shapeEnum == zeno::LightShape::TriMesh) { // Triangle mesh Light
 
                     const double meshArea = fluxFixed >= 0 ? meshLightArea(*prim_in) : 0;
 

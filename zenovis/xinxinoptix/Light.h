@@ -593,7 +593,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
                 lightPos = mix(p0, p1, prd->rndf());
                 lightPos -= normal * scale;
             } 
-            else if (zeno::LightShape::TriangleMesh == light.shape) {
+            else if (zeno::LightShape::TriMesh == light.shape) {
                 lightPos = light.triangle.center() - params.cam.eye;
                 // Only a flat, one-sided emitter is dark everywhere behind its plane.
                 if (!(light.config & zeno::LightConfigDoubleside) && light.triangle.normalBufferOffset == UINT_MAX &&
@@ -757,7 +757,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
                     cihouSphereLightUV(lsr, light);
                     break; 
                 }   
-                case zeno::LightShape::TriangleMesh: {
+                case zeno::LightShape::TriMesh: {
                     float3* normalBuffer = reinterpret_cast<float3*>(params.triangleLightNormalBuffer);
                     float2* coordsBuffer = reinterpret_cast<float2*>(params.triangleLightCoordsBuffer);
                     // Homogeneous fog uses ShadowNormal for the tree's ray direction.
