@@ -1440,7 +1440,7 @@ void buildLightTree() {
             if (dat.fluxFixed >= 0) {
                 const auto frame = light.planar.frame(light.N);
                 const float area = frame.Area() * (light.shape == zeno::LightShape::Ellipse ? 0.25f*M_PIf : 1.0f);
-                light.intensity = light.type == zeno::LightType::Diffuse
+                light.intensity = (light.type == zeno::LightType::Diffuse || light.type == zeno::LightType::Direction)
                     ? LightEnergy::areaRadiance(dat.fluxFixed, area, dat.doubleside)
                     : (area > 0 ? dat.fluxFixed / area : 0);
             }

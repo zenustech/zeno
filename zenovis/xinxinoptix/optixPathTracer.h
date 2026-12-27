@@ -88,7 +88,9 @@ struct GenericLight
         {
             const auto frame=planar.frame(N);
             const float area=frame.Area()*(shape==zeno::LightShape::Ellipse ? 0.25f*M_PIf : 1.0f);
-            return frame.BoundAsLight(Phi,area,spreadMajor,doubleSided);
+            // Keep the default hemisphere bound for Direction even when the UI spread is zero.
+            const float spread = type == zeno::LightType::Direction ? 1.0f : spreadMajor;
+            return frame.BoundAsLight(Phi,area,spread,doubleSided);
         }
         case zeno::LightShape::Sphere:
             return this->sphere.BoundAsLight(Phi, doubleSided);

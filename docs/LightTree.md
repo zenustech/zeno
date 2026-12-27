@@ -475,7 +475,7 @@ For a known light C, `PMF` looks up leaf 5 and uses the parent offset to find no
 
 ### Choosing a side after choosing the light
 
-Only selected two-sided diffuse rectangles and ellipses request a side draw. Traversal uses the stronger directional estimate to rank the light. At the selected leaf, `sampleVolumeSide` takes the front fraction of the two orientation weights, using one half when both are zero. It mixes in 10% fair roulette so each side keeps at least 5% probability despite errors in packed bounds.
+Two-sided rectangles and ellipses request a side draw for both `Diffuse` and `Direction` in fog. Traversal uses the stronger directional estimate to rank the light. At the selected leaf, `sampleVolumeSide` takes the front fraction of the two orientation weights, using one half when both are zero. It mixes in 10% fair roulette so each side keeps at least 5% probability despite errors in packed bounds.
 
 $$
 \mathrm{frontPMF}=0.05+0.90\frac{\mathrm{front}}{\mathrm{front}+\mathrm{back}}

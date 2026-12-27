@@ -376,7 +376,8 @@ struct alignas(32) LightTreeNode {
     LightTreeNode() = default;
 
     static LightTreeNode MakeLeaf(unsigned int lightIndex, const CompactLightBounds &cb, const GenericLight& light) {
-        const bool split = cb.isDoubleSided() && light.type == zeno::LightType::Diffuse &&
+        const bool split = cb.isDoubleSided() &&
+            (light.type == zeno::LightType::Diffuse || light.type == zeno::LightType::Direction) &&
             (light.shape == zeno::LightShape::Plane || light.shape == zeno::LightShape::Ellipse);
         return LightTreeNode{cb, {lightIndex, split}};
     }
@@ -389,7 +390,7 @@ struct alignas(32) LightTreeNode {
     CompactLightBounds lightBounds;
     struct {
         unsigned int childOrLightIndex : 31;
-        unsigned int splitVolumeSide : 1; // Two-sided diffuse rectangles and ellipses.
+        unsigned int splitVolumeSide : 1; // Two-sided diffuse or directional rectangles and ellipses.
     } meta;
     // Distance to the parent in nodes; zero marks the root. Fits the 32-byte node.
     uint32_t parentOffset = 0;

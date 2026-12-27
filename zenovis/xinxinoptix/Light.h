@@ -559,7 +559,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
                 const auto rect = light.planar.frame(light.N);
                 const float3 normal = side * rect.normal;
                 
-                auto angle = light.spreadMajor * 0.5f * M_PIf;
+                const float angle = light.type == zeno::LightType::Direction ? 0.0f : light.spreadMajor * 0.5f * M_PIf;
                 Interval I = intersectFrustum(shadowPRD.origin, ray_dir, rect.geometry.corner-params.cam.eye,
                     rect.axisX, rect.lenX, rect.axisY, rect.lenY, angle, angle, normal, shadowPRD.fog_tmax);
                 if (!I.hit) return;
@@ -705,10 +705,15 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             switch (light.shape) {
                 case zeno::LightShape::Plane:
                 case zeno::LightShape::Ellipse: {
-                    const auto frame=light.planar.frame(light.N);
+                    auto frame=light.planar.frame(light.N);
+                    if (light.config & zeno::LightConfigDoubleside) {
+                        // Fog already selected a side before clipping. A surface determines its own side.
+                        const float side = shadowPRD.fog_tmax > 0 ? pick.sidePMF : dot(shadingP-light.planar.corner, light.N);
+                        if (side < 0) frame.normal = -light.N;
+                    }
                     valid = light.shape==zeno::LightShape::Ellipse ?
-                        EllipseShape{frame}.hitAsLight(&lsr,shadingP,-light.N) :
-                        RectShape{frame}.hitAsLight(&lsr,shadingP,-light.N);
+                        EllipseShape{frame}.hitAsLight(&lsr,shadingP,-frame.normal) :
+                        RectShape{frame}.hitAsLight(&lsr,shadingP,-frame.normal);
                     break;
                 }
                 case zeno::LightShape::Sphere: {
@@ -724,7 +729,8 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             }
             if (!valid) { return; }
 
-            lsr.intensity *= 2.0f * M_PIf;
+            // A planar beam carries the diffuse hemisphere's integrated power per side.
+            lsr.intensity *= light.shape == zeno::LightShape::Sphere ? 2.0f * M_PIf : M_PIf;
             lsr.PDF = 1.0f;
             lsr.NoL = 1.0f;
             lsr.isDelta = true;
