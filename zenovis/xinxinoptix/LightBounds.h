@@ -220,33 +220,29 @@ inline DirectionCone BoundSubtendedDirections(const Bounds3f &b, Vector3f p) {
     return DirectionCone(w, cosThetaMax);
 }
 
-inline float BoundAsThin(const Vector3f &p, const Bounds3f &bbox, const Vector3f &center, const Vector3f &axis) {
-    
-    const auto toCenter = center - p;
-    if (lengthSquared(toCenter) == 0) return -1.0f;
-    const auto link = normalize(toCenter);
-    float cosTheta_b = 1;
+// Every point of a rectangle or ellipse has the same signed height from p.
+// The closest point of its box can only be nearer, giving an upper bound on cos(theta).
+inline float BoundAsThin(const Vector3f &offset, const Vector3f &axis, const Bounds3f &bounds,
+                         const Bounds3f &root, bool doubleSided) {
+    float height = Dot(axis, offset);
+    if (doubleSided) height = fabsf(height);
 
-    for (int i = 0; i < 8; ++i) {
-        Vector3f corner = Vector3f {
-            (i & 1) ? bbox.pMax[0] : bbox.pMin[0],
-            (i & 2) ? bbox.pMax[1] : bbox.pMin[1],
-            (i & 4) ? bbox.pMax[2] : bbox.pMin[2] };
-        // Project corner onto emitter plane
-        float dist = pbrt::Dot(corner - center, axis);
-        Vector3f drop = corner - dist * axis;
-        const auto toCorner = drop - p;
-        if (lengthSquared(toCorner) == 0) return -1.0f;
-        Vector3f test = normalize(toCorner);
-        float cosTerm = pbrt::Dot(link, test);
-        // Only an acute cone is guaranteed to contain the whole projected face
-        // from its corners. Beyond 90 degrees, keep every direction eligible.
-        if (cosTerm <= 0) return -1.0f;
-
-        cosTheta_b = fminf(cosTheta_b, cosTerm);
+    // Keep uncertain sides eligible. The octahedral normal error is at most
+    // sqrt(18)/65535 before float rounding. The center can shift by half a
+    // root cell plus roundoff when forming and decoding world-space bounds.
+    height += (5.0f / 65535.0f) * length(offset);
+    const Vector3f extent = root.diagonal(), halfSize = bounds.diagonal() * 0.5f;
+    Vector3f gap;
+    for (int i = 0; i < 3; ++i) {
+        const float magnitude = fmaxf(fabsf(bounds.pMin[i]), fabsf(bounds.pMax[i]));
+        const float roundoff = 4.0f * __FLT_EPSILON__ * (magnitude + extent[i]);
+        height += fabsf(axis[i]) * (extent[i] * (0.5f / 65535.0f) + roundoff);
+        gap[i] = fmaxf(0.0f, fabsf(offset[i]) - halfSize[i] - roundoff);
     }
-    return cosTheta_b;
-};
+    if (height < 0) return -1.0f;
+    const float distance2 = lengthSquared(gap);
+    return distance2 <= height * height ? 1.0f : height / sqrtf(distance2);
+}
 
 #ifndef __CUDACC_RTC__
 

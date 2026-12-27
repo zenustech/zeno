@@ -266,7 +266,7 @@ struct CompactLightBounds {
         return fmaxf(0.f, importance);
     }
 
-    float Importance(const Vector3f& p, const Vector3f& n, const Bounds3f &allb) const {
+    float Importance(const Vector3f& p, const Vector3f& n, const Bounds3f &allb, bool planar) const {
         
         Bounds3f bounds = Bounds(allb);
         float cosTheta_o = CosTheta_o(), cosTheta_e = CosTheta_e();
@@ -292,31 +292,27 @@ struct CompactLightBounds {
         }; // sin( theta_a - theta_b )
 
         Vector3f axis = Vector3f(w);
-        // Compute sine and cosine of angle to vector _w_, $\theta_\roman{w}$
         // Interior sphere receivers can lie exactly at the bound center.
         Vector3f wi = centerDistance2 > 0 ? normalize(p - pc) : axis;
-        float cosTheta_w = dot(axis, wi);
-        if (meta.doubleSided)
-            cosTheta_w = fabsf(cosTheta_w);
-        float sinTheta_w = SafeSqrt(1 - Sqr(cosTheta_w));
 
         // Compute $\cos\,\theta_\roman{\+b}$ for reference point
-        float cosTheta_b = 1.0f;
-
-        const bool isThin = isLeaf() && r2>0 && cosTheta_o==1;
-        if (isThin) {
-            cosTheta_b = BoundAsThin(p, bounds, pc, axis);
-        } else {
-            cosTheta_b = BoundSubtendedDirections(bounds, p).cosTheta;
-        }
-
+        const float cosTheta_b = centerDistance2 <= r2 ? -1.0f : SafeSqrt(1 - r2 / centerDistance2);
         float sinTheta_b = SafeSqrt(1 - Sqr(cosTheta_b));
 
         // Compute $\cos\,\theta'$ and test against $\cos\,\theta_\roman{e}$
-        float sinTheta_o = SafeSqrt(1 - Sqr(cosTheta_o));
-        float cosTheta_x = cosSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
-        float sinTheta_x = sinSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
-        float cosThetap  = cosSubClamped(sinTheta_x, cosTheta_x, sinTheta_b, cosTheta_b);
+        float cosThetap;
+        if (planar) {
+            cosThetap = BoundAsThin(p - pc, axis, bounds, allb, isDoubleSided());
+        } else {
+            float cosTheta_w = dot(axis, wi);
+            if (meta.doubleSided)
+                cosTheta_w = fabsf(cosTheta_w);
+            float sinTheta_w = SafeSqrt(1 - Sqr(cosTheta_w));
+            float sinTheta_o = SafeSqrt(1 - Sqr(cosTheta_o));
+            float cosTheta_x = cosSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
+            float sinTheta_x = sinSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
+            cosThetap = cosSubClamped(sinTheta_x, cosTheta_x, sinTheta_b, cosTheta_b);
+        }
         if (cosThetap < (cosTheta_e == 1.0f ? 1.0f - lastCosineStep : cosTheta_e))
             return 0;
 
@@ -325,8 +321,6 @@ struct CompactLightBounds {
             cosTerm = 1.0f;
         } else if (cosTheta_e > 0) {
             cosTerm = smoothstep(cosTheta_e, 1.0f, cosThetap);
-            // if (isThin && cosTheta_w<0) // area light back
-            //     cosTerm = 0.f;
         }
         float importance = phi * cosTerm / d2;
 
@@ -342,13 +336,6 @@ struct CompactLightBounds {
         return importance;
     }
     
-    inline float Weight(const Vector3f& p, const Vector3f& n, const Bounds3f &allb, float t=0) const {
-        const float importance = t <= 0 ? Importance(p, n, allb) : ImportanceVolume(p, n, allb, t);
-        // A large finite light can overflow the heuristic; keep branch weights
-        // finite. Nonpositive or NaN estimates do not define a sampling interval.
-        return importance > 0 ? fminf(importance, FLT_MAX) : 0.0f;
-    }
-
   private:
     // CompactLightBounds Private Methods
     static unsigned int QuantizeCos(float c) {
@@ -383,10 +370,10 @@ struct alignas(32) LightTreeNode {
     LightTreeNode() = default;
 
     static LightTreeNode MakeLeaf(unsigned int lightIndex, const CompactLightBounds &cb, const GenericLight& light) {
-        const bool split = cb.isDoubleSided() &&
+        const bool planar =
             (light.type == zeno::LightType::Diffuse || light.type == zeno::LightType::Direction) &&
             (light.shape == zeno::LightShape::Plane || light.shape == zeno::LightShape::Ellipse);
-        return LightTreeNode{cb, {lightIndex, split}};
+        return LightTreeNode{cb, {lightIndex, planar}};
     }
 
     static LightTreeNode MakeInterior(unsigned int child1Index,
@@ -397,10 +384,18 @@ struct alignas(32) LightTreeNode {
     CompactLightBounds lightBounds;
     struct {
         unsigned int childOrLightIndex : 31;
-        unsigned int splitVolumeSide : 1; // Two-sided diffuse or directional rectangles and ellipses.
+        unsigned int planar : 1; // Diffuse or directional rectangle or ellipse.
     } meta;
     // Distance to the parent in nodes; zero marks the root. Fits the 32-byte node.
     uint32_t parentOffset = 0;
+
+    inline float Weight(const Vector3f& p, const Vector3f& n, const Bounds3f &allb, float t=0) const {
+        const float importance = t <= 0 ? lightBounds.Importance(p, n, allb, meta.planar)
+                                        : lightBounds.ImportanceVolume(p, n, allb, t);
+        // A large finite light can overflow the heuristic; keep branch weights
+        // finite. Nonpositive or NaN estimates do not define a sampling interval.
+        return importance > 0 ? fminf(importance, FLT_MAX) : 0.0f;
+    }
 };
 
 static_assert(sizeof(LightTreeNode) == 32, "Light-tree node storage changed");
@@ -457,7 +452,7 @@ struct LightTreeSampler {
 
         auto selectLeaf = [&](const LightTreeNode& leaf) {
             SelectedLight selected{leaf.meta.childOrLightIndex, pmf, u};
-            if (t > 0 && leaf.meta.splitVolumeSide)
+            if (t > 0 && leaf.meta.planar && leaf.lightBounds.isDoubleSided())
                 leaf.lightBounds.ImportanceVolume(p, n, rootBounds, t, &selected);
             return selected;
         };
@@ -472,8 +467,8 @@ struct LightTreeSampler {
                 children[1] = &nodes[node.meta.childOrLightIndex];
                 
                 float ci[2] = {
-                    children[0]->lightBounds.Weight(p, n, rootBounds, t),
-                    children[1]->lightBounds.Weight(p, n, rootBounds, t) };
+                    children[0]->Weight(p, n, rootBounds, t),
+                    children[1]->Weight(p, n, rootBounds, t) };
 
                 if (ci[0] <= 0 && ci[1] <= 0)
                     return {};
@@ -492,7 +487,7 @@ struct LightTreeSampler {
 
             } else {
                 // Confirm light has nonzero importance before returning light sample
-                if (nodeIndex >= 0 && node.lightBounds.Weight(p, n, rootBounds, t) > 0) {
+                if (nodeIndex >= 0 && node.Weight(p, n, rootBounds, t) > 0) {
                     return selectLeaf(node);
                 }
                 
@@ -544,14 +539,14 @@ struct LightTreeSampler {
         const uint32_t leafIndex = lightLeafIndices[lightIdx];
         if (leafIndex == UINT_MAX) return 0;
         if (leafIndex == 0)
-            return nodes[0].lightBounds.Weight(p, n, rootBounds, t) > 0 ? 1.0f : 0.0f;
+            return nodes[0].Weight(p, n, rootBounds, t) > 0 ? 1.0f : 0.0f;
 
         // Check the final branch first for early rejection; multiply it last
         // to retain the forward sampler's accumulation order.
         const uint32_t lastParentIndex = leafIndex - nodes[leafIndex].parentOffset;
         const uint32_t lastRightIndex = nodes[lastParentIndex].meta.childOrLightIndex;
-        const float a = nodes[lastParentIndex + 1].lightBounds.Weight(p, n, rootBounds, t);
-        const float b = nodes[lastRightIndex].lightBounds.Weight(p, n, rootBounds, t);
+        const float a = nodes[lastParentIndex + 1].Weight(p, n, rootBounds, t);
+        const float b = nodes[lastRightIndex].Weight(p, n, rootBounds, t);
         if (!(a > 0 || b > 0)) return 0;
         const float lastP0 = childProbability(a, b);
         const float lastPMF = leafIndex == lastParentIndex + 1 ? lastP0 : 1 - lastP0;
@@ -563,8 +558,8 @@ struct LightTreeSampler {
         // Descend to the known parent, without a depth-limited bit trail.
         while (nodeIndex != lastParentIndex) {
             const uint32_t rightIndex = nodes[nodeIndex].meta.childOrLightIndex;
-            const float a = nodes[nodeIndex + 1].lightBounds.Weight(p, n, rootBounds, t);
-            const float b = nodes[rightIndex].lightBounds.Weight(p, n, rootBounds, t);
+            const float a = nodes[nodeIndex + 1].Weight(p, n, rootBounds, t);
+            const float b = nodes[rightIndex].Weight(p, n, rootBounds, t);
             if (!(a > 0 || b > 0)) return 0;
             const float p0 = childProbability(a, b);
             const bool left = lastParentIndex < rightIndex;
