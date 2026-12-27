@@ -11,6 +11,9 @@
 #include "apilevelscope.h"
 #include "globalcontrolmgr.h"
 #include "dictkeymodel.h"
+#include <zenomodel/include/parameterrules.h>
+#include <QJsonDocument>
+#include <QJsonArray>
 
 const QString g_script =
 R"(import json
@@ -542,6 +545,36 @@ void GraphsModel::revert(const QModelIndex& idx)
 	}
 }
 
+namespace {
+// Read optional annotations from the C++ declarations without changing how
+// the legacy descriptor fields, defaults and categories are parsed.
+void attachDescriptorUi(const zeno::Descriptor& declaration, NODE_DESC& desc)
+{
+    const auto attach = [](const auto& field, QString& tooltip, QVariantMap& props) {
+        tooltip = QString::fromStdString(field.doc);
+        if (!field.ui.rules.empty()) {
+            const auto json = QByteArray::fromStdString(field.ui.toJson());
+            props.insert(ParameterRules::metadataKey, QJsonDocument::fromJson(json).array().toVariantList());
+        }
+    };
+    for (const auto& field : declaration.inputs) {
+        auto item = desc.inputs.find(QString::fromStdString(field.name));
+        if (item != desc.inputs.end()) attach(field, item->second.info.toolTip, item->second.info.ctrlProps);
+    }
+    for (const auto& field : declaration.outputs) {
+        auto item = desc.outputs.find(QString::fromStdString(field.name));
+        if (item != desc.outputs.end()) attach(field, item->second.info.toolTip, item->second.info.ctrlProps);
+    }
+    for (const auto& field : declaration.params) {
+        auto item = desc.params.find(QString::fromStdString(field.name));
+        if (item == desc.params.end()) continue;
+        auto props = item->controlProps.toMap();
+        attach(field, item->toolTip, props);
+        item->controlProps = props;
+    }
+}
+}
+
 void GraphsModel::parseDescStr(const QString& descStr, QString& name, QString& type, QVariant& defl)
 {
     auto _arr = descStr.split('@', QtSkipEmptyParts);
@@ -647,6 +680,10 @@ NODE_DESCS GraphsModel::getCoreDescs()
             }
             desc.categories = z_categories;
             desc.name = z_name;
+
+            const auto nodeClass = zeno::getSession().nodeClasses.find(z_name.toStdString());
+            if (nodeClass != zeno::getSession().nodeClasses.end())
+                attachDescriptorUi(*nodeClass->second->desc, desc);
 
             descs.insert(z_name, desc);
         }

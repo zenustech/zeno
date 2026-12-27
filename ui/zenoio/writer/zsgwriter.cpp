@@ -656,7 +656,7 @@ void ZsgWriter::_dumpDescriptors(const NODE_DESCS& descs, RAPIDJSON_WRITER& writ
 
                 for (INPUT_SOCKET inSock : desc.inputs)
                 {
-                    AddVariantToStringList({inSock.info.type, inSock.info.name, inSock.info.defaultValue}, writer);
+                    dumpDescriptorField({inSock.info.type, inSock.info.name, inSock.info.defaultValue}, inSock.info.toolTip, inSock.info.ctrlProps, writer);
                 }
             }
             {
@@ -665,7 +665,7 @@ void ZsgWriter::_dumpDescriptors(const NODE_DESCS& descs, RAPIDJSON_WRITER& writ
 
                 for (PARAM_INFO param : desc.params)
                 {
-                    AddVariantToStringList({param.typeDesc, param.name, param.defaultValue}, writer);
+                    dumpDescriptorField({param.typeDesc, param.name, param.defaultValue}, param.toolTip, param.controlProps.toMap(), writer);
                 }
             }
 
@@ -675,7 +675,7 @@ void ZsgWriter::_dumpDescriptors(const NODE_DESCS& descs, RAPIDJSON_WRITER& writ
 
                 for (OUTPUT_SOCKET outSock : desc.outputs)
                 {
-                    AddVariantToStringList({outSock.info.type, outSock.info.name, outSock.info.defaultValue}, writer);
+                    dumpDescriptorField({outSock.info.type, outSock.info.name, outSock.info.defaultValue}, outSock.info.toolTip, outSock.info.ctrlProps, writer);
                 }
             }
 

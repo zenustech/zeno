@@ -147,7 +147,7 @@ __device__ __forceinline__ bool sample(unsigned slot,float3 origin,float3 normal
     // the RNG sequence, but reset all per-path state before each beam.
     vis.lightIdx=UINT_MAX;
     vis.attanuation=make_float3(1.f);vis.radiance=make_float3(0.f);
-    vis.depth=0;vis.nonThinTransHit=0;vis.resumeShadowT=-1.f;
+    vis.depth=0;vis.resumeShadowT=-1.f;
     vis.vol.homo_matid=UINT_MAX;vis.fog_dt=vis.fog_tmax=0.f;
     vis.waterLeg=false;vis.sunCandidate=false;vis.sunRadius=0.f;
     vis.textureConeSpread=0.f;
@@ -162,7 +162,7 @@ __device__ __forceinline__ bool sample(unsigned slot,float3 origin,float3 normal
     // Preserve attenuation and advance the RNG across both segments.
     vis.resumeShadowT=-1.f;
     vis.vol.homo_matid=UINT_MAX;
-    vis.depth=0;vis.nonThinTransHit=0;vis.fog_dt=vis.fog_tmax=0.f;
+    vis.depth=0;vis.fog_dt=vis.fog_tmax=0.f;
     vis.radiance=make_float3(0.f);vis.textureConeWidth=footprint;
     vis.ShadowNormal=worldVector(f,make_float3(0.f,1.f,0.f));
     vis.origin=origin+wi*distance+vis.ShadowNormal*eps;

@@ -10,6 +10,7 @@
 #include "dictkeymodel.h"
 #include "common_def.h"
 #include "subgraphmodel.h"
+#include <zenomodel/include/parameterrules.h>
 
 
 NodeParamModel::NodeParamModel(const QModelIndex& nodeIdx, IGraphsModel* pModel, QObject* parent)
@@ -18,10 +19,97 @@ NodeParamModel::NodeParamModel(const QModelIndex& nodeIdx, IGraphsModel* pModel,
     initUI();
     connect(this, &NodeParamModel::modelAboutToBeReset, this, &NodeParamModel::onModelAboutToBeReset);
     connect(this, &NodeParamModel::rowsAboutToBeRemoved, this, &NodeParamModel::onRowsAboutToBeRemoved);
+    connect(this, &NodeParamModel::dataChanged, this, &NodeParamModel::notifyUiDependencies);
+    connect(this, &NodeParamModel::rowsInserted, this, [this](const QModelIndex& parent, int first, int last) {
+        for (int row=first; row<=last; ++row) installUiRules(index(row, 0, parent));
+        notifyUiDependencies(index(first, 0, parent), index(last, 0, parent), {});
+    });
+    connect(this, &NodeParamModel::rowsRemoved, this, [this]() {
+        // Re-evaluate missing dependencies after removal; persistent indexes
+        // also tell us which rule targets have been removed.
+        for (const auto& key : m_uiTargets.keys()) {
+            if (m_uiTargets[key].isValid()) updateUiState(key);
+            else {
+                for (auto& targets : m_uiDependents) targets.remove(key);
+                m_uiTargets.remove(key); m_uiRules.remove(key); m_uiStates.remove(key);
+            }
+        }
+    });
+}
+
+namespace {
+QString uiKey(const QModelIndex& index) {
+    return QString::number(index.data(ROLE_PARAM_CLASS).toInt())+":"+index.data(ROLE_PARAM_NAME).toString();
+}
+}
+
+void NodeParamModel::installUiRules(const QModelIndex& index)
+{
+    if (index.data(ROLE_VPARAM_TYPE).toInt()!=VPARAM_PARAM) return;
+    const auto key=uiKey(index);
+    const auto rules=index.data(ROLE_PARAM_UI_RULES).toList();
+    for (const auto& reference : ParameterRules::dependencies(m_uiRules.value(key))) m_uiDependents[reference].remove(key);
+    if (rules.isEmpty()) {
+        m_uiRules.remove(key); m_uiTargets.remove(key); m_uiStates.remove(key);
+        return;
+    }
+    m_uiRules[key]=rules; m_uiTargets[key]=index;
+    for (const auto& reference : ParameterRules::dependencies(rules)) m_uiDependents[reference].insert(key);
+    updateUiState(key);
+}
+
+QVariantMap NodeParamModel::evaluateUiRules(const QModelIndex& index, const QVariantList& rules) const
+{
+    QStringList choices;
+    const auto type=index.data(ROLE_PARAM_TYPE).toString();
+    if (type.startsWith("enum ")) choices=type.mid(5).split(' ', QtSkipEmptyParts);
+    const auto lookup=[this](QString name) {
+        QModelIndex source;
+        if (name.startsWith("input:")) source=getParam(PARAM_INPUT, name.mid(6));
+        else if (name.startsWith("param:")) source=getParam(PARAM_PARAM, name.mid(6));
+        else {
+            source=getParam(PARAM_INPUT, name);
+            if (!source.isValid()) source=getParam(PARAM_PARAM, name);
+        }
+        const bool linked=!source.data(ROLE_PARAM_LINKS).value<PARAM_LINKS>().isEmpty() ||
+            !source.data(ROLE_PARAM_NETLABEL).toString().isEmpty();
+        return ParameterRules::Input{source.data(ROLE_PARAM_VALUE), source.isValid() && !linked, linked};
+    };
+    return ParameterRules::evaluate(rules, lookup, choices);
+}
+
+void NodeParamModel::updateUiState(const QString& key)
+{
+    const auto index=m_uiTargets.value(key);
+    if (!index.isValid()) return;
+    const auto state=evaluateUiRules(index, m_uiRules.value(key));
+    if (m_uiStates.value(key)==state) return;
+    m_uiStates[key]=state;
+    emit dataChanged(index, index, {ROLE_PARAM_UI_STATE});
+}
+
+void NodeParamModel::notifyUiDependencies(const QModelIndex& first, const QModelIndex& last, const QVector<int>& roles)
+{
+    if (!roles.isEmpty() && !roles.contains(ROLE_PARAM_VALUE) && !roles.contains(ROLE_PARAM_NETLABEL) &&
+        !roles.contains(ROLE_ADDLINK) && !roles.contains(ROLE_REMOVELINK) && !roles.contains(ROLE_PARAM_LINKS) &&
+        !roles.contains(ROLE_PARAM_TYPE) && !roles.contains(ROLE_PARAM_UI_RULES)) return;
+    if (m_uiRules.isEmpty() && !roles.contains(ROLE_PARAM_UI_RULES)) return;
+    QSet<QString> targets;
+    for (int row=first.row(); row<=last.row(); ++row) {
+        const auto source=index(row, 0, first.parent());
+        if (roles.contains(ROLE_PARAM_UI_RULES)) installUiRules(source);
+        const auto name=source.data(ROLE_PARAM_NAME).toString();
+        const auto cls=source.data(ROLE_PARAM_CLASS).toInt();
+        targets.unite(m_uiDependents.value(name));
+        targets.unite(m_uiDependents.value((cls==PARAM_PARAM?"param:":"input:")+name));
+        if (m_uiRules.contains(uiKey(source))) targets.insert(uiKey(source));
+    }
+    for (const auto& target : targets) updateUiState(target);
 }
 
 NodeParamModel::~NodeParamModel()
 {
+    disconnect(this, nullptr, this, nullptr);
 }
 
 void NodeParamModel::onModelAboutToBeReset()
@@ -94,6 +182,8 @@ bool NodeParamModel::getInputSockets(INPUT_SOCKETS& inputs)
         inSocket.info.links = exportLinks(param->m_links);
         inSocket.info.control = param->m_ctrl;
         inSocket.info.ctrlProps = param->m_customData[ROLE_VPARAM_CTRL_PROPERTIES].toMap();
+        const auto rules=param->data(ROLE_PARAM_UI_RULES).toList();
+        if (!rules.isEmpty()) inSocket.info.ctrlProps.insert(ParameterRules::metadataKey, rules);
         inSocket.info.toolTip = param->m_customData[ROLE_VPARAM_TOOLTIP].toString();
         inSocket.info.netlabel = param->data(ROLE_PARAM_NETLABEL).toString();
 
@@ -128,6 +218,8 @@ bool NodeParamModel::getOutputSockets(OUTPUT_SOCKETS& outputs)
         outSocket.info.links = exportLinks(param->m_links);
         outSocket.info.toolTip = param->m_customData[ROLE_VPARAM_TOOLTIP].toString();
         outSocket.info.netlabel = param->data(ROLE_PARAM_NETLABEL).toString();
+        const auto rules=param->data(ROLE_PARAM_UI_RULES).toList();
+        if (!rules.isEmpty()) outSocket.info.ctrlProps.insert(ParameterRules::metadataKey, rules);
 
         if (param->m_customData.find(ROLE_VPARAM_LINK_MODEL) != param->m_customData.end())
         {
@@ -159,6 +251,11 @@ bool NodeParamModel::getParams(PARAMS_INFO &params)
         paramInfo.name = name;
         paramInfo.control = param->m_ctrl;
         paramInfo.controlProps = param->m_customData[ROLE_VPARAM_CTRL_PROPERTIES];
+        const auto rules=param->data(ROLE_PARAM_UI_RULES).toList();
+        if (!rules.isEmpty()) {
+            auto props=paramInfo.controlProps.toMap(); props.insert(ParameterRules::metadataKey, rules);
+            paramInfo.controlProps=props;
+        }
         paramInfo.toolTip = param->m_customData[ROLE_VPARAM_TOOLTIP].toString();
         paramInfo.paramPath = param->data(ROLE_OBJPATH).toString();
         params.insert(name, paramInfo);
@@ -414,6 +511,12 @@ void NodeParamModel::setAddParam(
 {
     VParamItem *pItem = nullptr;
     const QString& nodeCls = m_nodeIdx.data(ROLE_OBJNAME).toString();
+    // The transport uses an optional descriptor annotation. Keep it outside
+    // mutable widget settings once the parameter owns it.
+    auto properties=ctrlProps.toMap();
+    const bool hasRules=properties.contains(ParameterRules::metadataKey);
+    const auto rules=properties.take(ParameterRules::metadataKey).toList();
+    ctrlProps=properties;
 
     VParamItem* pGroup = nullptr;
     switch (cls) {
@@ -455,6 +558,7 @@ void NodeParamModel::setAddParam(
     {
         pItem = new VParamItem(VPARAM_PARAM, name);
         ZASSERT_EXIT(pItem);
+        if (hasRules) pItem->setData(rules, ROLE_PARAM_UI_RULES);
         pItem->setData(ctrlProps, ROLE_VPARAM_CTRL_PROPERTIES);
         pItem->setData(toolTip, ROLE_VPARAM_TOOLTIP);
         pItem->setData(name, ROLE_PARAM_NAME);
@@ -473,6 +577,7 @@ void NodeParamModel::setAddParam(
     }
     else
     {
+        if (hasRules) pItem->setData(rules, ROLE_PARAM_UI_RULES);
         pItem->setData(deflValue, ROLE_PARAM_VALUE);
         pItem->m_name = name;
         pItem->setData(type, ROLE_PARAM_TYPE);      //only allow to change type on IO processing, especially for SubInput.
@@ -607,6 +712,8 @@ QVariant NodeParamModel::data(const QModelIndex& index, int role) const
 
     switch (role)
     {
+    case ROLE_PARAM_UI_STATE:
+        return m_uiStates.value(uiKey(index));
     case ROLE_OBJPATH:
     {
         QString path;
@@ -642,6 +749,7 @@ QVariant NodeParamModel::data(const QModelIndex& index, int role) const
     }
     case ROLE_VPARAM_LINK_MODEL:
     case ROLE_VPARAM_CTRL_PROPERTIES:
+    case ROLE_PARAM_UI_RULES:
     {
         if (pItem->m_customData.find(role) != pItem->m_customData.end())
         {

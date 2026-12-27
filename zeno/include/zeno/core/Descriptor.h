@@ -1,6 +1,7 @@
 #pragma once
 
 #include <zeno/utils/api.h>
+#include <zeno/core/DescriptorUi.h>
 #include <string>
 #include <vector>
 
@@ -8,17 +9,19 @@ namespace zeno {
 
 struct ParamDescriptor {
   std::string type, name, defl, doc;
+  DescriptorUi ui;
 
   ZENO_API ParamDescriptor(std::string const &type,
-	  std::string const &name, std::string const &defl, std::string const &doc = "");
+	  std::string const &name, std::string const &defl, std::string const &doc = "", DescriptorUi ui = {});
   ZENO_API ~ParamDescriptor();
 };
 
 struct SocketDescriptor {
   std::string type, name, defl, doc;
+  DescriptorUi ui;
 
   ZENO_API SocketDescriptor(std::string const &type,
-	  std::string const &name, std::string const &defl = {}, std::string const &doc = {});
+	  std::string const &name, std::string const &defl = {}, std::string const &doc = {}, DescriptorUi ui = {});
   ZENO_API ~SocketDescriptor();
 
   //[[deprecated("use {\"sockType\", \"sockName\"} instead of \"sockName\"")]]

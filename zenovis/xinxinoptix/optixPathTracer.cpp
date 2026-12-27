@@ -52,6 +52,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <optional>
 #include <cstring>
 
@@ -1220,7 +1222,10 @@ void load_triangle_light(std::string const &key, LightDat& ld,
     ld.v1.assign(v1.begin(), v1.end());
     ld.v2.assign(v2.begin(), v2.end());
 
-    if (pn0 != nullptr && pn1 != nullptr, pn2 != nullptr) {
+    ld.normalBufferOffset = UINT_MAX;
+    ld.coordsBufferOffset = UINT_MAX;
+
+    if (pn0 != nullptr && pn1 != nullptr && pn2 != nullptr) {
         ld.normalBufferOffset = triangleLightNormals.size();
         triangleLightNormals.push_back(*(float3*)pn0);
         triangleLightNormals.push_back(*(float3*)pn1);
@@ -1495,41 +1500,31 @@ static void buildLightSpheresGAS( PathTracerState& state, std::vector<float4>& l
         return;
     }
 
-    const size_t sphere_count = lightSpheres.size(); 
-
-    OptixAccelBuildOptions accel_options {};
-    accel_options.operation  = OPTIX_BUILD_OPERATION_BUILD;
-    accel_options.buildFlags = OPTIX_BUILD_FLAG_ALLOW_COMPACTION | OPTIX_BUILD_FLAG_ALLOW_RANDOM_VERTEX_ACCESS | OPTIX_BUILD_FLAG_ALLOW_RANDOM_INSTANCE_ACCESS;
-
-    raii<CUdeviceptr> d_vertex_buffer{}; 
-   
-    {
-        auto data_length = sizeof( float4 ) * sphere_count;
-
-        CUDA_CHECK( cudaMallocAsync( reinterpret_cast<void**>( &d_vertex_buffer.reset() ), data_length, 0) );
-        CUDA_CHECK( cudaMemcpy( reinterpret_cast<void*>( (CUdeviceptr)d_vertex_buffer ), lightSpheres.data(),
-                                data_length, cudaMemcpyHostToDevice ) );
+    // Built-in OptiX spheres cull exit hits. Analytic custom spheres also
+    // support cameras/scattering points inside a two-sided emitter.
+    std::vector<OptixAabb> bounds;
+    bounds.reserve(lightSpheres.size());
+    const float infinity=std::numeric_limits<float>::infinity();
+    for (const auto& sphere : lightSpheres) {
+        const float r=std::abs(sphere.w);
+        // Round outward so small spheres keep conservative bounds far from zero.
+        bounds.push_back({std::nextafter(sphere.x-r,-infinity),std::nextafter(sphere.y-r,-infinity),std::nextafter(sphere.z-r,-infinity),
+                          std::nextafter(sphere.x+r, infinity),std::nextafter(sphere.y+r, infinity),std::nextafter(sphere.z+r, infinity)});
     }
-    CUdeviceptr d_radius_buffer = (CUdeviceptr) ( (char*)d_vertex_buffer.handle + 12u );  
-
+    raii<CUdeviceptr> d_bounds;
+    CUDA_CHECK(cudaMallocAsync(reinterpret_cast<void**>(&d_bounds.reset()),bounds.size()*sizeof(OptixAabb),0));
+    CUDA_CHECK(cudaMemcpy(reinterpret_cast<void*>(d_bounds.handle),bounds.data(),bounds.size()*sizeof(OptixAabb),cudaMemcpyHostToDevice));
+    uint32_t flags=OPTIX_GEOMETRY_FLAG_NONE;
     OptixBuildInput sphere_input{};
-
-    sphere_input.type                      = OPTIX_BUILD_INPUT_TYPE_SPHERES;
-    sphere_input.sphereArray.numVertices   = sphere_count;
-    sphere_input.sphereArray.vertexBuffers = &d_vertex_buffer;
-    sphere_input.sphereArray.radiusBuffers = &d_radius_buffer;
-    sphere_input.sphereArray.singleRadius = false;
-    sphere_input.sphereArray.vertexStrideInBytes = 16;
-    sphere_input.sphereArray.radiusStrideInBytes = 16;
-    //sphere_input.sphereArray.primitiveIndexOffset = 0;
-
-    std::vector<uint> sphere_input_flags(1, OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL);
-    
-    sphere_input.sphereArray.flags         = sphere_input_flags.data();
-    sphere_input.sphereArray.numSbtRecords = 1;
-    sphere_input.sphereArray.sbtIndexOffsetBuffer = 0;
-    // sphere_input.sphereArray.sbtIndexOffsetSizeInBytes = sizeof(uint);
-    // sphere_input.sphereArray.sbtIndexOffsetStrideInBytes = sizeof(uint);
+    sphere_input.type=OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+    sphere_input.customPrimitiveArray.aabbBuffers=&d_bounds.handle;
+    sphere_input.customPrimitiveArray.numPrimitives=unsigned(bounds.size());
+    sphere_input.customPrimitiveArray.flags=&flags;
+    sphere_input.customPrimitiveArray.numSbtRecords=1;
+    OptixAccelBuildOptions accel_options{};
+    accel_options.operation=OPTIX_BUILD_OPERATION_BUILD;
+    accel_options.buildFlags=OPTIX_BUILD_FLAG_ALLOW_COMPACTION |
+        OPTIX_BUILD_FLAG_ALLOW_RANDOM_VERTEX_ACCESS | OPTIX_BUILD_FLAG_ALLOW_RANDOM_INSTANCE_ACCESS;
 
     buildXAS(OptixUtil::context, accel_options, sphere_input, bufferGas, handleGas);
 }
@@ -1652,9 +1647,9 @@ void buildLightTree() {
         config |= dat.doubleside? zeno::LightConfigDoubleside: zeno::LightConfigNull;
         light.config = config;
 
-        light.color.x = fmaxf(dat.color.at(0), FLT_EPSILON);
-        light.color.y = fmaxf(dat.color.at(1), FLT_EPSILON);
-        light.color.z = fmaxf(dat.color.at(2), FLT_EPSILON);
+        light.color.x = fmaxf(dat.color.at(0), 0.0f);
+        light.color.y = fmaxf(dat.color.at(1), 0.0f);
+        light.color.z = fmaxf(dat.color.at(2), 0.0f);
 
         light.spreadMajor = clamp(dat.spreadMajor, 0.0f, 1.0f);
         light.spreadMinor = clamp(dat.spreadMinor, 0.0f, 1.0f);
@@ -1681,8 +1676,11 @@ void buildLightTree() {
         light.shape = magic_enum::enum_cast<zeno::LightShape>(dat.shape).value_or(zeno::LightShape::Plane);
 
         if (light.shape == zeno::LightShape::Plane || light.shape == zeno::LightShape::Ellipse) {
-            auto void_angle = 0.5f * (1.0f - light.spreadMajor) * M_PIf;
-            light.spreadNormalize = 2.f / (2.f + (2.f * void_angle - M_PIf) * tanf(void_angle));
+            // The cosine-weighted integral of 1 - tan(theta)/tan(beta) is pi*(1 - beta/tan(beta)).
+            // The factor in parentheses approaches beta^2/3. Compute it once in double for narrow beams.
+            const double beta = 0.5 * M_PI * light.spreadMajor;
+            const double integral = beta > 0.0 ? 1.0 - beta / std::tan(beta) : 0.0;
+            light.spreadNormalize = integral > 0.0 ? float(1.0 / integral) : 0.0f;
         } else {
             light.spreadNormalize = 0.0f;
         }
@@ -1695,13 +1693,15 @@ void buildLightTree() {
 
             firstRectLightIdx = min(idx, firstRectLightIdx);
 
-            light.setRectData(v0, v1, v2, light.N);
-            addLightPlane(v0, v1, v2, light.N);
+            light.setPlanarData(v0, v1, v2);
+            addLightPlane(light.planar.corner, light.planar.edgeX, light.planar.edgeY, light.N);
 
-            light.rect.isEllipse = (light.shape == zeno::LightShape::Ellipse);
-
-            if (dat.fluxFixed > 0) {
-                light.intensity = dat.fluxFixed / light.rect.Area(); 
+            if (dat.fluxFixed >= 0) {
+                const auto frame = light.planar.frame(light.N);
+                const float area = frame.Area() * (light.shape == zeno::LightShape::Ellipse ? 0.25f*M_PIf : 1.0f);
+                light.intensity = (light.type == zeno::LightType::Diffuse || light.type == zeno::LightType::Direction)
+                    ? LightEnergy::areaRadiance(dat.fluxFixed, area, dat.doubleside)
+                    : (area > 0 ? dat.fluxFixed / area : 0);
             }
 
         } else if (light.shape == zeno::LightShape::Sphere) {
@@ -1711,23 +1711,28 @@ void buildLightTree() {
             light.setSphereData(center, radius);       
             addLightSphere(center, radius);
 
-            if (dat.fluxFixed > 0) {
-                auto intensity = dat.fluxFixed / light.sphere.area;
-                light.intensity = intensity;
+            if (dat.fluxFixed >= 0) {
+                const float area = light.sphere.area;
+                // Fixed sphere flux is outward power. The optional inner
+                // emitting side must not dim the outside or change tree power.
+                light.intensity = light.type == zeno::LightType::Diffuse
+                    ? LightEnergy::areaRadiance(dat.fluxFixed, area)
+                    : (area > 0 ? dat.fluxFixed / area : 0);
             }
 
         } else if (light.shape == zeno::LightShape::Point) {
             light.point = {center, radius};
-            if (dat.fluxFixed > 0) {
-                auto intensity = dat.fluxFixed / (4 * M_PIf);
-                light.intensity = intensity;
+            if (dat.fluxFixed >= 0) {
+                light.intensity = LightEnergy::pointIntensity(dat.fluxFixed);
             }
 
-        } else if (light.shape == zeno::LightShape::TriangleMesh) {
+        } else if (light.shape == zeno::LightShape::TriMesh) {
 
             firstTriangleLightIdx = min(idx, firstTriangleLightIdx);
             light.setTriangleData(v0, v1, v2, light.N, dat.coordsBufferOffset, dat.normalBufferOffset);
             addTriangleLightGeo(v0, v1, v2);
+            if (dat.fluxFixed >= 0 && light.type == zeno::LightType::Diffuse)
+                light.intensity = LightEnergy::areaRadiance(dat.fluxFixed, light.triangle.area, dat.doubleside);
         }
 
         if (light.type == zeno::LightType::Spot) {
@@ -1762,10 +1767,11 @@ void buildLightTree() {
             //light.shape = zeno::LightShape::Point;
             light.setConeData(center, light.N, radius, val.coneAngle, val.coneAngle-FLT_EPSILON);
 
-            if (dat.fluxFixed > 0) {
-                auto scale = val.coneAngle / M_PIf;
-                light.intensity = dat.fluxFixed * scale * scale;
-            }
+            // A unit-mean IES table redistributes point-light power. A dark profile stays dark.
+            if (dat.fluxFixed >= 0)
+                light.intensity = val.averageIntensity > 0 ? LightEnergy::pointIntensity(dat.fluxFixed) : 0.0f;
+            else
+                light.intensity *= val.averageIntensity;
         }
 
         OptixUtil::TexKey tex_key {dat.textureKey, false};
@@ -1826,21 +1832,27 @@ void buildLightTree() {
                 ) );
 
     auto lsampler = pbrt::LightTreeSampler(lightsWrapper.g_lights);
+    // Keep light geometry, but disable sampling when all sources have zero power.
+    // BSDF-hit MIS must not walk an empty tree (including in SHARC update paths).
+    if (lsampler.empty()) return;
 
-    raii<CUdeviceptr>& lightBitTrailsPtr = lightsWrapper.lightBitTrailsPtr;
+    raii<CUdeviceptr>& lightLeafIndicesPtr = lightsWrapper.lightLeafIndicesPtr;
     raii<CUdeviceptr>& lightTreeNodesPtr = lightsWrapper.lightTreeNodesPtr;
     raii<CUdeviceptr>& lightTreeDummyPtr = lightsWrapper.lightTreeDummyPtr;
 
-    lightBitTrailsPtr.reset(); lightTreeNodesPtr.reset(); 
-    lsampler.upload(lightBitTrailsPtr.handle, lightTreeNodesPtr.handle);
+    lightLeafIndicesPtr.reset(); lightTreeNodesPtr.reset();
+    lsampler.upload(lightLeafIndicesPtr.handle, lightTreeNodesPtr.handle);
 
     struct Dummy {
-        unsigned long long bitTrails;
+        unsigned long long leafIndices;
         unsigned long long treeNodes;
         pbrt::Bounds3f bounds;
+        uint32_t lightCount;
     };
 
-    Dummy dummy = { lightBitTrailsPtr.handle, lightTreeNodesPtr.handle, lsampler.bounds() };
+    static_assert(sizeof(Dummy) == 48, "Light-tree device view layout changed");
+    Dummy dummy = { lightLeafIndicesPtr.handle, lightTreeNodesPtr.handle, lsampler.bounds(),
+                    uint32_t(lightsWrapper.g_lights.size()) };
 
     {
         CUDA_CHECK( cudaMallocAsync(reinterpret_cast<void**>( &lightTreeDummyPtr.reset() ), sizeof( dummy ), 0) );
@@ -2084,8 +2096,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         OptixUtil::cluster_texture_library_group.reset();
         OptixUtil::cluster_texture_module.reset();
         clearShaderCoreLUT();
-        // Cached callable modules also belong to the previous pipeline compile
-        // options. The first finite light can add sphere support to a triangle scene.
+        // A full module refresh also invalidates compiled callable programs.
+        // Pipeline relinks and stack-depth updates retain their cache.
         OptixUtil::clearCallableProgramCache();
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
         OptixUtil::sharc_update_raygen_prog_group.reset();
@@ -2309,6 +2321,21 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             auto shader_string = sutil::lookupIncFile("Light.cu");
             auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
             shaderCore->loadProgram(2, {}, nullptr, shaderCoreKey("Light.cu", ShaderMark::Mesh).second);
+#ifdef ZENO_PLANAR_RADIANCE_ANYHIT
+            // Replace only the mesh-light radiance group. Keep its shadow group intact.
+            if (shaderCore->module) {
+                OptixProgramGroupOptions options = {};
+                OptixProgramGroupDesc desc = {};
+                desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+                desc.hitgroup.moduleCH = desc.hitgroup.moduleAH = shaderCore->module;
+                desc.hitgroup.entryFunctionNameCH = shaderCore->_shadingEntry.c_str();
+                desc.hitgroup.entryFunctionNameAH = "__anyhit__planar_radiance";
+                char log[2048];
+                size_t sizeof_log = sizeof(log);
+                OPTIX_CHECK_LOG(optixProgramGroupCreate(OptixUtil::context, &desc, 1, &options,
+                    log, &sizeof_log, &shaderCore->m_radiance_hit_group.reset()));
+            }
+#endif
             storeShaderCore(shaderCoreKey("Light.cu", ShaderMark::Mesh), shaderCore);
         });
     }
@@ -2316,9 +2343,8 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
     if (requireSphereLight && (refresh || !findShaderCore(shaderCoreKey("Light.cu", ShaderMark::Sphere)))) {
         OptixUtil::_compile_group.run([&] () {
             auto shader_string = sutil::lookupIncFile("Light.cu");
-            auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
-            shaderCore->moduleIS = &OptixUtil::sphere_ism;
-            shaderCore->loadProgram(3, {}, nullptr, shaderCoreKey("Light.cu", ShaderMark::Sphere).second);
+            auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout", "__intersection__sphere_light");
+            shaderCore->loadProgram(3, {"--define-macro=ZENO_SPHERE_LIGHT_INTERSECTION=1"}, nullptr, shaderCoreKey("Light.cu", ShaderMark::Sphere).second);
             storeShaderCore(shaderCoreKey("Light.cu", ShaderMark::Sphere), shaderCore);
         });
     }

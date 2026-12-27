@@ -467,6 +467,7 @@ set(FILE_LIST
 
     ${CMAKE_CURRENT_SOURCE_DIR}/@Sampling.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@Shape.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/@PlanarLightGeometry.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@EllipseShape.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@SphericalEllipse.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@SphericalEllipseLut.h

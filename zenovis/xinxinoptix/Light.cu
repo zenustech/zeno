@@ -21,6 +21,21 @@ static __inline__ __device__ bool isTriangleLightGAS(uint instanceId) {
     return ( instanceId == 0 );
 }
 
+#ifdef ZENO_SPHERE_LIGHT_INTERSECTION
+extern "C" __global__ void __intersection__sphere_light() {
+    const uint index=params.firstSphereLightIdx+optixGetPrimitiveIndex();
+    if (index>=params.num_lights) return;
+    const auto& sphere=params.lights[index].sphere;
+    const float3 origin=optixGetObjectRayOrigin();
+    const float3 d=optixGetObjectRayDirection();
+    float t0,t1;
+    if (!sphere.Intersect(origin,d,t0,t1)) return;
+    // Rejected or previously visited entry hits must still allow the exit.
+    if (t0>optixGetRayTmin() && t0<optixGetRayTmax() && optixReportIntersection(t0,0)) return;
+    if (t1>optixGetRayTmin() && t1<optixGetRayTmax() && t1!=t0) optixReportIntersection(t1,0);
+}
+#endif
+
 extern "C" __global__ void __closesthit__radiance()
 {
     RadiancePRD* prd = getPRD();
@@ -47,7 +62,7 @@ extern "C" __global__ void __closesthit__radiance()
     uint light_index = 0;
     bool ignore = false;
     const auto pType = optixGetPrimitiveType();
-    if (pType == OptixPrimitiveType::OPTIX_PRIMITIVE_TYPE_SPHERE) {
+    if (instanceId == 2) {
         ignore = params.firstSphereLightIdx == UINT_MAX;
         light_index = primitiveIndex + params.firstSphereLightIdx;
 
@@ -78,7 +93,7 @@ extern "C" __global__ void __closesthit__radiance()
 
     vec3 light_normal {};
 
-    if (pType == OptixPrimitiveType::OPTIX_PRIMITIVE_TYPE_SPHERE) {
+    if (instanceId == 2) {
         light_normal = normalize(P - light.sphere.center);
     } else {
         light_normal = light.N;
@@ -161,18 +176,12 @@ extern "C" __global__ void __closesthit__radiance()
 
 		if (prd->depth > 0) {
 
+            const auto frame=light.planar.frame(light.N);
             if (lightShape == zeno::LightShape::Ellipse) {
-                lsr.PDF = light.rect.ellipse().SpreadPdfAsLight(shadingP, lsr.uv, lightDistance, light.spreadMajor);
+                lsr.PDF = EllipseShape{frame}.SpreadPdfAsLight(shadingP, lsr.uv, lightDistance, light.spreadMajor);
             } else {
-                auto rect = light.rect;
-                float2 uvScale, uvOffset;
-                SpreadClampRect(rect.v, rect.axisX, rect.lenX, rect.axisY, rect.lenY,
-                                rect.normal, shadingP, light.spreadMajor, uvScale, uvOffset);
-                SphericalRect squad;
-                SphericalRectInit(squad, shadingP, rect.v, rect.axisX, rect.lenX, rect.axisY, rect.lenY);
-                lsr.PDF = 1.0f / squad.S;
+                lsr.PDF = RectShape{frame}.SpreadPdfAsLight(shadingP, lsr.uv, lightDistance, light.spreadMajor);
                 if (!isfinite(lsr.PDF)) return;
-                lsr.uv = uvOffset + lsr.uv * uvScale;
             }
 		}
 
@@ -188,7 +197,7 @@ extern "C" __global__ void __closesthit__radiance()
         light.sphere.EvalAfterHit(&lsr, lightDirection, lightDistance, shadingP);
         cihouSphereLightUV(lsr, light); break;
     }
-    case zeno::LightShape::TriangleMesh: {
+    case zeno::LightShape::TriMesh: {
     
         float2 bary2 = optixGetTriangleBarycentrics();
         float3 bary3 = { 1.0f-bary2.x-bary2.y, bary2.x, bary2.y };
@@ -202,40 +211,47 @@ extern "C" __global__ void __closesthit__radiance()
     }
 
     if (light.spreadNormalize!=0.0f && light.spreadMajor < 1.0f && prd->depth > 0) {
-        
-        auto atten = light_spread_attenuation(
-                                lsr.NoL,
-                                light.spreadMajor,
-                                light.spreadNormalize);
-        lsr.intensity *= atten;
+        lsr.intensity *= light_spread_attenuation(lsr, light);
     }
 
     if (!cihouMaxDistanceContinue(lsr, light)) { return; }
     const auto rgba = cihouLightEmission(lsr, light, prd->depth);
-    if (rgba.w<1.0f && prd->rndf()>rgba.w) {
+    if (rgba.w<=0.0f || (rgba.w<1.0f && prd->rndf()>=rgba.w)) {
         prd->alphaHit = true;
         prd->maxDistance = FLT_MAX;
         prd->_tmin_ = optixGetRayTmax();
         return;
     }
-    const float3& emission = *(float3*)&rgba;
+    // Opacity was already applied by stochastic acceptance. NEE needs the
+    // premultiplied value; an accepted BSDF/camera hit needs unpremultiplied L.
+    const float3 emission = *(const float3*)&rgba / rgba.w;
 
     if (light.config & zeno::LightConfigDoubleside) {
         lsr.NoL = abs(lsr.NoL);
-    }
-    if (light.falloffExponent != 2.0f) {
-        lsr.intensity *= powf(lsr.dist, 2.0f-light.falloffExponent);
     }
 
     if (visible && 0==prd->depth ) {
                 
         prd->radiance = emission;
+        if (lightShape == zeno::LightShape::Sphere)
+            prd->radiance *= lsr.NoL > _FLT_EPL_ ? lsr.intensity : 0.0f;
         prd->_tmax_ = optixGetRayTmax();
         prd->radianceCache.event = static_cast<uint8_t>(RadianceCacheEvent::Terminal);
         prd->done = true;
         prd->depth = 1;
         prd->attenuation = vec3(1.0f); 
         return;
+    }
+
+    if (lightShape == zeno::LightShape::Sphere && !(lsr.NoL > _FLT_EPL_)) {
+        prd->alphaHit = true;
+        prd->_tmin_ = optixGetRayTmax();
+        prd->maxDistance = FLT_MAX;
+        return;
+    }
+
+    if (light.falloffExponent != 2.0f) {
+        lsr.intensity *= powf(lsr.dist, 2.0f-light.falloffExponent);
     }
 
     if (lsr.NoL > _FLT_EPL_) {
@@ -276,6 +292,21 @@ extern "C" __global__ void __closesthit__radiance()
     return;
 }
 
+#ifdef ZENO_PLANAR_RADIANCE_ANYHIT
+extern "C" __global__ void __anyhit__planar_radiance()
+{
+    if (!isPlaneLightGAS(optixGetInstanceId()) || params.firstRectLightIdx == UINT_MAX) return;
+    const uint index = params.firstRectLightIdx + optixGetPrimitiveIndex() / 2;
+    if (index >= params.num_lights) return;
+
+    // Reject the back face before closest-hit advances tmin past a coincident front face.
+    const auto& light = params.lights[index];
+    if (!(light.config & (zeno::LightConfigDoubleside | zeno::LightConfigVisible)) &&
+        light.type == zeno::LightType::Diffuse && dot(light.N, -optixGetWorldRayDirection()) <= 0.0f)
+        optixIgnoreIntersection();
+}
+#endif
+
 extern "C" __global__ void __anyhit__shadow_cutout()
 {
     const OptixTraversableHandle gas = optixGetGASTraversableHandle();
@@ -301,15 +332,21 @@ extern "C" __global__ void __anyhit__shadow_cutout()
     bool ignore = false;
     const auto pType = optixGetPrimitiveType();
 
-    if (pType == OptixPrimitiveType::OPTIX_PRIMITIVE_TYPE_SPHERE) {
+    if (instanceId == 2) {
 
         ignore = params.firstSphereLightIdx == UINT_MAX;
         light_index = primitiveIdx + params.firstSphereLightIdx;
     } else {
 
-        ignore = params.firstRectLightIdx == UINT_MAX;
-        auto rect_idx = primitiveIdx / 2;
-        light_index = rect_idx + params.firstRectLightIdx;
+        if (isTriangleLightGAS(instanceId)) {
+            ignore = params.firstTriangleLightIdx == UINT_MAX;
+            light_index = primitiveIdx + params.firstTriangleLightIdx;
+        } else if (isPlaneLightGAS(instanceId)) {
+            ignore = params.firstRectLightIdx == UINT_MAX;
+            light_index = primitiveIdx / 2 + params.firstRectLightIdx;
+        } else {
+            ignore = true;
+        }
     }
 
     if (light_index == prd->lightIdx) {
@@ -326,10 +363,11 @@ extern "C" __global__ void __anyhit__shadow_cutout()
 
     bool visible = (light.config & zeno::LightConfigVisible);
 
-    if (zeno::LightShape::Ellipse == light.shape && light.rect.isEllipse) {
+    if (zeno::LightShape::Ellipse == light.shape) {
         LightSampleRecord lsr;
         auto rayorig = ray_orig + params.cam.eye;
-        visible &= light.rect.hitAsLight(&lsr, rayorig, ray_dir);
+        const auto frame=light.planar.frame(light.N);
+        visible &= EllipseShape{frame}.hitAsLight(&lsr, rayorig, ray_dir);
     }
 
     if (visible) {

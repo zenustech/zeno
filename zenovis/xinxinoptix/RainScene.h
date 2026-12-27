@@ -31,8 +31,11 @@ __device__ bool sample(GenericLight& light,float3 p,RainLamp& lamp,float& dist) 
     } else if(light.type==zeno::LightType::IES && light.ies) {
         sampleSphereIES(l,{},p,light.cone.p,0.f);
         if(l.PDF<=0.f)return false;
+        const float x=dot(-l.dir,light.T),y=dot(-l.dir,light.B);
+        float azimuth=(x==0.f&&y==0.f)?0.f:atan2f(y,x);
+        if(azimuth<0.f)azimuth+=2.f*M_PIf;
         l.intensity*=sampleIES(reinterpret_cast<const float*>(light.ies),
-            acosf(clamp(dot(-l.dir,light.T),-1.f,1.f)),acosf(clamp(dot(-l.dir,light.N),-1.f,1.f)));
+            azimuth,atan2f(sqrtf(x*x+y*y),dot(-l.dir,light.N)));
     } else if(light.shape==zeno::LightShape::Point) {
         light.point.SampleAsLight(&l,{},p);
         l.uv=make_float2(.5f);
@@ -43,11 +46,11 @@ __device__ bool sample(GenericLight& light,float3 p,RainLamp& lamp,float& dist) 
         switch(light.shape) {
         case zeno::LightShape::Plane:
         case zeno::LightShape::Ellipse:
-            l.p=light.rect.center();n=light.rect.normal;
-            area=light.rect.area*(light.shape==zeno::LightShape::Ellipse?.7853982f:1.f);break;
+            l.p=light.planar.center();n=light.N;
+            area=light.planar.frame(n).Area()*(light.shape==zeno::LightShape::Ellipse?.7853982f:1.f);break;
         case zeno::LightShape::Sphere:
             l.p=light.sphere.center;area=.25f*light.sphere.area;n={};sphere=true;break;
-        case zeno::LightShape::TriangleMesh:
+        case zeno::LightShape::TriMesh:
             l.p=light.triangle.center();n=light.triangle.faceNormal;area=light.triangle.area;break;
         default:return false;
         }
@@ -58,11 +61,12 @@ __device__ bool sample(GenericLight& light,float3 p,RainLamp& lamp,float& dist) 
         float cosine=sphere?1.f:dot(n,-l.dir);
         if(light.config&zeno::LightConfigDoubleside)cosine=fabsf(cosine);
         if(cosine<=0.f)return false;
+        l.n=sphere?-l.dir:n;l.NoL=cosine;
         float projected=area*cosine;
         l.intensity=projected/(d2+.3183099f*projected);
         lamp.radius=sqrtf(.3183099f*l.intensity);
         if(light.spreadMajor<1.f&&light.spreadNormalize!=0.f)
-            l.intensity*=light_spread_attenuation(cosine,light.spreadMajor,light.spreadNormalize);
+            l.intensity*=light_spread_attenuation(l,light);
     }
     if(!(l.dist>.0003f)||!cihouMaxDistanceContinue(l,light))return false;
     if(light.falloffExponent!=2.f)l.intensity*=powf(l.dist,2.f-light.falloffExponent);

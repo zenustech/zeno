@@ -39,20 +39,29 @@ using ushort = unsigned short;
 #endif
 
 struct LightSampleRecord {
-    float3 p;
-    float PDF;
+    float3 p{};
+    float PDF = 0.0f;
 
-    float3 n;
-    float NoL;
+    float3 n{};
+    float NoL = 0.0f;
 
-    float3 dir;
-    float dist;
+    float3 dir{};
+    float dist = 0.0f;
 
-    float2 uv;
+    float2 uv{0.5f, 0.5f}; // Texture center for emitters without a UV mapping.
 
     float intensity = 1.0f;
     bool isDelta = false;
 };
+
+namespace LightEnergy {
+// RGB radiant-power scale, before color and texture modulation. A Lambertian
+// surface integrates to pi*area*radiance per emitting side; a point to 4*pi*I.
+inline float areaRadiance(float flux, float area, bool twoSided=false) {
+    return area > 0 ? flux / (M_PIf * area * (twoSided ? 2.0f : 1.0f)) : 0.0f;
+}
+inline float pointIntensity(float flux) { return flux / (4.0f*M_PIf); }
+}
 
 namespace pbrt {
     
@@ -199,8 +208,7 @@ inline float BilinearPDF(const float2& p, const float4& v) {
 }
 
 inline float FMA(float a, float b, float c) {
-    //return fma(a, b, c); 
-    return a * b + c;
+    return fmaf(a, b, c);
 }
 
 template <typename Ta, typename Tb, typename Tc, typename Td>

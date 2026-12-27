@@ -224,17 +224,18 @@ VideoRecInfo AppHelper::getRecordInfo(const ZENO_RECORD_RUN_INITPARAM& param)
 }
 
 void AppHelper::modifyLightData(QVariant newValue, QPersistentModelIndex nodeIdx, QPersistentModelIndex paramIdx) {
-    QStandardItemModel *viewParams = QVariantPtr<QStandardItemModel>::asPtr(nodeIdx.data(ROLE_NODE_PARAMS));
-    ZASSERT_EXIT(viewParams);
-    QStandardItem *inv_root = viewParams->invisibleRootItem();
-    ZASSERT_EXIT(inv_root);
-    QStandardItem *inputsItem = inv_root->child(0);
+    auto model=zenoApp->graphsManagment()->currentModel();
+    ZASSERT_EXIT(model);
+    const auto subgraph=nodeIdx.data(ROLE_SUBGRAPH_IDX).toModelIndex();
     QString name = nodeIdx.data(ROLE_OBJID).toString();
-    UI_VECTYPE posVec = inputsItem->child(0)->index().data(ROLE_PARAM_VALUE).value<UI_VECTYPE>();
-    UI_VECTYPE scaleVec = inputsItem->child(1)->index().data(ROLE_PARAM_VALUE).value<UI_VECTYPE>();
-    UI_VECTYPE rotateVec = inputsItem->child(2)->index().data(ROLE_PARAM_VALUE).value<UI_VECTYPE>();
-    UI_VECTYPE colorVec = inputsItem->child(4)->index().data(ROLE_PARAM_VALUE).value<UI_VECTYPE>();
-    float intensity = inputsItem->child(6)->index().data(ROLE_PARAM_VALUE).value<float>();
+    const auto input=[&](const QString& key) -> QModelIndex {
+        return model->paramIndex(subgraph,nodeIdx,key,true);
+    };
+    UI_VECTYPE posVec = input("position").data(ROLE_PARAM_VALUE).value<UI_VECTYPE>();
+    UI_VECTYPE scaleVec = input("scale").data(ROLE_PARAM_VALUE).value<UI_VECTYPE>();
+    UI_VECTYPE rotateVec = input("rotate").data(ROLE_PARAM_VALUE).value<UI_VECTYPE>();
+    UI_VECTYPE colorVec = input("color").data(ROLE_PARAM_VALUE).value<UI_VECTYPE>();
+    float intensity = input("intensity").data(ROLE_PARAM_VALUE).toFloat();
     QString paramName = paramIdx.data(ROLE_PARAM_NAME).toString();
     if (paramName == "position")
         posVec = newValue.value<UI_VECTYPE>();
@@ -250,15 +251,15 @@ void AppHelper::modifyLightData(QVariant newValue, QPersistentModelIndex nodeIdx
         return;
 
     UI_VECTYPE skipParam(5, 0);
-    if (!inputsItem->child(0)->index().data(ROLE_PARAM_LINKS).value<PARAM_LINKS>().isEmpty())
+    if (!input("position").data(ROLE_PARAM_LINKS).value<PARAM_LINKS>().isEmpty())
         skipParam[0] = 1;
-    if (!inputsItem->child(1)->index().data(ROLE_PARAM_LINKS).value<PARAM_LINKS>().isEmpty())
+    if (!input("scale").data(ROLE_PARAM_LINKS).value<PARAM_LINKS>().isEmpty())
         skipParam[1] = 1;
-    if (!inputsItem->child(2)->index().data(ROLE_PARAM_LINKS).value<PARAM_LINKS>().isEmpty())
+    if (!input("rotate").data(ROLE_PARAM_LINKS).value<PARAM_LINKS>().isEmpty())
         skipParam[2] = 1;
-    if (!inputsItem->child(4)->index().data(ROLE_PARAM_LINKS).value<PARAM_LINKS>().isEmpty())
+    if (!input("color").data(ROLE_PARAM_LINKS).value<PARAM_LINKS>().isEmpty())
         skipParam[3] = 1;
-    if (!inputsItem->child(6)->index().data(ROLE_PARAM_LINKS).value<PARAM_LINKS>().isEmpty())
+    if (!input("intensity").data(ROLE_PARAM_LINKS).value<PARAM_LINKS>().isEmpty())
         skipParam[4] = 1;
 
     ZenoMainWindow *pWin = zenoApp->getMainWindow();

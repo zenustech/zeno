@@ -87,8 +87,6 @@ struct CommonPRD {
 };
 
 struct ShadowPRD : CommonPRD {
-
-
     uint32_t lightIdx = UINT_MAX;
     
     float3 origin;
@@ -97,9 +95,9 @@ struct ShadowPRD : CommonPRD {
 
     float fog_dt;
     float fog_tmax;
+    const vec3* fog_extinction = nullptr;
     
     uint8_t depth;
-    uint8_t nonThinTransHit;
     bool sunCandidate = false;
     bool waterLeg = false;
     float sunRadius = 0.f;
@@ -302,7 +300,11 @@ static __forceinline__ __device__ void traceRadianceSER(
         tmax,
         0.0f,                       // rayTime
         mask,
+#ifdef ZENO_PLANAR_RADIANCE_ANYHIT
+        static_cast<RadiancePRD*>(prd)->depth > 0 ? OPTIX_RAY_FLAG_NONE : OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+#else
         OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+#endif
         RAY_TYPE_RADIANCE,          // SBT offset
         RAY_TYPE_COUNT,             // SBT stride
         RAY_TYPE_RADIANCE,          // missSBTIndex
@@ -334,7 +336,11 @@ static __forceinline__ __device__ bool traceShadowCheap(
             tmin, tmax,
             0.0f,  // rayTime
             (mask),
+#ifdef ZENO_PLANAR_RADIANCE_ANYHIT
+            OPTIX_RAY_FLAG_FORCE_OPACITY_MICROMAP_2_STATE | OPTIX_RAY_FLAG_DISABLE_ANYHIT,
+#else
             OPTIX_RAY_FLAG_FORCE_OPACITY_MICROMAP_2_STATE,
+#endif
             RAY_TYPE_RADIANCE,      // SBT offset
             RAY_TYPE_COUNT,          // SBT stride
             RAY_TYPE_RADIANCE,      // missSBTIndex

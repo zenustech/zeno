@@ -1,4 +1,5 @@
 #include "zenoproppanel.h"
+#include <zenoui/comctrl/parameterbinding.h>
 #include <zenoui/comctrl/zattributebindings.h>
 #include "zenoapplication.h"
 #include <zenomodel/include/graphsmanagment.h>
@@ -359,6 +360,7 @@ bool ZenoPropPanel::syncAddControl(ZExpandableSection* pGroupWidget, QGridLayout
         bKeyFrame = AppHelper::getCurveValue(val);
     }
     QWidget* pControl = zenoui::createWidget(val, ctrl, typeDesc, cbSet, pros);
+    zenoui::bindParameterUi(perIdx,pControl);
 
     ZTextLabel* pLabel = new ZTextLabel(paramName);
 

@@ -1,4 +1,5 @@
 #include "zenonode.h"
+#include <zenoui/comctrl/parameterbinding.h>
 #include "zenosubgraphscene.h"
 #include <zenomodel/include/modelrole.h>
 #include <zenoui/render/common_id.h>
@@ -446,6 +447,8 @@ QGraphicsItem* ZenoNode::initParamWidget(ZenoSubGraphScene* scene, const QModelI
         bKeyFrame = AppHelper::getCurveValue(deflValue);
     }
     QGraphicsItem* pControl = zenoui::createItemWidget(deflValue, ctrl, typeDesc, cbSet, scene, ctrlProps);
+    if (auto object=pControl?pControl->toGraphicsObject():nullptr)
+        zenoui::bindParameterUi(paramIdx,object);
 
     if (bFloat)
     {
@@ -1305,6 +1308,8 @@ QGraphicsItem* ZenoNode::initSocketWidget(ZenoSubGraphScene* scene, const QModel
         AppHelper::getCurveValue(newVal);
     }
     QGraphicsItem* pControl = zenoui::createItemWidget(newVal, ctrl, sockType, cbSet, scene, ctrlProps);
+    if (auto object=pControl?pControl->toGraphicsObject():nullptr)
+        zenoui::bindParameterUi(paramIdx,object);
 
     if (bFloat) {
         ZenoMainWindow* mainWin = zenoApp->getMainWindow();

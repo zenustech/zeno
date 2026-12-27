@@ -1,3 +1,4 @@
+#include <zenomodel/include/parameterrules.h>
 #include "zsgreader.h"
 #include <zenomodel/include/uihelper.h>
 #include <zenomodel/customui/customuirw.h>
@@ -897,6 +898,7 @@ NODE_DESCS ZsgReader::_parseDescs(const rapidjson::Value& jsonDescs, IAcceptor* 
                             inputSocket.info.type = socketType;
                             inputSocket.info.control = infos.control;
                             inputSocket.info.ctrlProps = infos.controlProps.toMap();
+                            if (input_triple.Size()>4) inputSocket.info.ctrlProps.insert(ParameterRules::metadataKey, JsonHelper::descriptorUi(inputs[i]));
                             inputSocket.info.defaultValue = UiHelper::parseStringByType(socketDefl, socketType);
                             desc.inputs.insert(socketName, inputSocket);
                         }
@@ -944,6 +946,11 @@ NODE_DESCS ZsgReader::_parseDescs(const rapidjson::Value& jsonDescs, IAcceptor* 
                             paramInfo.bEnableConnect = false;
                             paramInfo.control = infos.control;
                             paramInfo.controlProps = infos.controlProps.toMap();
+                            if (param_triple.Size()>4) {
+                                auto props=paramInfo.controlProps.toMap();
+                                props.insert(ParameterRules::metadataKey, JsonHelper::descriptorUi(params[i]));
+                                paramInfo.controlProps=props;
+                            }
                             paramInfo.name = socketName;
                             paramInfo.typeDesc = socketType;
                             paramInfo.defaultValue = UiHelper::parseStringByType(socketDefl, socketType);
@@ -991,6 +998,7 @@ NODE_DESCS ZsgReader::_parseDescs(const rapidjson::Value& jsonDescs, IAcceptor* 
                             OUTPUT_SOCKET outputSocket;
                             outputSocket.info = SOCKET_INFO("", socketName);
                             outputSocket.info.type = socketType;
+                            if (output_triple.Size()>4) outputSocket.info.ctrlProps.insert(ParameterRules::metadataKey, JsonHelper::descriptorUi(outputs[i]));
                             outputSocket.info.defaultValue = UiHelper::parseStringByType(socketDefl, socketType);
                             desc.outputs.insert(socketName, outputSocket);
                         }

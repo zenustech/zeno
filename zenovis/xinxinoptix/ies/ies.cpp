@@ -63,6 +63,43 @@ void IESFile::pack(float *data)
   }
 }
 
+// Normalize the bilinear table sampled by sampleIES to a spherical mean of one.
+// Return the original mean so Intensity mode can restore the measured brightness.
+float IESFile::normalizeIntensity()
+{
+  double flux = 0.0, previousRing = 0.0;
+  for (size_t v = 0; v < v_angles.size(); ++v) {
+    // Integral over azimuth at this polar angle. The horizontal spacing can vary.
+    double ring = 0.0;
+    for (size_t h = 1; h < h_angles.size(); ++h) {
+      const double width = double(h_angles[h]) - h_angles[h - 1];
+      if (!(width > 0.0)) return 0.0f;
+      ring += 0.5 * width * (double(intensity[h - 1][v]) + intensity[h][v]);
+    }
+
+    if (v > 0) {
+      // Integrate the linear interpolation between rings against sin(theta) dtheta.
+      const double start = v_angles[v - 1], end = v_angles[v];
+      if (!(end > start)) return 0.0f;
+      const double mid = (start + end) * 0.5, halfWidth = (end - start) * 0.5;
+      const double sinHalf = sin(halfWidth);
+      // sin(x)/x - cos(x) loses precision for narrow rings. Its leading term is x²/3.
+      const double slopeWeight = halfWidth < 1.e-4 ? halfWidth * halfWidth / 3.0
+                                                   : sinHalf / halfWidth - cos(halfWidth);
+      flux += (ring + previousRing) * sin(mid) * sinHalf
+            + (ring - previousRing) * cos(mid) * slopeWeight;
+    }
+    previousRing = ring;
+  }
+
+  // Directions outside the table emit zero but still count in the spherical mean.
+  const float average = float(flux / (4.0 * M_PI));
+  if (!(average > 0.0f) || !std::isfinite(average)) return 0.0f;
+  for (auto &row : intensity)
+    for (float &value : row) value /= average;
+  return average;
+}
+
 class IESTextParser {
  public:
   vector<char> text;
@@ -72,7 +109,8 @@ class IESTextParser {
   IESTextParser(const string &str) : text(str.begin(), str.end()), error(false)
   {
     std::replace(text.begin(), text.end(), ',', ' ');
-    data = strstr(&text[0], "\nTILT=");
+    text.push_back('\0');
+    data = strstr(text.data(), "\nTILT=");
   }
 
   bool eof()
@@ -154,6 +192,9 @@ bool IESFile::parse(const string &ies)
   double factor = parser.get_double();  /* Candela multiplier */
   int v_angles_num = parser.get_long(); /* Number of vertical angles */
   int h_angles_num = parser.get_long(); /* Number of horizontal angles */
+  if (v_angles_num < 2 || h_angles_num < 1 || size_t(h_angles_num) > ies.size() / v_angles_num) {
+    return false;
+  }
   type = (IESType)parser.get_long();    /* Photometric type */
 
   /* TODO(lukas): Test whether the current type B processing can also deal with type A files.

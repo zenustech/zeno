@@ -1377,7 +1377,7 @@ inline void logInfoVRAM(std::string info) {
         used_db/1024.0/1024.0, free_db/1024.0/1024.0, total_db/1024.0/1024.0);
 }
 
-inline std::vector<float> loadIES(const std::string& path, float& coneAngle)
+inline std::vector<float> loadIES(const std::string& path, float& coneAngle, float& averageIntensity)
 {
     std::filesystem::path filePath = path;
 
@@ -1386,13 +1386,10 @@ inline std::vector<float> loadIES(const std::string& path, float& coneAngle)
         return {};
     }
 
-    auto iesBuffer = zeno::file_get_binary(path);
-    auto iesString = std::string(iesBuffer.data());
-    //std::cout << iesString << std::endl;
-
     blender::IESFile iesFile;
-    iesFile.load(iesString);
+    if (!iesFile.load(zeno::file_get_binary<std::string>(path))) return {};
 
+    averageIntensity = iesFile.normalizeIntensity();
     std::vector<float> iesData(iesFile.packed_size());
     iesFile.pack(iesData.data());
     coneAngle = iesFile.coneAngle();
@@ -1447,6 +1444,7 @@ inline std::optional<std::function<void(void)>> portal_delayed;
 struct WrapperIES {
     raii<CUdeviceptr> ptr;
     float coneAngle = 0.0f;
+    float averageIntensity = 0.0f;
 };
 
 inline std::map<std::string, WrapperIES> g_ies;
@@ -1675,8 +1673,8 @@ inline void addTexture(std::string path, bool blockCompression=false, TaskType* 
         };
     }
     else if (zeno::ends_with(path, ".ies", false)) {
-        float coneAngle;
-        auto iesd = loadIES(path, coneAngle);
+        float coneAngle, averageIntensity;
+        auto iesd = loadIES(path, coneAngle, averageIntensity);
 
         if (iesd.empty()) {
             g_ies.erase(path);
@@ -1688,7 +1686,7 @@ inline void addTexture(std::string path, bool blockCompression=false, TaskType* 
         iesBuffer.resize(data_length);
         CUDA_CHECK( cudaMemcpy( reinterpret_cast<void*>( (CUdeviceptr)iesBuffer ), iesd.data(), data_length, cudaMemcpyHostToDevice ) );
 
-        g_ies[path] = {std::move(iesBuffer), coneAngle };
+        g_ies[path] = {std::move(iesBuffer), coneAngle, averageIntensity};
         return;
     }
     else if (zeno::getSession().nodeClasses.count("ReadPNG16") > 0 && zeno::ends_with(path, ".png", false)) {

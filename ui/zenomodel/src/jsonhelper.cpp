@@ -5,6 +5,9 @@
 #include <zeno/funcs/ParseObjectFromUi.h>
 #include "uihelper.h"
 #include "zassert.h"
+#include <zenomodel/include/parameterrules.h>
+#include <QJsonDocument>
+#include <QJsonArray>
 
 using namespace zeno::iotags;
 using namespace zeno::iotags::curve;
@@ -88,6 +91,9 @@ namespace JsonHelper
         writer.String(controlDesc.toUtf8());
 
         QVariantMap ctrlProps = props.toMap();
+        // Descriptor declarations are saved once in the descriptor section,
+        // not as editable settings on every individual widget.
+        ctrlProps.remove(ParameterRules::metadataKey);
         for (QString keyName : ctrlProps.keys()) {
             writer.Key(keyName.toUtf8());
             JsonHelper::WriteVariant(ctrlProps[keyName], writer);
@@ -291,11 +297,8 @@ namespace JsonHelper
         return true;
     }
 
-    void AddVariantToStringList(const QVariantList& list, RAPIDJSON_WRITER& writer)
+    static void descriptorString(const QVariant& value, RAPIDJSON_WRITER& writer)
     {
-        writer.StartArray();
-        for (const QVariant& value : list)
-        {
             QVariant::Type varType = value.type();
             if (varType == QVariant::Double)
             {
@@ -319,8 +322,36 @@ namespace JsonHelper
                     zeno::log_trace("bad param info qvariant type {}", value.typeName() ? value.typeName() : "(null)");
                 writer.String("");
             }
-        }
+    }
+
+    void AddVariantToStringList(const QVariantList& list, RAPIDJSON_WRITER& writer)
+    {
+        writer.StartArray();
+        for (const auto& value : list) descriptorString(value, writer);
         writer.EndArray();
+    }
+
+    void dumpDescriptorField(const QVariantList& fields, const QString& tooltip, const QVariantMap& props, RAPIDJSON_WRITER& writer)
+    {
+        const auto rules=props.value(ParameterRules::metadataKey).toList();
+        if (rules.isEmpty()) {AddVariantToStringList(fields, writer); return;}
+        writer.StartArray();
+        for (const auto& value : fields) descriptorString(value, writer);
+        writer.String(tooltip.toUtf8());
+        const auto json=QJsonDocument::fromVariant(rules).toJson(QJsonDocument::Compact);
+        rapidjson::Document metadata;
+        metadata.Parse(json.constData());
+        metadata.Accept(writer);
+        writer.EndArray();
+    }
+
+    QVariantList descriptorUi(const rapidjson::Value& fields)
+    {
+        if (!fields.IsArray() || fields.Size()<5 || !fields[4].IsArray()) return {};
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        fields[4].Accept(writer);
+        return QJsonDocument::fromJson(QByteArray(buffer.GetString(), int(buffer.GetSize()))).array().toVariantList();
     }
 
     CURVE_DATA parseCurve(QString channel, const rapidjson::Value& jsonCurve)

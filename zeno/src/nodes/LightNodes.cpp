@@ -65,6 +65,7 @@ struct LightNode : INode {
         auto typeOrder = magic_enum::enum_integer(typeEnum);
 
         std::string shapeString = get_input2<std::string>(lightShapeKey);
+        if (shapeString == "TriangleMesh") shapeString = "TriMesh"; // Legacy .zsg value
         auto shapeEnum = magic_enum::enum_cast<LightShape>(shapeString).value_or(LightShape::Plane);
         auto shapeOrder = magic_enum::enum_integer(shapeEnum);
 
@@ -78,7 +79,7 @@ struct LightNode : INode {
 
             if (mesh->tris->size() > 0) {
                 prim = mesh;
-                shapeEnum = LightShape::TriangleMesh;
+                shapeEnum = LightShape::TriMesh;
                 shapeOrder = magic_enum::enum_integer(shapeEnum);
             }
         } else {
@@ -351,6 +352,11 @@ struct LightNode : INode {
         ud.set2("intensity", std::move(intensity));
 
         auto fluxFixed = get_input2<float>("fluxFixed");
+        const auto energyMode = get_input2<std::string>("energyMode", "Automatic");
+        if (energyMode == "Intensity") fluxFixed = -1.0f;
+        else if (energyMode == "Flux") fluxFixed = std::max(0.0f, fluxFixed);
+        // Fixed flux normalizes source size; exposure still scales its power.
+        if (fluxFixed >= 0) fluxFixed *= scaler;
         ud.set2("fluxFixed", std::move(fluxFixed));
         auto maxDistance = get_input2<float>("maxDistance");
         ud.set2("maxDistance", std::move(maxDistance));
@@ -395,7 +401,7 @@ struct LightNode : INode {
 
         std::string result;
         for (auto& ele : list) {
-            result += " ";
+            if (!result.empty()) result += " ";
             result += ele;
         }
         return result;
@@ -413,48 +419,90 @@ struct LightNode : INode {
 
         std::string result;
         for (auto& ele : list) {
-            result += " ";
+            if (!result.empty()) result += " ";
             result += ele;
         }
         return result;
     }
 };
 
+namespace {
+const auto lightIsPoint = AllOf({Not(Connected("prim")), Equal("shape", "Point")});
+const auto lightIsSphere = AllOf({Not(Connected("prim")), Equal("shape", "Sphere")});
+const auto lightPlacement = EnabledWhen(Not(Connected("prim")),
+    "The input mesh supplies the shape and placement. Transform the mesh before LightNode.");
+}
+
 ZENO_DEFNODE(LightNode)({
     {
-        {"vec3f", "position", "0, 0, 0"},
-        {"vec3f", "scale", "1, 1, 1"},
-        {"vec3f", "rotate", "0, 0, 0"},
-        {"vec4f", "quaternion", "1, 0, 0, 0"},
+        {"group-line", "Transform"},
+        {"vec3f", "scale", "1, 1, 1", "", lightPlacement},
+        {"vec3f", "rotate", "0, 0, 0", "", lightPlacement},
+        {"vec3f", "position", "0, 0, 0", "", lightPlacement},
+        {"vec4f", "quaternion", "1, 0, 0, 0", "", lightPlacement},
 
+        {"group-line", "Source"},
+        {"enum " + LightNode::lightShapeListString(), LightNode::lightShapeKey, LightNode::lightShapeDefaultString(), "",
+         {lightPlacement, ChoicesBy(NonEmpty("profile"), {"Point"})}},
+        {"enum " + LightNode::lightTypeListString(), LightNode::lightTypeKey, LightNode::lightTypeDefaultString(), "",
+         {ChoicesBy("shape", {
+             {"Plane", {"Diffuse", "Direction"}},
+             {"Ellipse", {"Diffuse", "Direction"}},
+             {"Sphere", {"Diffuse", "Direction"}},
+             {"Point", {"Diffuse", "IES", "Spot", "Projector"}},
+             {"TriMesh", {"Diffuse"}},
+             {"TriangleMesh", {"Diffuse"}} // Legacy .zsg value
+         }), ChoicesBy(Connected("prim"), {"Diffuse"}), ChoicesBy(NonEmpty("profile"), {"IES"})}},
+        {"PrimitiveObject", "prim"},
+        {"readpath", "profile", "", "A nonempty profile overrides the selected light type with IES.",
+         EnabledWhen(AnyOf({NonEmpty("profile"), AllOf({lightIsPoint, Equal("type", "IES")})}),
+             "Choose Point and IES to use a profile.")},
+
+        {"group-line", "Emission"},
+        {"enum Automatic Intensity Flux", "energyMode", "Automatic",
+         "Automatic preserves the fluxFixed >= 0 rule. Intensity and Flux choose explicitly without erasing the other value. In Flux mode, negative values emit zero power."},
         {"colorvec3f", "color", "1, 1, 1"},
         {"float", "exposure", "0"},
-        {"float", "intensity", "1"},
-        {"float", "fluxFixed", "-1.0"},
+        {"float", "intensity", "1", "",
+         EnabledWhen(AnyOf({Equal("energyMode", "Intensity"),
+             AllOf({Equal("energyMode", "Automatic"), Less("fluxFixed", 0.)})}),
+             "Choose Intensity mode to edit native intensity.")},
+        {"float", "fluxFixed", "-1.0", "",
+         EnabledWhen(AnyOf({Equal("energyMode", "Flux"),
+             AllOf({Equal("energyMode", "Automatic"), AtLeast("fluxFixed", 0.)})}),
+             "Choose Flux mode to edit fixed flux.")},
 
-        {"vec2f", "spread", "1.0, 0.0"},
+        {"group-line", "Beam and texture"},
+        {"vec2f", "spread", "1.0, 0.0", "",
+         EnabledWhen(Not(AllOf({lightIsPoint, AnyOf({Equal("type", "Diffuse"), Equal("type", "IES"), NonEmpty("profile")})})),
+             "This point-light type does not use spread.")},
+        {"readpath", "texturePath"},
+        {"float", "textureGamma", "1.0", "",
+         EnabledWhen(NonEmpty("texturePath"), "Assign a texture first.")},
+
+        {"group-line", "Visibility"},
+        {"bool", "visible", "0", "",
+         EnabledWhen(Not(lightIsPoint), "Point lights have no visible emitting surface.")},
+        {"float", "visibleIntensity", "-1.0", "",
+         EnabledWhen(AllOf({Not(lightIsPoint), Equal("visible", true)}), "Enable a visible area emitter first.")},
+        {"bool", "invertdir", "0", "",
+         EnabledWhen(AllOf({Not(lightIsSphere), Not(AllOf({lightIsPoint, Equal("type", "Diffuse"), Not(NonEmpty("profile"))})),
+             Not(Equal("doubleside", true))}), "Invert direction is not used in this configuration.")},
+        {"bool", "doubleside", "0", "",
+         EnabledWhen(AllOf({Not(lightIsPoint), Equal("type", "Diffuse"), Not(NonEmpty("profile"))}),
+             "This option applies to diffuse area lights.")},
+
+        {"group-line", "Other"},
+        {"int", "mask", "255"},
         {"float", "maxDistance", "-1.0" },
         {"float", "falloffExponent", "2.0"},
-        {"int", "mask", "255"},
-        {"bool", "visible", "0"},
-        {"bool", "invertdir", "0"},
-        {"bool", "doubleside", "0"},
-
-        {"readpath", "profile"},
-        {"readpath", "texturePath"},
-        {"float",  "textureGamma", "1.0"},
-        {"float", "visibleIntensity", "-1.0"},
-
-        {"enum " + LightNode::lightShapeListString(), LightNode::lightShapeKey, LightNode::lightShapeDefaultString()},
-        {"enum " + LightNode::lightTypeListString(), LightNode::lightTypeKey, LightNode::lightTypeDefaultString()},
-        {"PrimitiveObject", "prim"},
     },
     {
         "prim"
     },
     {
-        {"enum " + EulerAngle::RotationOrderListString(), "EulerRotationOrder", EulerAngle::RotationOrderDefaultString()},
-        {"enum " + EulerAngle::MeasureListString(), "EulerAngleMeasure", EulerAngle::MeasureDefaultString()}
+        {"enum " + EulerAngle::RotationOrderListString(), "EulerRotationOrder", EulerAngle::RotationOrderDefaultString(), "", lightPlacement},
+        {"enum " + EulerAngle::MeasureListString(), "EulerAngleMeasure", EulerAngle::MeasureDefaultString(), "", lightPlacement}
     },
     {"shader"},
 });

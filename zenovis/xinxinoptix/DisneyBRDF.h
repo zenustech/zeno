@@ -465,7 +465,9 @@ vec3 EvalMicrofacetReflection(float ax, float ay, vec3 V, vec3 L, vec3 H, vec3 F
 //  if (L.z * V.z <= 0.0)
 //    return vec3(0.0);
 
-  float D = clamp(GTR2Aniso(abs(H.z), H.x, H.y, ax, ay),0.0f, 10.0f);
+  // Keep the evaluated distribution and PDF consistent with SampleGGXVNDF.
+  // Capping D changes the density without changing the sampled directions.
+  float D = GTR2Aniso(abs(H.z), H.x, H.y, ax, ay);
   float G1 = SmithGAniso(abs(V.z), V.x, V.y, ax, ay);
   float G2 = G1 * SmithGAniso(abs(L.z), L.x, L.y, ax, ay);
 

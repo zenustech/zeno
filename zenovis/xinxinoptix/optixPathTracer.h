@@ -18,6 +18,12 @@
 
 #define TRI_PER_MESH (1<<29) //2^29
 
+// Experimental secondary-ray filter for coincident, opposing planar lights.
+// Rebuild both the host and embedded shaders when toggling this switch.
+#if 0
+#define ZENO_PLANAR_RADIANCE_ANYHIT
+#endif
+
 enum RayType
 {
     RAY_TYPE_RADIANCE  = 0,
@@ -58,7 +64,7 @@ struct GenericLight
     cudaTextureObject_t tex{};
     float texGamma = 1.0f;
     union {
-        RectShape rect;
+        PlanarLightGeometry planar;
         SphereShape sphere;
 
         ConeShape cone;
@@ -79,6 +85,10 @@ struct GenericLight
         bool doubleSided = config & zeno::LightConfigDoubleside;
 
         if (this->type == zeno::LightType::IES) {
+            // A profile extending past the equator can have a separate uplight lobe.
+            // Keep all directions eligible and let the measured table determine emission.
+            if (cone.cosFalloffEnd < cosf(0.5f * M_PIf))
+                return PointShape{cone.p, 0.0f}.BoundAsLight(Phi, false);
             return this->cone.BoundAsLight(Phi, false);
         }
 
@@ -89,13 +99,19 @@ struct GenericLight
         switch (this->shape) {
         case zeno::LightShape::Plane:
         case zeno::LightShape::Ellipse:
-            return this->rect.BoundAsLight(Phi, spreadMajor, doubleSided);
+        {
+            const auto frame=planar.frame(N);
+            const float area=frame.Area()*(shape==zeno::LightShape::Ellipse ? 0.25f*M_PIf : 1.0f);
+            // Keep the default hemisphere bound for Direction even when the UI spread is zero.
+            const float spread = type == zeno::LightType::Direction ? 1.0f : spreadMajor;
+            return frame.BoundAsLight(Phi,area,spread,doubleSided);
+        }
         case zeno::LightShape::Sphere:
-            return this->sphere.BoundAsLight(Phi, false);
+            return this->sphere.BoundAsLight(Phi, doubleSided);
         case zeno::LightShape::Point:
             return this->point.BoundAsLight(Phi, false);
-        case zeno::LightShape::TriangleMesh:
-            return this->triangle.BoundAsLight(Phi, false);
+        case zeno::LightShape::TriMesh:
+            return this->triangle.BoundAsLight(Phi, doubleSided);
         }
 
         return pbrt::LightBounds();
@@ -114,18 +130,8 @@ struct GenericLight
         this->cone.cosFalloffEnd = cosf(spreadAngle);
     }
 
-    void setRectData(const float3& v0, const float3& v1, const float3& v2, const float3& normal) {
-
-        rect.v = v0;
-        rect.lenX = length(v1);
-        rect.axisX = v1 / rect.lenX;
-        
-        rect.lenY = length(v2);
-        rect.axisY = v2 / rect.lenY;
-
-        rect.normal = normal;
-         //length( cross(v1, v2) );
-        rect.area = rect.lenX * rect.lenY; 
+    void setPlanarData(const float3& corner, const float3& edgeX, const float3& edgeY) {
+        planar={corner,edgeX,edgeY};
     }
 
     void setSphereData(const float3& center, float radius) {

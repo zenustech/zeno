@@ -63,6 +63,9 @@ void ProxySlotObject::onDataChanged(const QModelIndex& topLeft, const QModelInde
             m_pItem->m_customData[ROLE_VPARAM_TOOLTIP] = topLeft.data(ROLE_VPARAM_TOOLTIP);
             emit m_pItem->model()->dataChanged(viewIdx, viewIdx, roles);
         }
+        else if (ROLE_PARAM_UI_STATE == role) {
+            emit m_pItem->model()->dataChanged(viewIdx, viewIdx, roles);
+        }
     }
 }
 
@@ -194,6 +197,10 @@ QVariant VParamItem::data(int role) const
             return PARAM_UNKNOWN;
         return m_index.data(ROLE_PARAM_CLASS);
     }
+    case ROLE_PARAM_UI_STATE:
+        return m_index.isValid() ? m_index.data(role) : QVariant();
+    case ROLE_PARAM_UI_RULES:
+        return m_index.isValid() ? m_index.data(role) : m_customData.value(role);
     case ROLE_OBJID:
     case ROLE_OBJPATH:
     {
@@ -344,6 +351,7 @@ void VParamItem::setData(const QVariant& value, int role)
             break;
         }
         case ROLE_VPARAM_CTRL_PROPERTIES:
+        case ROLE_PARAM_UI_RULES:
         case ROLE_VAPRAM_EDITTABLE: 
         case ROLE_VPARAM_TOOLTIP: 
         {

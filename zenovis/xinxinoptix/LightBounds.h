@@ -35,6 +35,13 @@ namespace zeno {
 
 namespace pbrt {
 
+// PBRT divides each component; reciprocal multiplication can change the
+// quantized axis and the costs used to choose a light-tree split.
+inline Vector3f NormalizeLightBound(Vector3f v) {
+    const float length = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+    return Vector3f(v[0]/length, v[1]/length, v[2]/length);
+}
+
 struct Bounds3f {
 
 #ifndef __CUDACC_RTC__
@@ -115,7 +122,7 @@ struct Bounds3f {
     }
 
     void BoundingSphere(Vec3 *center, float *radius) const {
-        *center = (pMin + pMax) / 2;
+        *center = this->center();
         *radius = inside(*center) ? distance(*center, pMax) : 0;
     }
 
@@ -165,7 +172,7 @@ struct DirectionCone {
 
     explicit DirectionCone(Vector3f w) : DirectionCone(w, 1) {}
 
-    DirectionCone(Vector3f w, float cosTheta) : w(normalize(w)), cosTheta(cosTheta) {}
+    DirectionCone(Vector3f w, float cosTheta) : w(NormalizeLightBound(w)), cosTheta(cosTheta) {}
      
     bool IsEmpty() const { return cosTheta == INFINITY; }
 
@@ -184,17 +191,30 @@ struct LightBounds {
     LightBounds() = default;
     LightBounds(const Bounds3f &b, Vector3f w, float phi, float cosTheta_o, float cosTheta_e, bool doubleSided, bool isLeaf=false) {
         this->bounds = b;
-        this->w = normalize(w); this->phi = phi;
+        this->w = NormalizeLightBound(w); this->phi = phi;
         this->cosTheta_o = cosTheta_o;
         this->cosTheta_e = cosTheta_e;
         this->doubleSided = doubleSided;
         this->isLeaf = isLeaf;
     } 
 
-    Vector3f centroid() const { return (bounds.pMin + bounds.pMax) / 2.0f; }
+    Vector3f centroid() const { return bounds.center(); }
 
     float importance(Vector3f p, Vector3f n) const;
 };
+
+// At grazing incidence a distant emitter still spans a nonzero angle, even
+// when its cosine rounds to 1. Compute the sine directly from radius / distance.
+inline void SubtendedAngle(float radius2, float distance2, float& sinTheta, float& cosTheta) {
+    if (distance2 <= radius2) {
+        sinTheta = 0;
+        cosTheta = -1;
+        return;
+    }
+    const float sin2 = radius2 / distance2;
+    sinTheta = SafeSqrt(sin2);
+    cosTheta = SafeSqrt(1 - sin2);
+}
 
 inline DirectionCone BoundSubtendedDirections(const Bounds3f &b, Vector3f p) {
     // Compute bounding sphere for _b_ and check if _p_ is inside
@@ -203,7 +223,7 @@ inline DirectionCone BoundSubtendedDirections(const Bounds3f &b, Vector3f p) {
 
     float lenSquared = lengthSquared(pCenter - p);
 
-    if (lenSquared < Sqr(radius))
+    if (lenSquared <= Sqr(radius))
         return DirectionCone::EntireSphere();
 
     // Compute and return _DirectionCone_ for bounding sphere
@@ -213,27 +233,29 @@ inline DirectionCone BoundSubtendedDirections(const Bounds3f &b, Vector3f p) {
     return DirectionCone(w, cosThetaMax);
 }
 
-inline float BoundAsThin(const Vector3f &p, const Bounds3f &bbox, const Vector3f &center, const Vector3f &axis) {
-    
-    const auto link = normalize(center - p);
-    float cosTheta_b = 1;
+// Every point of a rectangle or ellipse has the same signed height from p.
+// The closest point of its box can only be nearer, giving an upper bound on cos(theta).
+inline float BoundAsThin(const Vector3f &offset, const Vector3f &axis, const Bounds3f &bounds,
+                         const Bounds3f &root, bool doubleSided) {
+    float height = Dot(axis, offset);
+    if (doubleSided) height = fabsf(height);
 
-    for (int i = 0; i < 8; ++i) {
-        Vector3f corner = Vector3f {
-            (i & 1) ? bbox.pMax[0] : bbox.pMin[0],
-            (i & 2) ? bbox.pMax[1] : bbox.pMin[1],
-            (i & 4) ? bbox.pMax[2] : bbox.pMin[2] };
-        // Project corner onto emitter plane
-        float dist = pbrt::Dot(corner - center, axis);
-        Vector3f drop = corner - dist * axis;
-        Vector3f test = normalize(drop - p);
-        float cosTerm = pbrt::Dot(link, test);
-        if (cosTerm <= 0) continue;
-
-        cosTheta_b = fminf(cosTheta_b, cosTerm);
+    // Keep uncertain sides eligible. The octahedral normal error is at most
+    // sqrt(18)/65535 before float rounding. The center can shift by half a
+    // root cell plus roundoff when forming and decoding world-space bounds.
+    height += (5.0f / 65535.0f) * length(offset);
+    const Vector3f extent = root.diagonal(), halfSize = bounds.diagonal() * 0.5f;
+    Vector3f gap;
+    for (int i = 0; i < 3; ++i) {
+        const float magnitude = fmaxf(fabsf(bounds.pMin[i]), fabsf(bounds.pMax[i]));
+        const float roundoff = 4.0f * __FLT_EPSILON__ * (magnitude + extent[i]);
+        height += fabsf(axis[i]) * (extent[i] * (0.5f / 65535.0f) + roundoff);
+        gap[i] = fmaxf(0.0f, fabsf(offset[i]) - halfSize[i] - roundoff);
     }
-    return cosTheta_b;
-};
+    if (height < 0) return -1.0f;
+    const float distance2 = lengthSquared(gap);
+    return distance2 <= height * height ? 1.0f : height / sqrtf(distance2);
+}
 
 #ifndef __CUDACC_RTC__
 
@@ -265,10 +287,17 @@ static DirectionCone Union(const DirectionCone &a, const DirectionCone &b) {
 
     // Find the merged cone's axis and return cone union
     float theta_r = theta_o - theta_a;
+#if 0
     Vector3f wr = cross(a.w, b.w);
+#endif
+    Vector3f wr {
+        DifferenceOfProducts(a.w[1], b.w[2], a.w[2], b.w[1]),
+        DifferenceOfProducts(a.w[2], b.w[0], a.w[0], b.w[2]),
+        DifferenceOfProducts(a.w[0], b.w[1], a.w[1], b.w[0])};
     
     if (lengthSquared(wr) == 0)
         return DirectionCone::EntireSphere(); 
+#if 0
     //Vector3f w = Rotate(Degrees(theta_r), wr)(a.w);
 
     glm::mat4 rotate = glm::rotate(theta_r, *(glm::vec3*)wr.data());
@@ -276,6 +305,19 @@ static DirectionCone Union(const DirectionCone &a, const DirectionCone &b) {
     tmp = rotate * tmp;
 
     Vector3f w {tmp.x, tmp.y, tmp.z};
+#else
+    // Match PBRT's Rotate(Degrees(theta_r), wr), including the radians
+    // round trip and matrix arithmetic. GLM uses a different operation order.
+    const Vector3f axis = NormalizeLightBound(wr);
+    const float angle = Radians(Degrees(theta_r)), s = sinf(angle), c = cosf(angle);
+    const float x = axis[0], y = axis[1], z = axis[2];
+    const float m00 = x*x + (1-x*x)*c, m01 = x*y*(1-c) - z*s, m02 = x*z*(1-c) + y*s;
+    const float m10 = x*y*(1-c) + z*s, m11 = y*y + (1-y*y)*c, m12 = y*z*(1-c) - x*s;
+    const float m20 = x*z*(1-c) - y*s, m21 = y*z*(1-c) + x*s, m22 = z*z + (1-z*z)*c;
+    Vector3f w {m00*a.w[0] + m01*a.w[1] + m02*a.w[2],
+                m10*a.w[0] + m11*a.w[1] + m12*a.w[2],
+                m20*a.w[0] + m21*a.w[1] + m22*a.w[2]};
+#endif
     return DirectionCone(w, cosf(theta_o));
 }
 
@@ -291,7 +333,7 @@ inline LightBounds Union(const LightBounds& a, const LightBounds& b) {
     float cosTheta_o = cone.cosTheta;
     float cosTheta_e = fminf(a.cosTheta_e, b.cosTheta_e);
 
-    return LightBounds(Union(a.bounds, b.bounds), cone.w, a.phi + b.phi, cosTheta_o,
+    return LightBounds(Union(a.bounds, b.bounds), cone.w, fminf(a.phi + b.phi, FLT_MAX), cosTheta_o,
                     cosTheta_e, a.doubleSided | b.doubleSided);
 }
 

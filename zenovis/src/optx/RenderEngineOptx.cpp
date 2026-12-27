@@ -8,6 +8,7 @@
 #ifdef ZENO_ENABLE_OPTIX
 
 #include "Scene.h"
+#include "MeshLightUtils.h"
 #include <tsl/ordered_map.h>
 #include "xinxinoptixapi.h"
 #include "zeno/utils/vec.h"
@@ -1164,7 +1165,9 @@ struct GraphicsManager {
                 };
 
                 const auto shapeEnum = magic_enum::enum_cast<zeno::LightShape>(shape);
-                if (shapeEnum == zeno::LightShape::TriangleMesh) { // Triangle mesh Light
+                if (shapeEnum == zeno::LightShape::TriMesh) { // Triangle mesh Light
+
+                    const double meshArea = fluxFixed >= 0 ? meshLightArea(*prim_in) : 0;
 
                     for (size_t i=0; i<prim_in->tris->size(); ++i) {
                         auto _p0_ = prim_in->verts[prim_in->tris[i][0]];
@@ -1182,23 +1185,28 @@ struct GraphicsManager {
                             pn2 = &prim_in->verts.attr<zeno::vec3f>("nrm")[ prim_in->tris[i][2] ];
                         }
 
-                        if (prim_in->verts.has_attr("uv")) {
-                            #if 1
+                        if (prim_in->tris.has_attr("uv0") &&
+                            prim_in->tris.has_attr("uv1") &&
+                            prim_in->tris.has_attr("uv2")) {
+                            uv0 = &prim_in->tris.attr<zeno::vec3f>("uv0")[i];
+                            uv1 = &prim_in->tris.attr<zeno::vec3f>("uv1")[i];
+                            uv2 = &prim_in->tris.attr<zeno::vec3f>("uv2")[i];
+                        } else if (prim_in->verts.has_attr("uv")) {
                             uv0 = &prim_in->verts.attr<zeno::vec3f>("uv")[ prim_in->tris[i][0] ];
                             uv1 = &prim_in->verts.attr<zeno::vec3f>("uv")[ prim_in->tris[i][1] ];
                             uv2 = &prim_in->verts.attr<zeno::vec3f>("uv")[ prim_in->tris[i][2] ];
-                            #else
-                            auto uv0 = prim_in->tris.attr<zeno::vec3f>("uv0")[i];
-                            auto uv1 = prim_in->tris.attr<zeno::vec3f>("uv1")[i];
-                            auto uv2 = prim_in->tris.attr<zeno::vec3f>("uv2")[i];
-                            #endif
                         }
 
-                        nor = zeno::normalize(zeno::cross(_e1_, _e2_));
+                        const auto faceCross = zeno::cross(_e1_, _e2_);
+                        const auto twiceArea = zeno::length(faceCross);
+                        if (!(twiceArea > 0)) continue;
+                        nor = faceCross / twiceArea;
                         clr = color ;//prim_in->verts.attr<zeno::vec3f>("clr")[ prim_in->tris[i][0] ];
                         extraStep();
+                        // fluxFixed belongs to the entire mesh, not to each triangle.
+                        if (fluxFixed >= 0) ld.fluxFixed = meshArea > 0 ? float(fluxFixed * (0.5 * twiceArea / meshArea)) : 0;
 
-                        auto compound = key + std::to_string(i);
+                        auto compound = key + ":triangle:" + std::to_string(i);
                         xinxinoptix::load_triangle_light(compound, ld, _p0_, _p1_, _p2_, pn0, pn1, pn2, uv0, uv1, uv2); 
                     }
                 } 
@@ -3211,9 +3219,9 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 unsigned int usesPrimitiveTypeFlags = 0u;
                 if (requireTriangObj || requireTriangLight)
                     usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
-                if (requireSphereObj || requireSphereLight)
+                if (requireSphereObj)
                     usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE;
-                if (requireVolumeObj)
+                if (requireVolumeObj || requireSphereLight)
                     usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
                 if (usesCurveTypeFlags)
                     usesPrimitiveTypeFlags |= usesCurveTypeFlags;

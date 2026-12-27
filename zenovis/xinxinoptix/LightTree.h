@@ -20,6 +20,24 @@
 
 namespace pbrt {
 
+struct SelectedLight {
+    uint32_t lightIdx;
+    float prob = 0.0f; // Marginal light PMF, as returned by PMF().
+    float u = 0.0f; // Residual uniform sample after light and side selection.
+    float sidePMF = 1.0f; // +q(front), -q(back), or +1 for an unsplit light.
+
+    void sampleVolumeSide(float front, float back) {
+        // Mix in 10% fair roulette so packed bounds leave each side at least 5%.
+        const float q = front + back > 0 ? front / (front + back) : 0.5f;
+        const float frontPMF = 0.05f + 0.90f * q;
+        const bool useFront = u < frontPMF;
+        sidePMF = useFront ? frontPMF : -(1.0f - frontPMF);
+        u = LightSelection::unitSample((u - (useFront ? 0.0f : frontPMF)) / fabsf(sidePMF));
+    }
+};
+
+static_assert(sizeof(SelectedLight) == 16, "Selected-light storage changed");
+
 // OctahedralVector Definition
 struct OctahedralVector {
   public:
@@ -30,7 +48,8 @@ struct OctahedralVector {
 
         auto& v = reinterpret_cast<float3&>(vvv);
 
-        v /= fabsf(v.x) + fabsf(v.y) + fabsf(v.z);
+        const float length = fabsf(v.x) + fabsf(v.y) + fabsf(v.z);
+        v.x /= length; v.y /= length; v.z /= length;
         if (v.z >= 0) {
             x = Encode(v.x);
             y = Encode(v.y);
@@ -53,7 +72,7 @@ struct OctahedralVector {
             v.y = (1 - fabsf(xo)) * Sign(v.y);
         }
 
-        return normalize(reinterpret_cast<Vector3f&>(v));
+        return NormalizeLightBound(reinterpret_cast<Vector3f&>(v));
     }
 
   private:
@@ -74,7 +93,7 @@ struct CompactLightBounds {
     // CompactLightBounds Public Methods
     CompactLightBounds() = default;
 
-    CompactLightBounds(const LightBounds &lb, const Bounds3f &allb) : w(normalize(lb.w)), phi(lb.phi)
+    CompactLightBounds(const LightBounds &lb, const Bounds3f &allb) : w(NormalizeLightBound(lb.w)), phi(lb.phi)
     {
         this->meta = {
             QuantizeCos(lb.cosTheta_o),
@@ -97,6 +116,10 @@ struct CompactLightBounds {
     float CosTheta_o() const { return 2 * (meta.qCosTheta_o / 32767.f) - 1; }
     float CosTheta_e() const { return 2 * (meta.qCosTheta_e / 32767.f) - 1; }
 
+    // A narrow beam can round to cosine 1. Keep the last 15-bit interval
+    // eligible at full angular weight. The light still tests its actual spread.
+    static constexpr float lastCosineStep = 2.0f / 32767.0f;
+
     inline float lerp(float t, const float a, const float b) const {
         return a + t*(b-a);
     }
@@ -114,7 +137,8 @@ struct CompactLightBounds {
                             lerp(qb[1][2] / 65535.f, pMin.z, pMax.z))};
     }
 
-    float ImportanceVolume(const Vector3f& p, const Vector3f& d, const Bounds3f &allb, float tmax) const {
+    float ImportanceVolume(const Vector3f& p, const Vector3f& d, const Bounds3f &allb, float tmax,
+                           SelectedLight* selected = nullptr) const {
         Bounds3f bounds = Bounds(allb);
         Vector3f center = bounds.center();
 
@@ -124,31 +148,45 @@ struct CompactLightBounds {
         auto& rd = reinterpret_cast<const float3&>(d);
         
         float3 v = centroid - ro;
+        // rd should be normalized
         float tClosest = dot(v, rd);
+        tClosest = clamp(tClosest, 0.0f, tmax);
+
         float3 pClosest = ro + tClosest * rd;
 
         float radius = length(bounds.diagonal() * 0.5f);  // bounding sphere
         float dmin = length(centroid - pClosest);
+        const bool insideSphere = dmin <= radius;
         dmin = fmaxf(radius, dmin);
         dmin = fmaxf(1e-6f, dmin);
         
         // --- Orientation factor: find theta_min ---
-        // Compute v0, v1 = vectors from segment endpoints to cluster
+        // Vectors from the cluster center to the segment endpoints.
+#if 0
         const auto v0 = normalize(ro - centroid);
         const auto v1 = normalize(ro + rd * tmax - centroid);
-
         // Build orthonormal basis from v0, v1
         const auto o0 = v0; //normalize(v0);
         const auto o1 = normalize(v1 - dot(v1, o0) * o0);
-
+#else
+        const auto v0 = ro - centroid;
+        const auto v1 = ro + rd * tmax - centroid;
+#endif
         const float cosTheta_o = CosTheta_o();
         const float cosTheta_e = CosTheta_e();
+#if 0
         const float theta_o = acosf(cosTheta_o);
         const float theta_e = acosf(cosTheta_e);
+#else
+        // An isotropic cone or two opposite hemispheres cover every direction.
+        if (cosTheta_o <= -1.0f || (isDoubleSided() && cosTheta_o <= 0.0f))
+            return phi / dmin;
+#endif
 
         // Axis direction of cluster
         const Vector3f a = Vector3f(w);
         const auto& axis = reinterpret_cast<const float3&>(a);
+#if 0
         const float cosTheta0 = dot(o0, axis);
         const float cosTheta1 = dot(o1, axis);
 
@@ -167,18 +205,60 @@ struct CompactLightBounds {
             cosThetaMin = cosThetaCandidate;
         //cosThetaMin = fmaxf(cosThetaCandidate, bmax);
         float theta_u = asinf(fminf(radius / dmin, 1.0f));
+#else
+        auto directionCos = [&axis](const float3& v) {
+            const float v2 = dot(v, v);
+            return v2 > 1.e-12f ? dot(v, axis) / sqrtf(v2) : 1.0f;
+        };
+
+        // The endpoints and one possible turning point of directionCos(v0 + t*rd)
+        // cover both faces. A zero denominator leaves only the endpoints.
+        const float c0 = directionCos(v0), c1 = directionCos(v1);
+        float cosFront = fmaxf(c0, c1), cosBack = -fminf(c0, c1);
+        // Signed projections of the segment start relative to the center. See LightTree.md.
+        const float startAlongAxis = dot(v0, axis), startAlongRay = dot(v0, rd);
+        const float axisRayCos = dot(rd, axis), startDistance2 = dot(v0, v0);
+        const float numerator = startAlongAxis*startAlongRay - axisRayCos*startDistance2;
+        const float denominator = axisRayCos*startAlongRay - startAlongAxis;
+        const float candidate = denominator != 0 ? numerator / denominator : 0;
+        if (candidate > 0 && candidate < tmax) {
+            const float cosine = directionCos(v0 + candidate * rd);
+            cosFront = fmaxf(cosFront, cosine);
+            cosBack = fmaxf(cosBack, -cosine);
+        }
+        if (insideSphere) cosFront = cosBack = 1.0f;
+        const float cosThetaMin = isDoubleSided() ? fmaxf(cosFront, cosBack) : cosFront;
+#endif
 
         // --- Apply angular bounds ---
+        const float sinO = SafeSqrt(1 - cosTheta_o*cosTheta_o);
+#if 0
         float thetaMin = acosf(clamp(cosThetaMin, -1.f, 1.f));
         float thetaVal = thetaMin - theta_o - theta_u;
         if (thetaVal > theta_e) return 0.f;
 
         float cosTerm = cosf(fmaxf(thetaVal, 0.f));
-        if (isLeaf()) {
-            if (radius==0 && (theta_o+theta_e)<M_PI_2f) // spot light
-                cosTerm = smoothstep(cosf(theta_o+theta_e), cosTheta_o, cosThetaMin);
-            else if (radius>0 && theta_o==0 && bmax<0) // area light back
-                cosTerm = 0.f;
+#else
+        // Expand the emission cone by the angle subtended by the bounding sphere.
+        const float sinU = fminf(radius / dmin, 1.0f), cosU = SafeSqrt(1 - sinU*sinU);
+        const float cosPadding = cosTheta_o <= -cosU ? -1.0f : cosTheta_o*cosU - sinO*sinU;
+        const float sinPadding = fmaxf(0.0f, sinO*cosU + cosTheta_o*sinU);
+        auto orientation = [cosPadding, sinPadding, cosTheta_e](float cosine) {
+            cosine = clamp(cosine, -1.0f, 1.0f);
+            if (cosine >= cosPadding) return 1.0f;
+            const float term = cosine*cosPadding + SafeSqrt(1 - cosine*cosine)*sinPadding;
+            if (cosTheta_e == 1.0f) return term >= 1.0f - lastCosineStep ? 1.0f : 0.0f;
+            return term < cosTheta_e ? 0.0f : fmaxf(term, 0.0f);
+        };
+        float cosTerm = orientation(cosThetaMin);
+        // Only a selected two-sided planar leaf requests a side sample.
+        if (selected)
+            selected->sampleVolumeSide(orientation(cosFront), orientation(cosBack));
+#endif
+        if (isLeaf() && radius == 0 && cosTheta_o > 0 && cosTheta_e > 0) { // spot light
+            const float cosSupport = cosTheta_o*cosTheta_e - sinO*SafeSqrt(1 - cosTheta_e*cosTheta_e);
+            if (cosSupport > 0 && cosSupport < cosTheta_o)
+                cosTerm = smoothstep(cosSupport, cosTheta_o, cosThetaMin);
         }
         // --- Final importance ---
         float importance = phi * cosTerm / dmin;
@@ -186,16 +266,16 @@ struct CompactLightBounds {
         return fmaxf(0.f, importance);
     }
 
-    float Importance(const Vector3f& p, const Vector3f& n, const Bounds3f &allb) const {
+    float Importance(const Vector3f& p, const Vector3f& n, const Bounds3f &allb, bool planar) const {
         
         Bounds3f bounds = Bounds(allb);
         float cosTheta_o = CosTheta_o(), cosTheta_e = CosTheta_e();
         // Return importance for light bounds at reference point
         // Compute clamped squared distance to reference point
         Vector3f pc = bounds.center();
-        float d2 = lengthSquared(p - pc);
-        float r2 = lengthSquared(bounds.diagonal() * 0.5f);
-        d2 = fmaxf(d2, r2);
+        const float centerDistance2 = lengthSquared(p - pc);
+        const float r2 = lengthSquared(bounds.diagonal() * 0.5f);
+        const float d2 = fmaxf(centerDistance2, r2);
 
         // Define cosine and sine clamped subtraction lambdas
         auto cosSubClamped = [](float sinTheta_a, float cosTheta_a, float sinTheta_b, float cosTheta_b) -> float {
@@ -211,60 +291,47 @@ struct CompactLightBounds {
         }; // sin( theta_a - theta_b )
 
         Vector3f axis = Vector3f(w);
-        // Compute sine and cosine of angle to vector _w_, $\theta_\roman{w}$
-        Vector3f wi = normalize(p - pc);
-        float cosTheta_w = dot(axis, wi);
-        if (meta.doubleSided)
-            cosTheta_w = fabsf(cosTheta_w);
-        float sinTheta_w = SafeSqrt(1 - Sqr(cosTheta_w));
+        // Interior sphere receivers can lie exactly at the bound center.
+        Vector3f wi = centerDistance2 > 0 ? normalize(p - pc) : axis;
 
         // Compute $\cos\,\theta_\roman{\+b}$ for reference point
-        float cosTheta_b = 1.0f;
-
-        const bool isThin = isLeaf() && r2>0 && cosTheta_o==1;
-        if (isThin) {
-            cosTheta_b = BoundAsThin(p, bounds, pc, axis);
-        } else {
-            cosTheta_b = BoundSubtendedDirections(bounds, p).cosTheta;
-        }
-
-        float sinTheta_b = SafeSqrt(1 - Sqr(cosTheta_b));
+        float sinTheta_b, cosTheta_b;
+        SubtendedAngle(r2, centerDistance2, sinTheta_b, cosTheta_b);
 
         // Compute $\cos\,\theta'$ and test against $\cos\,\theta_\roman{e}$
-        float sinTheta_o = SafeSqrt(1 - Sqr(cosTheta_o));
-        float cosTheta_x = cosSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
-        float sinTheta_x = sinSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
-        float cosThetap  = cosSubClamped(sinTheta_x, cosTheta_x, sinTheta_b, cosTheta_b);
-        if (cosThetap <= cosTheta_e)
+        float cosThetap;
+        if (planar) {
+            cosThetap = BoundAsThin(p - pc, axis, bounds, allb, isDoubleSided());
+        } else {
+            float cosTheta_w = dot(axis, wi);
+            if (meta.doubleSided)
+                cosTheta_w = fabsf(cosTheta_w);
+            float sinTheta_w = SafeSqrt(1 - Sqr(cosTheta_w));
+            float sinTheta_o = SafeSqrt(1 - Sqr(cosTheta_o));
+            float cosTheta_x = cosSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
+            float sinTheta_x = sinSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
+            cosThetap = cosSubClamped(sinTheta_x, cosTheta_x, sinTheta_b, cosTheta_b);
+        }
+        if (cosThetap < (cosTheta_e == 1.0f ? 1.0f - lastCosineStep : cosTheta_e))
             return 0;
 
         float cosTerm = cosThetap;
-        if(cosTheta_e > 0) {
+        if (cosTheta_e == 1.0f) {
+            cosTerm = 1.0f;
+        } else if (cosTheta_e > 0) {
             cosTerm = smoothstep(cosTheta_e, 1.0f, cosThetap);
-            // if (isThin && cosTheta_w<0) // area light back
-            //     cosTerm = 0.f;
         }
-        float importance = phi * cosTerm / d2;
-
-        if (n[0]!=0 && n[1]!=0 && n[2]!=0) {
-
+        if (n[0] != 0 || n[1] != 0 || n[2] != 0) {
             float cosTheta_i = AbsDot(wi, n);
             float sinTheta_i = SafeSqrt(1 - Sqr(cosTheta_i));
             float cosThetap_i = cosSubClamped(sinTheta_i, cosTheta_i, sinTheta_b, cosTheta_b);
-            importance *= cosThetap_i;
+            cosTerm *= cosThetap_i;
         }
 
-        importance = fmaxf(importance, 0);
-        return importance;
+        // Use the point-light falloff for selection only. It stays finite at d2 == 0.
+        return phi * fmaxf(cosTerm, 0.0f) * PointIntensity(d2, sqrtf(d2), 1.0f);
     }
     
-    inline float Weight(const Vector3f& p, const Vector3f& n, const Bounds3f &allb, float t=0) const {
-        if (t <= 0)
-            return Importance(p, n, allb);
-        else
-            return ImportanceVolume(p, n, allb, t);
-    }
-
   private:
     // CompactLightBounds Private Methods
     static unsigned int QuantizeCos(float c) {
@@ -285,19 +352,24 @@ struct CompactLightBounds {
     struct {
         unsigned int qCosTheta_o:15;
         unsigned int qCosTheta_e:15;
-        bool doubleSided:1;
-        bool isLeaf:1;
+        unsigned int doubleSided:1;
+        unsigned int isLeaf:1;
     } meta;
     uint16_t qb[2][3];
 };
+
+static_assert(sizeof(CompactLightBounds) == 24, "Host/device light-bound layout differs");
 
 // LightBVHNode Definition
 struct alignas(32) LightTreeNode {
 
     LightTreeNode() = default;
 
-    static LightTreeNode MakeLeaf(unsigned int lightIndex, const CompactLightBounds &cb) {
-        return LightTreeNode{cb, {lightIndex, 1}};
+    static LightTreeNode MakeLeaf(unsigned int lightIndex, const CompactLightBounds &cb, const GenericLight& light) {
+        const bool planar =
+            (light.type == zeno::LightType::Diffuse || light.type == zeno::LightType::Direction) &&
+            (light.shape == zeno::LightShape::Plane || light.shape == zeno::LightShape::Ellipse);
+        return LightTreeNode{cb, {lightIndex, planar}};
     }
 
     static LightTreeNode MakeInterior(unsigned int child1Index,
@@ -308,14 +380,21 @@ struct alignas(32) LightTreeNode {
     CompactLightBounds lightBounds;
     struct {
         unsigned int childOrLightIndex : 31;
-        unsigned int isLeaf : 1;
+        unsigned int planar : 1; // Diffuse or directional rectangle or ellipse.
     } meta;
+    // Distance to the parent in nodes; zero marks the root. Fits the 32-byte node.
+    uint32_t parentOffset = 0;
+
+    inline float Weight(const Vector3f& p, const Vector3f& n, const Bounds3f &allb, float t=0) const {
+        const float importance = t <= 0 ? lightBounds.Importance(p, n, allb, meta.planar)
+                                        : lightBounds.ImportanceVolume(p, n, allb, t);
+        // A large finite light can overflow the heuristic; keep branch weights
+        // finite. Nonpositive or NaN estimates do not define a sampling interval.
+        return importance > 0 ? fminf(importance, FLT_MAX) : 0.0f;
+    }
 };
 
-struct SelectedLight {
-    uint32_t lightIdx;
-    float prob = 0.0f;
-};
+static_assert(sizeof(LightTreeNode) == 32, "Light-tree node storage changed");
 
 // BVHLightSampler Definition
 struct LightTreeSampler {
@@ -325,21 +404,28 @@ struct LightTreeSampler {
 
     LightTreeSampler(std::vector<GenericLight> &lights);
 
-    inline void upload(CUdeviceptr &lightBitTrailsPtr, CUdeviceptr &lightTreeNodesPtr) 
+    bool empty() const { return nodes.empty(); }
+
+    inline void upload(CUdeviceptr &lightLeafIndicesPtr, CUdeviceptr &lightTreeNodesPtr)
     {
         {
-            size_t byte_length = sizeof( lightBitTrails[0] ) * lightBitTrails.size();
-
-            CUDA_CHECK( cudaMallocAsync(reinterpret_cast<void**>( &lightBitTrailsPtr ), byte_length, 0) );
-            CUDA_CHECK( cudaMemcpy(reinterpret_cast<void*>( lightBitTrailsPtr ),
-                                   lightBitTrails.data(), byte_length, cudaMemcpyHostToDevice) );
+            size_t byte_length = sizeof( lightLeafIndices[0] ) * lightLeafIndices.size();
+            lightLeafIndicesPtr = 0;
+            if (byte_length) {
+                CUDA_CHECK( cudaMallocAsync(reinterpret_cast<void**>( &lightLeafIndicesPtr ), byte_length, 0) );
+                CUDA_CHECK( cudaMemcpy(reinterpret_cast<void*>( lightLeafIndicesPtr ),
+                                       lightLeafIndices.data(), byte_length, cudaMemcpyHostToDevice) );
+            }
         }
         {
             size_t byte_length = sizeof( nodes[0] ) * nodes.size();
 
-            CUDA_CHECK( cudaMallocAsync(reinterpret_cast<void**>( &lightTreeNodesPtr ), byte_length, 0) );
-            CUDA_CHECK( cudaMemcpy(reinterpret_cast<void*>( lightTreeNodesPtr ),
-                                   nodes.data(), byte_length, cudaMemcpyHostToDevice) );
+            lightTreeNodesPtr = 0;
+            if (byte_length) {
+                CUDA_CHECK( cudaMallocAsync(reinterpret_cast<void**>( &lightTreeNodesPtr ), byte_length, 0) );
+                CUDA_CHECK( cudaMemcpy(reinterpret_cast<void*>( lightTreeNodesPtr ),
+                                       nodes.data(), byte_length, cudaMemcpyHostToDevice) );
+            }
         }
     }
 
@@ -347,7 +433,7 @@ struct LightTreeSampler {
 
     inline Bounds3f bounds() { return rootBounds; }
 
-    inline SelectedLight sample(float u, const Vector3f& p, const Vector3f& n, float t=0) 
+    inline SelectedLight sample(float u, const Vector3f& p, const Vector3f& n, float t=0)
     {
         // Traverse light BVH to sample light
         #ifndef __CUDACC_RTC__
@@ -356,51 +442,49 @@ struct LightTreeSampler {
             if (nullptr == nodes) return SelectedLight();
         #endif
 
+        u = LightSelection::unitSample(u);
         int nodeIndex = 0;
         float pmf = 1.0f;
+
+        auto selectLeaf = [&](const LightTreeNode& leaf) {
+            SelectedLight selected{leaf.meta.childOrLightIndex, pmf, u};
+            if (t > 0 && leaf.meta.planar && leaf.lightBounds.isDoubleSided())
+                leaf.lightBounds.ImportanceVolume(p, n, rootBounds, t, &selected);
+            return selected;
+        };
 
         while (true) {
             // Process light BVH node for light sampling
             LightTreeNode& node = nodes[nodeIndex];
-            if (!node.meta.isLeaf) {
+            if (!node.lightBounds.isLeaf()) {
                 // Compute light BVH child node importances
                 const LightTreeNode* children[2] {};
                 children[0] = &nodes[nodeIndex + 1];
                 children[1] = &nodes[node.meta.childOrLightIndex];
                 
-                float ci[3] = { 0.0f,
-                    children[0]->lightBounds.Weight(p, n, rootBounds, t),
-                    children[1]->lightBounds.Weight(p, n, rootBounds, t) };
+                float ci[2] = {
+                    children[0]->Weight(p, n, rootBounds, t),
+                    children[1]->Weight(p, n, rootBounds, t) };
 
-                if (ci[1] <= 0 && ci[2] <= 0)
+                if (ci[0] <= 0 && ci[1] <= 0)
                     return {};
 
                 // Randomly sample light BVH child node
-                float nodePMF;
-
-                int child = [&u, &ci, &nodePMF]() {
-                    
-                    auto sum = ci[1] + ci[2];
-                    auto up = u * sum;
-
-                    int pick_idx = up<ci[1] ? 1:2;
-
-                    nodePMF = ci[pick_idx] / sum;
-                    u = (up - ci[pick_idx-1]) / ci[pick_idx];
-
-                    return pick_idx - 1;
-                }();
+                const float p0 = childProbability(ci[0], ci[1]);
+                const int child = (ci[1] <= 0 || u < p0) ? 0 : 1;
+                const float nodePMF = child == 0 ? p0 : 1 - p0;
+                if (!(nodePMF > 0)) return {};
+                u = LightSelection::unitSample((u - (child == 0 ? 0 : p0)) / nodePMF);
 
                 pmf *= nodePMF;
-                const auto& meta = children[child]->meta;
-                if (meta.isLeaf) return { meta.childOrLightIndex, pmf};
+                if (children[child]->lightBounds.isLeaf()) return selectLeaf(*children[child]);
 
                 nodeIndex = (child == 0) ? (nodeIndex + 1) : node.meta.childOrLightIndex;
 
             } else {
                 // Confirm light has nonzero importance before returning light sample
-                if (nodeIndex >= 0 && node.lightBounds.Weight(p, n, rootBounds, t) > 0) {
-                    return SelectedLight{ node.meta.childOrLightIndex, pmf};
+                if (nodeIndex >= 0 && node.Weight(p, n, rootBounds, t) > 0) {
+                    return selectLeaf(node);
                 }
                 
                 return {};
@@ -410,6 +494,7 @@ struct LightTreeSampler {
         return {};
     }
 
+#if 0
     float PMF(const Vector3f &p, const Vector3f &n, const uint32_t lightIdx) const {
         
         // Initialize local variables for BVH traversal for PMF computation
@@ -421,7 +506,7 @@ struct LightTreeSampler {
         // Compute light's PMF by walking down tree nodes to the light
         while (true) {
             const LightTreeNode *node = &nodes[nodeIndex];
-            if (node->meta.isLeaf) {
+            if (node->lightBounds.isLeaf()) {
                 DCHECK(lightIdx == node->meta.childOrLightIndex);
                 return pmf;
             }
@@ -439,14 +524,76 @@ struct LightTreeSampler {
             bitTrail >>= 1;
         }
     }
+#else
+    float PMF(const Vector3f &p, const Vector3f &n, const uint32_t lightIdx, float t=0) const {
+#ifndef __CUDACC_RTC__
+        if (nodes.empty()) return 0;
+#else
+        if (nodes == nullptr || lightLeafIndices == nullptr) return 0;
+#endif
+        if (lightIdx >= lightCount) return 0;
+        const uint32_t leafIndex = lightLeafIndices[lightIdx];
+        if (leafIndex == UINT_MAX) return 0;
+        if (leafIndex == 0)
+            return nodes[0].Weight(p, n, rootBounds, t) > 0 ? 1.0f : 0.0f;
+
+        // Check the final branch first for early rejection; multiply it last
+        // to retain the forward sampler's accumulation order.
+        const uint32_t lastParentIndex = leafIndex - nodes[leafIndex].parentOffset;
+        const uint32_t lastRightIndex = nodes[lastParentIndex].meta.childOrLightIndex;
+        const float a = nodes[lastParentIndex + 1].Weight(p, n, rootBounds, t);
+        const float b = nodes[lastRightIndex].Weight(p, n, rootBounds, t);
+        if (!(a > 0 || b > 0)) return 0;
+        const float lastP0 = childProbability(a, b);
+        const float lastPMF = leafIndex == lastParentIndex + 1 ? lastP0 : 1 - lastP0;
+        if (!(lastPMF > 0)) return 0;
+
+        uint32_t nodeIndex = 0;
+        float pmf = 1.0f;
+        // Preorder storage puts the left subtree in [nodeIndex+1, rightIndex).
+        // Descend to the known parent, without a depth-limited bit trail.
+        while (nodeIndex != lastParentIndex) {
+            const uint32_t rightIndex = nodes[nodeIndex].meta.childOrLightIndex;
+            const float a = nodes[nodeIndex + 1].Weight(p, n, rootBounds, t);
+            const float b = nodes[rightIndex].Weight(p, n, rootBounds, t);
+            if (!(a > 0 || b > 0)) return 0;
+            const float p0 = childProbability(a, b);
+            const bool left = lastParentIndex < rightIndex;
+            const float nodePMF = left ? p0 : 1 - p0;
+            if (!(nodePMF > 0)) return 0;
+            pmf *= nodePMF;
+            nodeIndex = left ? nodeIndex + 1 : rightIndex;
+        }
+        return pmf * lastPMF;
+    }
+#endif
 
   private:
 
 #ifndef __CUDACC_RTC__
 
-    std::pair<int, LightBounds> buildTree(std::vector<std::pair<int, LightBounds>> &bvhLights,
-                                          int start, int end, uint32_t bitTrail, int depth);
+    std::pair<int, LightBounds> buildTree(const GenericLight* lights, std::vector<std::pair<int, LightBounds>> &bvhLights,
+                                          int start, int end, int nodeIndex, uint32_t parentIndex);
 #endif
+
+    static float childProbability(float a, float b) {
+        // Ordinary weights need one division. Beyond 2^126, CUDA fast
+        // division no longer handles finite denominators reliably.
+        const float sum = a + b;
+        if (sum > 0 && sum <= 0x1p126f)
+            return a < sum ? fminf(a / sum, 1.0f) : 1.0f;
+        // Scaling preserves the ratio without overflowing a+b.
+        const float scale = fmaxf(a, b);
+        if (!(scale > 0)) return 0;
+#ifdef __CUDACC_RTC__
+        // Fast-math reciprocal division can flush 1/scale to zero for HDR
+        // weights near FLT_MAX, even when a/scale should be one.
+        a = __fdiv_rn(a, scale); b = __fdiv_rn(b, scale);
+#else
+        a /= scale; b /= scale;
+#endif
+        return a / (a + b);
+    }
 
     float EvaluateCost(const LightBounds &b, const Bounds3f &bounds, int dim) const {
         // Evaluate direction bounds measure for _LightBounds_
@@ -466,13 +613,14 @@ struct LightTreeSampler {
 
 // BVHLightSampler Private Members
 #ifndef __CUDACC_RTC__    
-    std::vector<uint32_t> lightBitTrails{};
+    std::vector<uint32_t> lightLeafIndices{};
     std::vector<LightTreeNode>     nodes{};
 #else 
-    uint32_t *lightBitTrails;
+    uint32_t *lightLeafIndices;
     LightTreeNode     *nodes; 
 #endif
     Bounds3f rootBounds;
+    uint32_t lightCount = 0;
 };
 
 } // namespace
