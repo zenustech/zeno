@@ -9,6 +9,8 @@ struct IceSample {
     float2 point;
     float snowDepth; // Optical depth in metres, including the grounded fringe.
     float stress;    // Fresh, air-filled fractures at an interaction front.
+    bool enclosed;   // A closed shard has its own exit, separate from the water.
+    bool brash;      // Slush from broken chips too small for the plate mesh.
 };
 struct IceScalar { float value,dx,dz; };
 // Compact radial kernels on a triangular lattice. Differentiate the same
@@ -92,10 +94,26 @@ __device__ __forceinline__ IceScalar icePlate(const IcePlate& p,float x,float z)
     return {d.value,p.c*d.dx-p.s*d.dz,p.s*d.dx+p.c*d.dz};
 }
 
+// The same half planes bound the intact sheet and clip its loose cells.
+// Their two closest faces meet on the continuation of a radial fissure.
+__device__ __forceinline__ IceScalar iceRim(const IceBreak& b,float x,float z,float* gap=nullptr) {
+    IceScalar rim{-1.e30f};
+    float next=rim.value;
+    #pragma unroll
+    for(unsigned i=0;i<ImpactFacets;++i) {
+        const auto n=b.facets[i];
+        const float h=x*n.x+z*n.z;
+        next=fmaxf(next,fminf(h,rim.value));
+        if(h>rim.value)rim={h,n.x,n.z};
+    }
+    if(gap)*gap=rim.value-next;
+    return rim;
+}
+
 // Keep openings and plate silhouettes in the same implicit field as the
 // freeze front. Gradients include the feathered transition to moving water.
 __device__ __forceinline__ float breakIce(const Surface& s,float x,float z,bool optical,
-                                         float& t,float& tx,float& tz,IceScalar& grade) {
+                                         float& t,float& tx,float& tz,IceScalar& grade,float& brash) {
     float stress=0.f;
     IceScalar tilt{},support{};
     #pragma unroll 1
@@ -107,10 +125,16 @@ __device__ __forceinline__ float breakIce(const Surface& s,float x,float z,bool 
         const bool impact=w.impulseDuration>0.f;
         const float axis=X*w.fx+Z*w.fz;
         const float bow=fmaxf(.5f*w.hullLength,w.width)-.81f*R;
-        float age,life=b.life,rx,rz;
+        float age,life=b.life,rx,rz,projectionSlope=0.f;
         if(impact) {
             age=w.phase;
-            const float f=__saturatef((X*b.dx+Z*b.dz)/fmaxf(.000001f,b.dx*b.dx+b.dz*b.dz));
+            // Round the two ends of the swept path. For an angular rim
+            // the gradient need not be perpendicular to the path there.
+            const float d=fmaxf(.000001f,b.dx*b.dx+b.dz*b.dz);
+            const float u=(X*b.dx+Z*b.dz)/d;
+            const float a=__saturatef(.5f+6.25f*fminf(u,1.f-u));
+            projectionSlope=a/d;
+            const float f=a==1.f?u:(u<.5f?.08f*a*a:1.f-.08f*a*a);
             rx=X-f*b.dx;rz=Z-f*b.dz;
         } else {
             if(axis>bow+R*2.f || axis< -w.length-2.f*R)continue;
@@ -121,25 +145,33 @@ __device__ __forceinline__ float breakIce(const Surface& s,float x,float z,bool 
         }
         if(rx*rx+rz*rz>4.f*R*R || life<=0.f)continue;
         const float dist=sqrtf(rx*rx+rz*rz+.0000001f);
+        IceScalar rim{dist,rx/dist,rz/dist};
+        if(impact) {
+            rim=iceRim(b,rx,rz);
+            // Differentiate through the projection onto the current path.
+            const float g=(rim.dx*b.dx+rim.dz*b.dz)*projectionSlope;
+            rim.dx-=g*b.dx;rim.dz-=g*b.dz;
+        }
         float2 grad;
-        const float noise=iceNoise(3.1f*x/R,3.1f*z/R,&grad);
-        const float r=dist+.078f*R*noise;
+        const float freq=impact?7.3f:3.1f,amplitude=impact?.029f:.078f;
+        const float noise=iceNoise(freq*x/R,freq*z/R,&grad);
+        const float r=rim.value+amplitude*R*noise;
         if(optical && impact) {
-            // Radial fissures race ahead of the slower mechanical failure.
-            // Integer sector counts keep the angle wrap continuous.
+            // Fissures propagate ahead of the opening, then branch.
             const float len=sqrtf(X*X+Z*Z);
             const float reach=fminf(1.8f,w.iceLoad*1.86f)*R;
             if(len<reach) {
-                const float theta=atan2f(Z,X);
-                const float split=iceNoise(9.f*x/R,9.f*z/R);
-                const float fault=theta*5.f+.7f*sinf(3.f*theta)+.34f*noise+.075f*split;
-                const float ray=fabsf(sinf(fault))*len/5.f;
-                const float fork=fabsf(sinf(fault+.93f*noise+.35f))*len/5.f;
-                const float lenMax=reach*(.86f+.17f*sinf(4.f*theta+.6f)+.11f*noise);
+                const float split=iceNoise(2.4f*x/R,2.4f*z/R);
+                const float bend=.052f*split+.012f*noise;
+                float ray;
+                iceRim(b,X-bend*Z,Z+bend*X,&ray);
+                const float grain=iceNoise(X/R+.34f,Z/R-.72f);
+                const float fork=fabsf(ray-(.086f*grain+.05f*split)*len);
+                const float lenMax=reach*(.79f+.30f*grain+.15f*split+.075f*noise);
                 const float front=wakeRamp((fminf(age*11.f*R,lenMax)-len)/(.21f*R));
-                const float width=.006f*R+.002f;
+                const float width=(.0036f*R+.0016f)*(1.f+.48f*split);
                 const float line=1.f-wakeRamp(ray/width);
-                const float branch=(1.f-wakeRamp(fork/width))*(1.f-wakeRamp(ray/(.13f*R)));
+                const float branch=(1.f-wakeRamp(fork/width))*wakeRamp(3.f*grain);
                 stress=fmaxf(stress,life*front*(line+.47f*branch));
             }
         }
@@ -148,6 +180,16 @@ __device__ __forceinline__ float breakIce(const Surface& s,float x,float z,bool 
         const float radius=R*spread*life;
         const float width=fminf(.36f,fmaxf(.04f,.106f*R));
         if(r>=radius+width || radius<=0.f)continue;
+        if(optical && s.ice.slush>0.f && r<radius) {
+            // Leave the strike and propeller path relatively clear. Fines
+            // collect on the shoulders, and travel with a river impact.
+            const float u=impact?x-.77f*b.dx:x;
+            const float v=impact?z-.77f*b.dz:z;
+            const float clump=iceNoise(3.9f*u/R,3.9f*v/R);
+            const float band=wakeRamp(1.9f*r/R+.41f*clump-.36f);
+            const float edge=wakeRamp((radius-r)/width);
+            brash=fmaxf(brash,s.ice.slush*life*edge*band*(.72f+.28f*clump));
+        }
         const float inv=.23f/width;
         float dr=0.f;
         if(!impact && axis<bow && axis> -w.length && s.ice.refreeze>0.f) {
@@ -157,17 +199,18 @@ __device__ __forceinline__ float breakIce(const Surface& s,float x,float z,bool 
         const float q=__saturatef(radius/width);
         const float open=q*q*(3.f-2.f*q),dw=dr*6.f*q*(1.f-q)/width;
         const float edge=(r-radius)*inv;
-        const float nx=rx/dist+.2418f*grad.x-dr*w.fx,nz=rz/dist+.2418f*grad.y-dr*w.fz;
+        const float nx=rim.dx+freq*amplitude*grad.x-dr*w.fx,nz=rim.dz+freq*amplitude*grad.y-dr*w.fz;
         IceScalar cut{edge*open+.23f*(1.f-open),nx*inv*open+(edge-.23f)*dw*w.fx,
                      nz*inv*open+(edge-.23f)*dw*w.fz};
         IceScalar plane{},total{};
         const float along=x*w.fx+z*w.fz;
         const int row=int(floorf(along/b.rowLength)-b.firstRow);
         const int first=impact?0:max(0,2*(row-1));
-        const int end=impact?int(ImpactPlates):min(int(2*IceRows),2*(row+2));
+        const int end=impact?int(PlateCount):min(int(PlateCount),2*(row+2));
         #pragma unroll 1
-        for(int i=first;i<end;++i) {
+        for(int i=first;!s.ice.detached && i<end;++i) {
             const auto& p=b.plates[i];
+            if(!p.radius)continue;
             const float a=X-p.x,c=Z-p.z;
             const float bound=1.3f*(p.radius+width);
             if(a*a+c*c>bound*bound)continue;
@@ -212,13 +255,35 @@ __device__ __forceinline__ float breakIce(const Surface& s,float x,float z,bool 
     return stress*(1.f-__saturatef(support.value));
 }
 
+// In the drifting frame, the bisector of adjacent nuclei is a lead.
+// Derivatives are returned in metres, shared by displacement and shading.
+__device__ inline IceScalar iceLead(const IceField& field,float x,float z) {
+    const float scale=1.f/field.patchSize;
+    const float a=x*scale,b=z*scale;
+    const int ix=int(floorf(a)),iz=int(floorf(b));
+    float m=100.f,n=100.f;
+    float2 first{},second{};
+    #pragma unroll 1
+    for(int i=0;i<9;++i) {
+        const int u=ix+i%3-1,v=iz+i/3-1;
+        const unsigned h=foamHash(unsigned(u)+field.seed,unsigned(v));
+        const float2 p=make_float2(a-u-.14f-.72f*float(h&65535u)/65535.f,
+                                   b-v-.14f-.72f*float(h>>16)/65535.f);
+        const float d=p.x*p.x+p.y*p.y;
+        if(d<m) {n=m;second=first;m=d;first=p;}
+        else if(d<n) {n=d;second=p;}
+    }
+    // The difference of squared distances stays continuous even at
+    // junctions where the second nearest neighbour changes.
+    return {.5f*(n-m),(second.x-first.x)*scale,(second.y-first.y)*scale};
+}
 // Smooth the mechanical transition over a wider band than the visible edge.
 // The grade is the river's authored rest height, never the animated swash.
 __device__ __forceinline__ float freezeWater(const Surface& s,float x,float z,Sample& wave,
         Horizontal* d,float* foam,SlopeFilter* guide,float* bubbles,IceSample* optical) {
     const auto& ice=s.ice;
     if(ice.amount<=0.f)return 1.f;
-    const float X=x-s.center[0],Z=z-s.center[2];
+    float X=x-s.center[0],Z=z-s.center[2];
     IceScalar amount{ice.amount},bias{},grade{},bed{4.f};
     if(ice.mask) {
         const float sx=(ice.width-1)/s.size[0],sz=(ice.height-1)/s.size[1];
@@ -253,6 +318,7 @@ __device__ __forceinline__ float freezeWater(const Surface& s,float x,float z,Sa
         bias={w*r*r-.06f*ice.shore,8.f*w*du/s.size[0],8.f*w*dv/s.size[1]};
     }
     // Rotated octaves break up the front without following the FFT phase.
+    X-=ice.drift.x;Z-=ice.drift.y;
     const unsigned hash=foamHash(ice.seed,97);
     const float scale=.47f/ice.patchSize;
     const float u=X*scale+float(hash&65535)*.00037f,v=Z*scale+float(hash>>16)*.00037f;
@@ -266,11 +332,51 @@ __device__ __forceinline__ float freezeWater(const Surface& s,float x,float z,Sa
     const float active=raw==onset?1.f:0.f;
     float tx=amount.dx+active*(bias.dx-scale*(.26f*(.8f*g.x+.6f*g.y)+.092f*(2.7f*h.x-1.3f*h.y)));
     float tz=amount.dz+active*(bias.dz-scale*(.26f*(.8f*g.y-.6f*g.x)+.092f*(1.3f*h.x+2.7f*h.y)));
-    float stress=0.f;
+    float stress=0.f,brash=0.f;
+    IceScalar ridge{};
+    if(ice.pack) {
+        const auto line=iceLead(ice,X,Z);
+        // Let the colder bands fuse across cell boundaries and open up
+        // broad, irregular channels between groups of floes. Keep the
+        // gradient of the same field for the geometric wave normal.
+        float2 chips,shards;
+        const float chipped=iceNoise(8.f*u-4.f*v,8.f*v+4.f*u,&chips);
+        const float jagged=iceNoise(37.f*u+19.f*v,37.f*v-19.f*u,&shards);
+        const float r=line.value+.008f-.20f*(1.f-amount.value)-.105f*broad+.064f*fine+
+                      .025f*chipped+.007f*jagged;
+        const float rx=line.dx+.20f*amount.dx+scale*(-.105f*(.8f*g.x+.6f*g.y)+.064f*(2.7f*h.x-1.3f*h.y)
+            +.025f*(8.f*chips.x+4.f*chips.y)+.007f*(37.f*shards.x-19.f*shards.y));
+        const float rz=line.dz+.20f*amount.dz+scale*(-.105f*(.8f*g.y-.6f*g.x)+.064f*(1.3f*h.x+2.7f*h.y)
+            +.025f*(8.f*chips.y-4.f*chips.x)+.007f*(37.f*shards.y+19.f*shards.x));
+        const auto cover=iceUnion({-t,-tx,-tz},{-6.f*r,-6.f*rx,-6.f*rz},.06f);
+        t=-cover.value;tx=-cover.dx;tz=-cover.dz;
+        if(t<=-.17f)return 1.f;
+        // Ridges on the solid side of compressed margins. Round both
+        // shoulders so the displacement and its normal vanish together.
+        if(r>0.f && r<.128f && ice.ridgeHeight>0.f) {
+            float2 d;
+            const float rubble=iceNoise(27.f*u,27.f*v,&d);
+            const float compression=__saturatef(.21f+.73f*fine+.46f*chipped);
+            const float strength=compression*compression*(3.f-2.f*compression);
+            const float fragment=.64f+.36f*rubble;
+            const float base=strength*fragment;
+            const float ds=6.f*compression*(1.f-compression)*fragment;
+            const float l=r/.128f,w=4.f*l*(1.f-l);
+            const float f=ice.ridgeHeight*w*w;
+            const float k=ice.ridgeHeight*8.f*w*(1.f-2.f*l)*base/.128f;
+            ridge={f*base,k*rx+f*scale*(ds*(.73f*(2.7f*h.x-1.3f*h.y)+.46f*(8.f*chips.x+4.f*chips.y))+.36f*27.f*strength*d.x),
+                k*rz+f*scale*(ds*(.73f*(1.3f*h.x+2.7f*h.y)+.46f*(8.f*chips.y-4.f*chips.x))+.36f*27.f*strength*d.y)};
+        }
+    }
 #ifndef ZENO_WATER_NO_WAKE
     if(ice.breaks) {
-        stress=breakIce(s,x,z,optical!=nullptr,t,tx,tz,grade);
-        if(t<=-.17f)return 1.f;
+        stress=breakIce(s,x,z,optical!=nullptr,t,tx,tz,grade,brash);
+        if(t<=-.17f) {
+            // Meet the sheet's own slushy rim at zero coverage.
+            brash*=wakeRamp((-t-.17f)/.065f);
+            if(optical && brash>0.f)*optical={0.f,brash,0.f,0.f,0.f,make_float2(X,Z),0.f,0.f,false,true};
+            return 1.f;
+        }
     }
 #endif
     const float liquid=__saturatef((.045f-t)/.215f);
@@ -296,6 +402,14 @@ __device__ __forceinline__ float freezeWater(const Surface& s,float x,float z,Sa
     const float slope=change*(wave.height-grade.value)+.095f*rate;
     float dx=slope*tx+(1.f-gain)*grade.dx+bank.x,dz=slope*tz+(1.f-gain)*grade.dz+bank.y;
     float snow=0.f;
+    if(ridge.value>0.f) {
+        const float q=__saturatef(thickness/.07f),support=q*q*(3.f-2.f*q);
+        const float grad=6.f*q*(1.f-q)*ridge.value/.07f;
+        rise+=support*ridge.value;
+        dx+=support*ridge.dx+grad*(rate*tx+bank.x/.095f);
+        dz+=support*ridge.dz+grad*(rate*tz+bank.y/.095f);
+        stress+=support*ridge.value/ice.ridgeHeight;
+    }
     if(ice.snowCover>0.f && t>.045f && (thickness>0.f || (optical && bed.value>-.04f))) {
         // A stationary sheet supports powder. Fade its load as the sheet
         // thins at the bank or the freeze front retreats into slush.

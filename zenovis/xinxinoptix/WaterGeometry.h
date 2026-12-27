@@ -58,7 +58,9 @@ __forceinline__ __device__ void iceMaterial(MatOutput& m,const IceSample& ice,co
         // material's original diffuse contribution stays intact.
         const float diffuse=(1.f-m.specTrans)*(1.f-layer.powder);
         const float added=m.specTrans*(layer.scatter-layer.powder);
-        const vec3 white=vec3(.42f,.51f,.59f)+layer.scatter*vec3(.37f,.33f,.28f);
+        const float depth=1.f-expf(-2.1f*layer.absorption);
+        const vec3 white=vec3(.34f,.395f,.41f)+layer.scatter*vec3(.47f,.45f,.445f)
+                        -depth*(1.f-layer.scatter)*vec3(.19f,.064f,.035f);
         const vec3 snow=vec3(.65f,.72f,.82f)*(1.f+.18f*(layer.roughness-.805f));
         if(added+layer.powder>0.f)
             m.basecolor=(diffuse*vec3(m.basecolor)+added*white+layer.powder*snow)/(diffuse+added+layer.powder);
@@ -73,7 +75,9 @@ __forceinline__ __device__ void iceMaterial(MatOutput& m,const IceSample& ice,co
     }
     m.roughness+=(layer.roughness-m.roughness)*cover;
     m.specTrans*=1.f-layer.scatter;
-    const vec3 transmission=vec3(m.transColor);
+    // The water beneath a detached fragment applies its own tint. Avoid
+    // filtering the beam through the water colour at both ice interfaces.
+    const vec3 transmission=ice.enclosed?vec3(1.f):vec3(m.transColor);
     const float film=layer.clearMargin;
     const vec3 tint=transmission+(vec3(1.f)-transmission)*film;
     m.transColor=tint*vec3(expf(-.53f*layer.absorption),expf(-.17f*layer.absorption),expf(-.085f*layer.absorption));
@@ -214,8 +218,9 @@ __device__ inline float3 sheetNormal(const zeno_water_device::Surface& s,float2 
         const bool packet=st.y>FallTubePatches;
         const float t=packet?packetAge(f,id,st.y,f.time):st.y*fallTubeTime(f,id)/FallTubePatches;
         const float3 side=make_float3(-p.w,0.f,p.z);
+        const bool frozen=fallFrozen(f,fallLaunch(f,id),0.f)>.5f;
         const float vy=9.81f*(t+fallReleaseTime(f,id));
-        const float3 face=normalize(make_float3(p.z*vy,fallJetSpeed(f,id),p.w*vy));
+        const float3 face=frozen?make_float3(p.z,0.f,p.w):normalize(make_float3(p.z*vy,fallJetSpeed(f,id),p.w*vy));
         const float3 n=side*ring.x-face*ring.y;
         if(tangent)*tangent=-side*ring.y-face*ring.x;
         if(foam) {
@@ -231,6 +236,7 @@ __device__ inline float3 sheetNormal(const zeno_water_device::Surface& s,float2 
     const float3 face=normalize(make_float3(p.z*vy,f.speed,p.w*vy));
     const float3 side=make_float3(-p.w,0.f,p.z);
     const float3 along=cross(face,side);
+    const float frozen=fallFrozen(f,st.x,age);
     const float a=section.u*f.length/f.scale,b=(age-f.time)*f.speed/f.scale;
     const float rib=fallNoise(.145f*a,.09f*b);
     const float curl=fallNoise(.57f*a+rib*.37f,.32f*b);
@@ -272,13 +278,35 @@ __device__ inline float3 sheetNormal(const zeno_water_device::Surface& s,float2 
         const float entrained=fallSat(.72f+.32f*filament+.28f*streak-.25f*rib);
         *air=(1.f-*foam)*(1.f-exp2f(-density*1.65f*depth*entrained));
     }
+    if(frozen>0.f) {
+        const float upstream=fminf(0.f,age*f.speed/f.scale);
+        const float grooves=fallNoise(3.1f*a,7.f*r+2.f*upstream)+.48f*fallNoise(11.f*a,14.f*r+5.f*upstream);
+        n=normalize(n*(1.f-frozen)+(normal+.155f*grooves*across)*frozen);
+    }
     n=impactNormal(s,position,n,foam,air);
     if(tangent)*tangent=across-n*dot(across,n);
     return normalize(s.transformed?zeno_water_device::transformNormal(s.geometryToObject,n):n);
 }
 
+#ifdef ZENO_WATER_ICE
+__device__ inline const zeno_water_device::Patch* detachedPatch(const zeno_water_device::Surface& s) {
+    if(!s.ice.detached)return nullptr;
+    auto id=optixGetClusterId();const auto* o=object(id);
+    const auto& p=o->patches[id];
+    return p.coarseEdges==zeno_water_device::PlatePatch?&p:nullptr;
+}
+__device__ inline float3 plateNormal(const float3* v) {
+    return normalize(cross(v[1]-v[0],v[2]-v[0]));
+}
+#endif
 __forceinline__ __device__ float3 normal(float3 position,const float4* worldToObject=nullptr,int vertex=-1) {
     const auto* s=surface();if(!s)return make_float3(0,1,0);
+#ifdef ZENO_WATER_ICE
+    if(detachedPatch(*s)) {
+        float3 vertices[3];optixGetTriangleVertexData(vertices);
+        return plateNormal(vertices);
+    }
+#endif
     if(s->fall.stations && !s->fall.impact) {
         float2 uv[3];
         return sheetNormal(*s,sheetUV(*s,uv,vertex),position);
@@ -389,10 +417,58 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float3
 }
 __forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float3* variance=nullptr,float footprint=0.f,float2* foamSlope=nullptr,float* crestLight=nullptr,IceSample* ice=nullptr) {
     const auto* s=surface();
+#ifdef ZENO_WATER_ICE
+    if(s && s->ice.detached)if(const auto* patch=detachedPatch(*s)) {
+        const auto& w=s->wakes[patch->x].wake;
+        const auto& p=s->ice.breaks[patch->x].plates[patch->y];
+        const auto n=plateNormal(attrs.vertices);
+        attrs.N=normalize(transformNormal(n,attrs.worldToObject));
+        float3 t=make_float3(p.c,p.c*p.dx+p.s*p.dz,p.s);
+        if(s->transformed)t=zeno_water_device::transformVector(s->objectToGeometry,t);
+        t-=n*dot(n,t);
+        if(dot(t,t)<1.e-7f)t=attrs.vertices[1]-attrs.vertices[0];
+        attrs.T=normalize(transformVector(t,attrs.objectToWorld));attrs.B=cross(attrs.T,attrs.N);
+        for(int i=0;i<3;++i) {
+            const auto a=s->transformed?zeno_water_device::transformPoint(s->geometryToObject,attrs.vertices[i]):attrs.vertices[i];
+            const float x=a.x-w.x-p.x,z=a.z-w.z-p.z;
+            uv[i]=make_float2(p.c*x+p.s*z,p.c*z-p.s*x);
+        }
+        if(ice) {
+            const auto b=optixGetTriangleBarycentrics();
+            const auto q=uv[0]*(1.f-b.x-b.y)+uv[1]*b.x+uv[2]*b.y;
+            const auto local=q+make_float2(float(p.seed&65535)*.001f,float(p.seed>>16)*.001f);
+            const unsigned part=optixGetPrimitiveIndex()%8;
+            const bool wall=part>=2;
+            // Split optical thickness between entry and exit interfaces.
+            const float vein=zeno_water_device::iceNoise(9.f*local.x,9.f*local.y);
+            const float frost=__saturatef((wall?.81f:.54f)+.37f*vein);
+            *ice={1.f,0.f,frost,(part==0?.88f:.12f)*p.draft,0.f,local,part==0?p.snow:0.f,
+                  (wall?.82f:.23f)*(.75f+.53f*vein),true};
+        }
+        attrs.proceduralTriangle=true;attrs.triangleUVs=uv;attrs.vertex_idx=make_uint3(0,1,2);
+        return;
+    }
+#endif
     if(s && s->fall.stations && !s->fall.impact) {
         float3 tangent;
         const auto incident=transformVector(optixGetWorldRayDirection(),attrs.worldToObject);
-        const auto n=sheetNormal(*s,sheetUV(*s,uv),attrs.objPos,&tangent,&attrs.waterFoam,&attrs.waterBubbles,incident);
+        const auto st=sheetUV(*s,uv);
+        const auto n=sheetNormal(*s,st,attrs.objPos,&tangent,&attrs.waterFoam,&attrs.waterBubbles,incident);
+#ifdef ZENO_WATER_ICE
+        if(ice && s->fall.freeze>0.f) {
+            using namespace zeno_water_device;
+            const auto& f=s->fall;
+            const bool trail=fallTrailUV(st.x);
+            const float u=trail?fallLaunch(f,fallSource(st.x)):st.x;
+            const float age=trail?0.f:fallAge(f,st.y);
+            const float a=fallFrozen(f,u,age);
+            const float cover=trail?float(a>.5f):a;
+            attrs.waterFoam*=1.f-cover;attrs.waterBubbles*=1.f-cover;
+            const float2 q=make_float2(u*f.length,trail?st.y*f.scale:age*f.speed+4.905f*fmaxf(0.f,age)*fmaxf(0.f,age));
+            const float frost=.57f+.32f*fallNoise(4.f*q.x,.65f*q.y);
+            *ice={cover,0.f,frost,f.iceDepth*cover,0.f,q,0.f,0.f};
+        }
+#endif
         attrs.N=normalize(transformNormal(n,attrs.worldToObject));
         if(s->transformed)tangent=zeno_water_device::transformVector(s->objectToGeometry,tangent);
         attrs.T=normalize(transformVector(tangent,attrs.objectToWorld));
@@ -466,6 +542,13 @@ __device__ inline void motionHit(SurfaceMotionHit& hit,float3 point,unsigned tra
     const auto& s=o->surfaces[hit.face];
     const auto local=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,point):point;
     hit.object=SurfaceMotionWater|slot;hit.point=point;hit.transform=transform;hit.instance=0;
+#ifdef ZENO_WATER_ICE
+    if(const auto* p=detachedPatch(s)) {
+        hit.face|=zeno_water_device::PlateMotion;
+        hit.uv=make_float2(float(p->x),float(p->y));
+        return;
+    }
+#endif
     if(horizontal(s) || (s.fall.stations && !s.fall.impact)) {
         const auto b=optixGetTriangleBarycentrics();
         hit.uv=uv[0]*(1.f-b.x-b.y)+uv[1]*b.x+uv[2]*b.y-make_float2(.5f);

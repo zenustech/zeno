@@ -13,6 +13,7 @@ struct TessellationInput {
     WakeRegion wakes[zeno_water_device::MaxWakes+3]; // Rain, surf and persistent wake regions.
     float3 variance[zeno_water_device::MaxCascades]; // height, slope, curvature
     unsigned int ellipse,capacity,offset,hashOffset,hashSize;
+    unsigned plates;
     float objectToWorld[12];
     unsigned int transformed;
     const float* instanceTransforms;
@@ -413,7 +414,7 @@ __device__ void selectSurface(Group group,unsigned surface,const TessellationInp
     float pixels=s.edgePixels;
     const bool planet=s.planetRadius>0.f;
     const unsigned trails=zeno_water_device::fallTrailCount(s.fall,s.capacity)*zeno_water_device::FallTrailPatches;
-    const unsigned budget=s.capacity-trails;
+    const unsigned budget=s.capacity-trails-s.plates;
     const unsigned depthLimit=planet?zeno_water_device::PlanetMaxDepth:s.oceanFadeEnd>0.f?OceanMaxDepth:MaxDepth;
     for(unsigned retry=0;retry<64;++retry,pixels*=1.5f) {
         if(retry)group.sync();
@@ -483,7 +484,11 @@ __device__ void selectSurface(Group group,unsigned surface,const TessellationInp
             const unsigned row=i%per;
             a[count+i]={2+2*(i/per),row<tube?row:tube+1+2*(row-tube),0,0,surface};
         }
-        if(!rank)statistics[surface]={count+trails,state.minDepth,state.maxDepth,retry!=0,pixels};
+        for(unsigned i=rank;i<s.plates;i+=stride) {
+            constexpr unsigned per=2*zeno_water_device::IceRows;
+            a[count+trails+i]={i/per,i%per,0,zeno_water_device::PlatePatch,surface};
+        }
+        if(!rank)statistics[surface]={count+trails+s.plates,state.minDepth,state.maxDepth,retry!=0,pixels};
         return;
     }
     // A lake always fits the final retry using its pre-balanced starting cut.
@@ -511,6 +516,7 @@ __global__ void compare(const TessellationInput* inputs,const TessellationStats*
     // Equal settings guarantee the same trailing grids. Only the main
     // adaptive patches are present in the selector's hash table.
     if(s.fall.stations && !p.depth && p.x>=2)return;
+    if(p.coarseEdges==zeno_water_device::PlatePatch)return;
     const auto* keys=hashKeys+s.hashOffset;const auto* values=hashValues+s.hashOffset;
     const auto k=key(p.x,p.y,p.depth);const auto mask=s.hashSize-1;
     // The extreme-budget fallback can emit a root without a hash table.

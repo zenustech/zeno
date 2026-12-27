@@ -79,7 +79,7 @@ __device__ __forceinline__ IceOptics bareIce(const IceField& field,const IceSamp
     const float X=ice.point.x+float(key&65535u)*.001f;
     const float Z=ice.point.y+float(key>>16)*.001f;
     const float px=fmaxf(pixel,1.1920929e-7f*fmaxf(fabsf(X),fabsf(Z)));
-    const float large=shadow?0.f:iceNoise(1.3f*X+.84f*Z,1.3f*Z-.84f*X);
+    const float large=iceNoise(1.3f*X+.84f*Z,1.3f*Z-.84f*X);
     float2 g{},h{};
     const float small=shadow?0.f:iceNoise(4.3f*X-2.6f*Z,4.3f*Z+2.6f*X,&g);
     const float grain=shadow?0.f:iceNoise(16.f*X+11.f*Z,16.f*Z-11.f*X,&h);
@@ -98,6 +98,12 @@ __device__ __forceinline__ IceOptics bareIce(const IceField& field,const IceSamp
     const float strand=__saturatef(.18f+.68f*frost+.16f*grain*fineFilter);
     const float chips=rim*(1.f-rim)*3.f*strand;
     const float haze=(1.f-field.clarity);
+    // A clear skin can cover cloudy ice. Sample the buried layer along
+    // the refracted ray, independently of the surface polishing below.
+    const float coreX=X+.61f*travel.x,coreZ=Z+.61f*travel.y;
+    const float cloud=iceNoise(.29f*coreX-.126f*coreZ,.11f*coreZ+.09f*coreX);
+    const float cloudy=wakeRamp(.36f+.52f*cloud+.25f*ice.frost+.09f*large);
+    const float wet=wakeRamp(.96f-.91f*ice.frost-.52f*large+.26f*drift);
     float lip=0.f,fracture=0.f,air=0.f;
     if(!shadow && field.cracks>0.f && ice.solid>0.f && locked>0.f && px<.23f) {
         const float rough=.020f*large+.009f*small+.003f*grain;
@@ -121,7 +127,7 @@ __device__ __forceinline__ IceOptics bareIce(const IceField& field,const IceSamp
         lip*=visible;
     }
     if(field.bubbles>0.f && locked>0.f) {
-        const float pockets=wakeRamp((frost+.19f*large-.28f)*2.5f);
+        const float pockets=wakeRamp((.48f*frost+.12f*large+.4f*cloud-.08f)*2.5f);
         const float density=field.bubbles*(.06f+1.44f*pockets*pockets);
         // Two distinct depths make bubble clusters move relative to the
         // fissures as the eye moves. Distant rays see their mean turbidity.
@@ -131,24 +137,44 @@ __device__ __forceinline__ IceOptics bareIce(const IceField& field,const IceSamp
             const float c=iceLenses((X+.39f*travel.x)*18.f,(Z+.39f*travel.y)*18.f,px*18.f,.74f*density);
             const float b=iceLenses((X+.77f*travel.x)*66.f,(Z+.77f*travel.y)*66.f,px*66.f,density);
             air=(.74f*a+.47f*b+.43f*c)*(1.f-wakeRamp(px*34.f));
+            // Repeated freezing over a vent leaves a vertical stack of
+            // air pockets. All levels share a site, with a slight drift.
+            const float sites=.44f*density;
+            const float stack=iceLenses(4.2f*x,4.2f*z,4.2f*px,sites)
+                +.78f*iceLenses(4.2f*coreX+.025f,4.2f*coreZ,4.2f*px,sites)
+                +.53f*iceLenses(4.2f*(X+.93f*travel.x),4.2f*(Z+.93f*travel.y)-.019f,4.2f*px,sites);
+            air+=1.65f*stack*(1.f-wakeRamp(px*34.f));
         }
-        air=locked*(air+path*density*(.36f+.57f*pockets));
+        air=locked*(air+path*density*(.27f+.39f*pockets));
     }
-    const float frostDepth=path*(.06f+16.f*haze*haze+frost*(.38f+10.f*haze));
+    const float frostDepth=path*(.04f+(3.1f+9.5f*cloudy)*haze*haze+
+        frost*(.16f+4.f*haze)*(.44f+.79f*cloudy));
     const float tau=frostDepth+1.34f*fracture+air*1.11f+chips*.42f+.39f*ice.stress;
     const float slush=ice.slush*(.22f+.37f*strand)*(1.f-rim);
     const float scatter=1.f-(1.f-slush)*(1.f-ice.solid*(1.f-expf(-tau)));
-    const float relief=(.0015f+.0031f*frost+.005f*chips+.004f*lip)*locked*ice.solid+.011f*slush;
+    const float relief=((.002f+.008f*frost)*(1.f-.78f*wet)+.005f*chips+.004f*lip)*locked*ice.solid+.011f*slush;
     const float2 slope=make_float2(
         ((.857f*g.x-.518f*g.y)*midFilter+.55f*(.824f*h.x+.567f*h.y)*fineFilter)*relief,
         ((.518f*g.x+.857f*g.y)*midFilter+.55f*(-.567f*h.x+.824f*h.y)*fineFilter)*relief);
-    return {scatter,.035f+locked*(.017f+.135f*frost+.069f*haze)+.12f*lip+.33f*slush,
+    return {scatter,.026f+locked*(.025f+.22f*frost+.066f*haze)*(1.f-.86f*wet)+.12f*lip+.33f*slush,
             path*ice.solid,rim*ice.solid,slope,0.f};
 }
 
 template<bool shadow>
 __device__ __forceinline__ IceOptics iceOptics(const IceField& field,const IceSample& ice,
                                               float3 incident,float pixel) {
+    if(ice.brash) {
+        // Filter the fine white chips to their average coverage before
+        // they fall below a pixel. A thin water film above submerged ice
+        // should only contribute a fraction of the deep water tint.
+        const float x=ice.point.x,z=ice.point.y;
+        const float grain=iceNoise(23.f*x-14.f*z,23.f*z+14.f*x);
+        const float frost=iceNoise(43.f*x+52.f*z,43.f*z-52.f*x);
+        const float clusters=wakeRamp(2.1f*(grain+.42f*frost-.11f));
+        const float chips=clusters+(.31f-clusters)*wakeRamp(51.f*pixel);
+        const float scatter=ice.slush*(.12f+.66f*chips);
+        return {scatter,.076f+.23f*chips,0.f,wakeRamp(ice.slush*2.5f)*.74f,{},0.f};
+    }
     if(ice.snowDepth<=0.f)return bareIce<shadow>(field,ice,incident,pixel);
     // Loose grains break up the thin edge. Keep the subpixel mean when
     // filtering and use the same attenuation for radiance and shadow rays.

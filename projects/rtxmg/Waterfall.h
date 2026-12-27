@@ -13,6 +13,7 @@ struct FallField {
     float turbulence,breakup,aeration,mist,spray,foam;
     float time,flight,travel,scale;
     float inletAngle,inletTurn;
+    float freeze,iceDepth;
     float mapX,mapZ,mapScale;
     float worldToLocal[12];
 };
@@ -104,6 +105,19 @@ __device__ __forceinline__ float fallThicknessRatio(float rib,float curl,float c
 __device__ __forceinline__ float fallBreakup(const FallField& f,float s) {
     return fallRamp((s-.21f)*1.45f)*f.breakup;
 }
+// Spray freezes at the banks first. Evaluate both sides of the folded
+// ribbon at the same physical station, independently of the flow clock.
+__device__ inline float fallFrozen(const FallField& f,float u,float age) {
+    if(f.freeze<=0.f)return 0.f;
+    const float h=fallSat(age/f.flight);
+    const float upstream=fminf(0.f,age*f.speed/f.scale);
+    const float a=u*f.length/f.scale;
+    const float side=1.f-fallRamp(4.8f*fminf(u,1.f-u));
+    const float veins=.22f*fallNoise(.09f*a,1.7f*h+.08f*upstream)+
+                      .12f*fallNoise(.63f*a,.9f*h+.27f*upstream);
+    const float onset=fminf(.88f,fmaxf(.12f,.64f+veins-.35f*side-.09f*h+.18f*fallRamp(-.08f*upstream)));
+    return fallRamp(.5f+5.f*(f.freeze-onset));
+}
 __device__ __forceinline__ float3 fallPoint(const FallField& f,float u,float v,bool detail=true,float elapsed=0.f) {
     const float age=fallAge(f,v),t=fmaxf(age,0.f),s=fallSat(t/f.flight);
     const float vy=9.81f*t,inv=rsqrtf(f.speed*f.speed+vy*vy);
@@ -166,6 +180,19 @@ __device__ __forceinline__ float3 fallPoint(const FallField& f,float u,float v,b
               (.64f+.16f*curl+.14f*rib);
         const float submerged=f.travel-fallReach(f)/f.speed-f.flight;
         half*=fallRamp(fabsf(2.f*v-1.f)*f.travel/fmaxf(.001f,submerged));
+        if(f.freeze>0.f) {
+            const float ice=fallFrozen(f,u,age);
+            const float facets=fallNoise(.46f*a,2.5f*s)+.38f*fallNoise(.97f*a,5.f*s);
+            const float coat=f.iceDepth*(.62f+.25f*facets)*section.width;
+            const float close=fallRamp(fabsf(2.f*v-1.f)*f.travel/fmaxf(.001f,submerged));
+            const float shell=section.half*section.width*envelope*close;
+            // Preserve the inlet closure and suppress travelling ripples
+            // wherever the exposed face has locked.
+            const float blend=ice*fallRamp(1.f+age*f.speed/(6.f*f.scale));
+            shift=fallMix(shift,.33f*facets*coat*envelope,blend);
+            half=fallMix(half,shell+coat*envelope*close,blend);
+            stretch*=1.f-blend;
+        }
     }
     const float h=shift+(v<=.5f?half:-half);
     dist+=h*vy*inv;
@@ -178,7 +205,7 @@ __device__ __forceinline__ float3 fallPoint(const FallField& f,float u,float v,b
 constexpr unsigned FallTubePatches=4, FallPacketPatches=8;
 constexpr unsigned FallTrailPatches=FallTubePatches+FallPacketPatches;
 __device__ __forceinline__ unsigned fallTrailCount(const FallField& f,unsigned capacity) {
-    if(!f.stations || f.impact || !(f.breakup>0.f) || f.height<2.f*f.thickness)return 0;
+    if(!f.stations || f.impact || !(f.breakup>0.f || f.freeze>0.f) || f.height<2.f*f.thickness)return 0;
     const unsigned desired=unsigned(fminf(256.f,ceilf(.5f*f.length/f.scale)));
     // Spend at most one eighth of the original selection budget.
     const unsigned limit=capacity/(8*FallTrailPatches);
@@ -207,10 +234,11 @@ __device__ __forceinline__ float packetAge(const FallField& f,unsigned id,float 
 }
 __device__ __forceinline__ float previousFallV(const FallField& f,float u,float v,float dt) {
     if(fallTrailUV(u)) {
+        if(fallFrozen(f,fallLaunch(f,fallSource(u)),0.f)>.5f)return v;
         if(v>FallTubePatches)return v; // Packet phase is reevaluated at the old time.
         return fminf(float(FallTubePatches),fmaxf(0.f,v-dt*FallTubePatches/fallTubeTime(f,fallSource(u))));
     }
-    const float old=fminf(.5f,fallRow(f,fallAge(f,v)-dt));
+    const float old=fminf(.5f,fallRow(f,fallAge(f,v)-dt*(1.f-fallFrozen(f,u,fallAge(f,v)))));
     return v<.5f?old:1.f-old;
 }
 __device__ __forceinline__ float2 fallRing(float u,unsigned id) {
@@ -234,6 +262,21 @@ __device__ __forceinline__ float3 fallTrailPoint(const FallField& f,float u,floa
     // Sample the underside at the instant the parcel separated. This
     // keeps the stream attached as the crest travels past the source.
     const float startV=1.f-fallRow(f,release);
+    const float locked=fallFrozen(f,launch,0.f);
+    if(locked>.5f) {
+        // Reuse a stream's tube for a solid pendant, including when
+        // waterfall breakup is disabled. Collapse its detached packets.
+        const auto root=fallPoint(f,launch,startV);
+        const auto ring=fallRing(u,id);
+        const float h=fallSat(v/FallTubePatches);
+        const float a=fallHash(id+781u);
+        const float width=fminf(.45f*f.scale,f.iceDepth)*(.64f+.34f*a)*fallRamp(2.f*locked-1.f);
+        const float length=fminf(.84f*f.height,(8.f+5.f*fallHash(37u*id))*width);
+        const float r=width*(1.f-h)*(.91f+.09f*fallNoise(id,11.f*h));
+        const float forward=width*(.31f-h*.42f)-r*ring.y;
+        return make_float3(root.x+forward*p.z-r*ring.x*p.w,
+            root.y+.54f*width-h*length,root.z+forward*p.w+r*ring.x*p.z);
+    }
     const float3 anchor=fallPoint(f,launch,startV,true,age);
     const float t=(f.time-age)*f.speed/f.scale;
     const float eddy=fallNoise(float(id),1.37f*t);

@@ -119,6 +119,8 @@ std::array<float,4> wakeBounds(const Settings& s,const zeno_water_device::Wake& 
     return {x.first,z.first,x.second,z.second};
 }
 bool sameTopology(const Settings& a,const Settings& b) {
+    if(a.fall.active() && (a.ice.amount>0.f)!=(b.ice.amount>0.f))return false;
+    if((a.ice.amount>0.f && a.ice.resistance>0.f)!=(b.ice.amount>0.f && b.ice.resistance>0.f))return false;
     if(a.iceExtent()!=b.iceExtent())return false;
     if(a.planetRadius!=b.planetRadius || !(a.fall==b.fall) || !(a.shore==b.shore) || a.rainExtent()!=b.rainExtent() || a.rainRate!=b.rainRate)return false;
     // The ocean selector uses the spectrum's slope and curvature. Advancing
@@ -161,13 +163,15 @@ struct Spectrum {
     }
 };
 __global__ void fill(const Patch* patches,const Surface* surfaces,const TessellationStats* stats,float3* vertices,
-                     const CUdeviceptr* templates,OptixClusterAccelBuildInputTemplatesArgs* arguments,
+                     const CUdeviceptr* templates,const CUdeviceptr* plates,OptixClusterAccelBuildInputTemplatesArgs* arguments,
                      CUdeviceptr output,uint32_t stride,CUdeviceptr* handles) {
     const auto id=blockIdx.x;if(id>=stats->clusters)return;const auto p=patches[id];const auto& s=surfaces[p.surface];
-    for(unsigned v=threadIdx.x;v<GridVertices;v+=blockDim.x)vertices[id*GridVertices+v]=position(s,p,v%(GridSegments+1),v/(GridSegments+1));
+    const bool plate=p.coarseEdges==PlatePatch;
+    for(unsigned v=threadIdx.x;v<(plate?PlateVertices:GridVertices);v+=blockDim.x)
+        vertices[id*GridVertices+v]=plate?platePoint(s,p,v):position(s,p,v%(GridSegments+1),v/(GridSegments+1));
     if(!threadIdx.x) {
         OptixClusterAccelBuildInputTemplatesArgs a{};a.clusterIdOffset=s.clusterIdBase+id;a.sbtIndexOffset=s.sbt;
-        a.clusterTemplate=templates[0];a.vertexBuffer=reinterpret_cast<CUdeviceptr>(vertices+id*GridVertices);a.vertexStrideInBytes=sizeof(float3);arguments[id]=a;
+        a.clusterTemplate=plate?plates[0]:templates[0];a.vertexBuffer=reinterpret_cast<CUdeviceptr>(vertices+id*GridVertices);a.vertexStrideInBytes=sizeof(float3);arguments[id]=a;
         handles[id]=output+size_t(id)*stride;
     }
 }
@@ -246,7 +250,8 @@ __global__ void resolveWaterMotion(SurfaceMotionInput input,
     if (!entry.current)
         return;
     const auto hit = input.hits[pixel];
-    if (hit.face >= entry.count || hit.face >= entry.previousCount || hit.transform == SurfaceMotionInvalid) {
+    const auto face=hit.face&~PlateMotion;
+    if (face >= entry.count || face >= entry.previousCount || hit.transform == SurfaceMotionInvalid) {
         input.output[pixel]=make_float2(1.e9f,1.e9f);return;
     }
     if (hit.instance>zeno_water_device::OceanGlassHit && neighboringRefraction(input,pixel,hit.transform))
@@ -257,9 +262,31 @@ __global__ void resolveWaterMotion(SurfaceMotionInput input,
         surfaceMotionWrite(input,pixel,hit,hit.point);
         return;
     }
-    const auto& a = entry.current[hit.face];
-    const auto& b = entry.previous[hit.face];
+    const auto& a = entry.current[face];
+    const auto& b = entry.previous[face];
     const auto point=a.transformed?zeno_water_device::transformPoint(a.geometryToObject,hit.point):hit.point;
+    if(hit.face&PlateMotion) {
+        const unsigned k=unsigned(hit.uv.x),j=unsigned(hit.uv.y);
+        input.output[pixel]=make_float2(1.e9f,1.e9f);
+        if(!b.ice.detached || k>=b.wakeCount)return;
+        const auto& p=a.ice.breaks[k].plates[j];
+        const auto& old=b.ice.breaks[k];
+        if(!old.life)return;
+        const auto& w=a.wakes[k].wake;
+        int index=int(j);
+        if(w.impulseDuration<=0.f)index+=2*int(a.ice.breaks[k].firstRow-old.firstRow);
+        if(index<0 || index>=int(2*IceRows))return;
+        const auto& q=old.plates[index];
+        if(!q.radius || q.seed!=p.seed)return;
+        const float x=point.x-w.x-p.x,z=point.z-w.z-p.z;
+        const float c=p.c*q.c+p.s*q.s,r=p.c*q.s-p.s*q.c;
+        const float u=(c*x-r*z)*q.radius/p.radius,v=(r*x+c*z)*q.radius/p.radius;
+        auto prev=make_float3(b.wakes[k].wake.x+q.x+u,point.y+b.center[1]-a.center[1]+q.top-p.top+
+            q.dx*u+q.dz*v-p.dx*x-p.dz*z,b.wakes[k].wake.z+q.z+v);
+        if(b.transformed)prev=zeno_water_device::transformPoint(b.objectToGeometry,prev);
+        surfaceMotionWrite(input,pixel,hit,prev);
+        return;
+    }
     if(a.fall.stations && !a.fall.impact) {
         if(!b.fall.stations || b.fall.impact)return;
         const float u=hit.uv.x+.5f,v=hit.uv.y+.5f;
@@ -287,7 +314,14 @@ __global__ void resolveWaterMotion(SurfaceMotionInput input,
     const float u=a.choppiness>0.f?a.center[0]+hit.uv.x*a.size[0]:point.x;
     const float v=a.choppiness>0.f?a.center[2]+hit.uv.y*a.size[1]:point.z;
     const auto currentPoint=zeno_water_device::displaced(a,u,v);
-    auto previousPoint=zeno_water_device::displaced(b,x,z);
+    float dx=0.f,dz=0.f;
+    if(a.ice.pack && b.ice.pack) {
+        IceSample layer{};Sample wave{};
+        freezeWater(a,u,v,wave,nullptr,nullptr,nullptr,nullptr,&layer);
+        dx=(b.ice.drift.x-a.ice.drift.x)*layer.solid;
+        dz=(b.ice.drift.y-a.ice.drift.y)*layer.solid;
+    }
+    auto previousPoint=zeno_water_device::displaced(b,x+dx,z+dz);
     if(a.ocean.radius>0.f && a.ocean.radius==b.ocean.radius) {
         const auto delta=zeno_water_device::planetFrame(zeno_water_device::radial(a,point),
             make_float3(previousPoint.x-currentPoint.x,previousPoint.y-currentPoint.y,previousPoint.z-currentPoint.z));
@@ -349,6 +383,9 @@ struct Runtime::Impl {
         return true;
     }
     Buffer staging,scratch{true},templateData,templateHandle,templateArgs,templateClasSize;
+    Buffer plateData,plateHandle,plateIndices;
+    Pinned<unsigned char> plateUpload;
+    Pinned<OptixClusterAccelBuildInputTrianglesArgs> plateArgs;
     Buffer counters,workCut,hashKeys,hashValues,split;
     unsigned cooperativeBlocks=0;
     uint32_t templateSbtLimit=0,templateClasStride=0;
@@ -406,14 +443,15 @@ struct Runtime::Impl {
         desc.implicitDest.outputHandlesBuffer=handles.p;
         check(optixClusterAccelBuild(ctx,stream,&desc,&input,args,count,0));
     }
-    void initializeTemplate(OptixDeviceContext ctx,uint32_t sbt) {
-        if(templateReady && sbt<=templateSbtLimit)return;
+    void initializeTemplate(OptixDeviceContext ctx,uint32_t sbt,bool detached) {
+        if(templateReady && sbt<=templateSbtLimit && (!detached || plateHandle.p))return;
+        detached=detached || plateHandle.p;
         templateReady=false;
         unsigned int limit=0;check(optixDeviceContextGetProperty(ctx,OPTIX_DEVICE_PROPERTY_LIMIT_MAX_STRUCTURED_GRID_RESOLUTION,&limit,sizeof(limit)));
         if(limit<GridSegments)throw std::runtime_error("The GPU does not support the required 8x8 structured cluster grid");
         templateUpload.reserve(1);auto& a=templateUpload.data[0];a={};a.dimensions[0]=GridSegments;a.dimensions[1]=GridSegments;
         a.basePrimitiveInfo.primitiveFlags=OPTIX_CLUSTER_ACCEL_PRIMITIVE_FLAG_DISABLE_TRIANGLE_FACE_CULLING;
-        templateArgs.reserve(std::max(sizeof(a),sizeof(OptixClusterAccelBuildInputTemplatesArgs)),stream);templateHandle.reserve(sizeof(uint64_t),stream);
+        templateArgs.reserve(std::max({sizeof(a),sizeof(OptixClusterAccelBuildInputTemplatesArgs),sizeof(OptixClusterAccelBuildInputTrianglesArgs)}),stream);templateHandle.reserve(sizeof(uint64_t),stream);
         check(cudaMemcpyAsync(ptr<void>(templateArgs.p),&a,sizeof(a),cudaMemcpyHostToDevice,stream));
         OptixClusterAccelBuildInput input{};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_TEMPLATES_FROM_GRIDS;
         input.grids.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;input.grids.maxArgCount=1;
@@ -421,6 +459,37 @@ struct Runtime::Impl {
         // Template limits include the material offset applied at instantiation.
         input.grids.maxSbtIndexValue=sbt;
         build(ctx,input,templateArgs.p,templateData,templateHandle);
+        if(detached) {
+            static_assert(PlateVertices<=GridVertices && PlateTriangles<=GridSegments*GridSegments*2);
+            plateUpload.reserve(3*PlateTriangles);
+            auto* index=plateUpload.data;
+            auto tri=[&](unsigned u,unsigned v,unsigned w){*index++=u;*index++=v;*index++=w;};
+            constexpr unsigned n=PlateSides;
+            for(unsigned i=0;i<n;++i) {
+                const unsigned j=(i+1)%n;
+                tri(4*n,i,j);tri(4*n+1,3*n+j,3*n+i);
+                for(unsigned k=0;k<3*n;k+=n) {
+                    tri(i+k,i+k+n,j+k);tri(j+k,i+k+n,j+k+n);
+                }
+            }
+            plateIndices.reserve(3*PlateTriangles,stream);
+            check(cudaMemcpyAsync(ptr<void>(plateIndices.p),plateUpload.data,3*PlateTriangles,cudaMemcpyHostToDevice,stream));
+            plateArgs.reserve(1);
+            auto& arg=plateArgs.data[0];arg={};
+            arg.basePrimitiveInfo.primitiveFlags=OPTIX_CLUSTER_ACCEL_PRIMITIVE_FLAG_DISABLE_TRIANGLE_FACE_CULLING;
+            arg.triangleCount=PlateTriangles;arg.vertexCount=PlateVertices;
+            arg.indexFormat=OPTIX_CLUSTER_ACCEL_INDICES_FORMAT_8BIT;
+            arg.indexBuffer=plateIndices.p;arg.vertexBufferStrideInBytes=sizeof(float3);
+            check(cudaMemcpyAsync(ptr<void>(templateArgs.p),&arg,sizeof(arg),cudaMemcpyHostToDevice,stream));
+            plateHandle.reserve(sizeof(uint64_t),stream);
+            input={};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_TEMPLATES_FROM_TRIANGLES;
+            auto& t=input.triangles;t.flags=OPTIX_CLUSTER_ACCEL_BUILD_FLAG_PREFER_FAST_TRACE;
+            t.maxArgCount=1;t.vertexFormat=OPTIX_VERTEX_FORMAT_FLOAT3;
+            t.maxSbtIndexValue=sbt;t.maxUniqueSbtIndexCountPerArg=1;
+            t.maxTotalTriangleCount=t.maxTriangleCountPerArg=PlateTriangles;
+            t.maxTotalVertexCount=t.maxVertexCountPerArg=PlateVertices;
+            build(ctx,input,templateArgs.p,plateData,plateHandle);
+        }
         // The generic implicit-build reservation assumes arbitrary topology.
         // All water clusters instantiate this fixed grid, so query its compact
         // CLAS size once, following optix-subd's explicit-destination path.
@@ -431,15 +500,22 @@ struct Runtime::Impl {
         input.triangles.maxSbtIndexValue=sbt;input.triangles.maxUniqueSbtIndexCountPerArg=1;
         input.triangles.maxTriangleCountPerArg=GridSegments*GridSegments*2;input.triangles.maxVertexCountPerArg=GridVertices;
         OptixAccelBufferSizes sizes{};check(optixClusterAccelComputeMemoryUsage(ctx,OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES,&input,&sizes));
-        scratch.reserve(sizes.tempSizeInBytes,stream);templateClasSize.reserve(sizeof(uint32_t),stream);templateSizeResult.reserve(1);
+        scratch.reserve(sizes.tempSizeInBytes,stream);templateClasSize.reserve(sizeof(uint32_t),stream);templateSizeResult.reserve(2);
         OptixClusterAccelBuildModeDesc desc{};desc.mode=OPTIX_CLUSTER_ACCEL_BUILD_MODE_GET_SIZES;
         desc.getSize.outputSizesBuffer=templateClasSize.p;desc.getSize.tempBuffer=scratch.p;desc.getSize.tempBufferSizeInBytes=scratch.bytes;
         check(optixClusterAccelBuild(ctx,stream,&desc,&input,templateArgs.p,0,0));
         check(cudaMemcpyAsync(templateSizeResult.data,ptr<void>(templateClasSize.p),sizeof(uint32_t),cudaMemcpyDeviceToHost,stream));
+        if(detached) {
+            templateSizeArguments<<<1,1,0,stream>>>(ptr<const CUdeviceptr>(plateHandle.p),ptr<OptixClusterAccelBuildInputTemplatesArgs>(templateArgs.p));
+            check(cudaGetLastError());
+            check(optixClusterAccelBuild(ctx,stream,&desc,&input,templateArgs.p,0,0));
+            check(cudaMemcpyAsync(templateSizeResult.data+1,ptr<void>(templateClasSize.p),sizeof(uint32_t),cudaMemcpyDeviceToHost,stream));
+        }
         // Initialization (or an increased SBT limit) only; normal selection,
         // animation and publication retain their asynchronous build chain.
         check(cudaStreamSynchronize(stream));
         templateClasStride=templateSizeResult.data[0];
+        if(detached)templateClasStride=std::max(templateClasStride,templateSizeResult.data[1]);
         if(!templateClasStride || templateClasStride%128)throw std::runtime_error("Invalid water cluster template size");
         templateSbtLimit=sbt;templateReady=true;
     }
@@ -454,6 +530,8 @@ struct Runtime::Impl {
         const auto t=b.tessellationResult.data[0];
         if(!t.clusters || t.clusters>b.reservedClusters)throw std::runtime_error("Invalid GPU water tessellation count");
         b.stats.clusters=t.clusters;b.stats.triangles=t.clusters*GridSegments*GridSegments*2;
+        for(size_t i=0;i<b.settings.size();++i)
+            b.stats.triangles-=b.uploadSurfaces.data[i].ice.detached*(GridSegments*GridSegments*2-PlateTriangles);
         b.stats.minDepth=t.minDepth;b.stats.maxDepth=t.maxDepth;b.stats.qualityLimited=t.limited!=0;
         b.stats.effectiveEdgePixels=t.effectivePixels;
         check(cudaEventElapsedTime(&b.stats.gasMs,b.clasEnd.event,b.gasEnd.event));
@@ -500,7 +578,7 @@ bool Runtime::Impl::finishSelection(OptixDeviceContext ctx,bool wait) {
     b.clas.reserve(capacity*p.templateClasStride,p.stream);
     check(cudaMemcpyAsync(ptr<void>(b.surfaces.p),b.uploadSurfaces.data,settings.size()*sizeof(zeno_water_device::Surface),cudaMemcpyHostToDevice,p.stream));
     fill<<<fillClusters,128,0,p.stream>>>(ptr<const zeno_water_device::Patch>(b.patches.p),ptr<const zeno_water_device::Surface>(b.surfaces.p),ptr<const TessellationStats>(b.tessellationTotal.p),
-        ptr<float3>(p.staging.p),ptr<const CUdeviceptr>(p.templateHandle.p),ptr<OptixClusterAccelBuildInputTemplatesArgs>(b.arguments.p),
+        ptr<float3>(p.staging.p),ptr<const CUdeviceptr>(p.templateHandle.p),ptr<const CUdeviceptr>(p.plateHandle.p),ptr<OptixClusterAccelBuildInputTemplatesArgs>(b.arguments.p),
         b.clas.p,p.templateClasStride,ptr<CUdeviceptr>(b.clasHandles.p));
     check(cudaGetLastError());
     OptixClusterAccelBuildInput input{};input.type=OPTIX_CLUSTER_ACCEL_BUILD_TYPE_CLUSTERS_FROM_TEMPLATES;
@@ -629,7 +707,9 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     const int next=p.active<0?0:1-p.active;auto& b=p.banks[next];
     if(b.wasRead)check(cudaStreamWaitEvent(p.stream,b.read.event,0));
     if(b.wasAuxiliary)check(cudaStreamWaitEvent(p.stream,b.auxiliary.event,0));
-    p.initializeTemplate(ctx,maxSbt);
+    p.initializeTemplate(ctx,maxSbt,std::any_of(settings.begin(),settings.end(),[](const Settings& s){
+        return s.ice.amount>0.f && s.ice.resistance>0.f && !s.wakes.empty() && !s.fall.active();
+    }));
     while(p.spectra.size()<settings.size()){p.spectra.emplace_back();p.generations.push_back(0);}
     if(p.shores.size()<settings.size())p.shores.resize(settings.size());
     for(size_t i=settings.size();i<p.flows.size();++i)
@@ -812,6 +892,11 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             f.speed=in.speed;f.thickness=in.thickness;f.approach=in.approach;
             f.turbulence=in.turbulence;f.breakup=in.breakup;f.aeration=in.aeration;
             f.mist=in.mist;f.spray=in.spray;f.foam=in.foam;f.time=s.time;
+            f.freeze=s.ice.amount;f.iceDepth=s.ice.thickness;
+            if(in.pool) {
+                const float flow=1.f-f.freeze*f.freeze;
+                f.mist*=flow;f.foam*=flow;f.spray*=flow;
+            }
             f.flight=std::sqrt(2.f*f.height/9.81f);
             const float drop=f.height+std::max({.2f,2.f*f.thickness,.06f*f.height});
             f.scale=std::clamp(f.height*.02f,.05f,2.f);
@@ -983,6 +1068,14 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         }
         shore::prepareIce(d,b.settings[i],map?&map->solver:nullptr,
                           ice?ptr<unsigned char>(ice->p):nullptr,p.stream);
+        if(d.ice.breaks && !s.fall.active()) {
+            const unsigned count=d.wakeCount*2*zeno_water_device::IceRows;
+            if(selectTopology) {
+                auto& input=b.uploadTessellation.data[i];
+                if(input.capacity>=count+std::max(64u,input.lakeCount))input.plates=count;
+                d.ice.detached=input.plates;
+            } else d.ice.detached=p.banks[p.active].uploadSurfaces.data[i].ice.detached;
+        }
     }
     b.fftEnd.record(p.stream);
     unsigned int fillClusters=unsigned(capacity);
@@ -1167,7 +1260,8 @@ zeno_water_device::Launch Runtime::launch() const {
 }
 Statistics Runtime::statistics() const {
     const auto& p=*impl;Statistics s=p.active>=0?p.banks[p.active].stats:Statistics{};s.pending=p.pending>=0 || p.selection.bank>=0;
-    s.bytes=p.foamAtlas.bytes()+p.staging.bytes+p.scratch.bytes+p.templateData.bytes+p.templateHandle.bytes+p.templateArgs.bytes+p.templateClasSize.bytes+
+    s.bytes=p.plateData.bytes+p.plateHandle.bytes+p.plateIndices.bytes+
+            p.foamAtlas.bytes()+p.staging.bytes+p.scratch.bytes+p.templateData.bytes+p.templateHandle.bytes+p.templateArgs.bytes+p.templateClasSize.bytes+
         p.counters.bytes+p.workCut.bytes+p.hashKeys.bytes+p.hashValues.bytes+p.split.bytes;
     for(const auto& b:p.banks) {
         s.bytes+=b.patches.bytes+b.surfaces.bytes+b.arguments.bytes+b.clas.bytes+b.clasHandles.bytes+b.gas.bytes+b.gasHandle.bytes+b.gasArgs.bytes+b.tessellationInputs.bytes+b.tessellationStats.bytes+b.tessellationTotal.bytes+b.instanceTransforms.bytes;

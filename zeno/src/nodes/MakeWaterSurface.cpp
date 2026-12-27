@@ -927,6 +927,10 @@ struct WaterIce : INode {
             j[name]=v;
         };
         parameter("freezeAmount",0.f,1.f);
+        const auto formation=get_input2<std::string>("formation","Sheet");
+        if(formation!="Sheet" && formation!="Pack")throw std::runtime_error("Unknown ice formation");
+        j["pack"]=formation=="Pack";
+        j["ridgeHeight"]=get_input2<float>("ridgeHeight",.18f);
         parameter("thickness",.001f,2.f);
         parameter("fractureResistance",0.f,10.f);
         parameter("refreezeTime",0.f,86400.f);
@@ -961,6 +965,8 @@ struct WaterIce : INode {
 };
 ZENDEFNODE(WaterIce,{
     {{"float","freezeAmount","0.5","Animate from open water (0) to solid ice (1). Decrease to thaw."},
+     {"enum Sheet Pack","formation","Sheet","Sheet freezes in place. Pack drifts with the water current. Use patchSize for the spacing of floes."},
+     {"float","ridgeHeight","0.18","Maximum height in metres of compressed pack margins [0,2]."},
      {"float","thickness","0.15","Maximum ice thickness in metres [0.001, 2]. Only the freeboard rises above the water."},
      {"prim","freezeMask","","Optional image in surface XZ. Black keeps water open. White allows full freezing."},
      {"float","shoreInfluence","0.8","Earlier freezing in shallow or sheltered water [0,1]."},

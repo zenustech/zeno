@@ -202,6 +202,8 @@ struct FallSettings {
 };
 struct IceSettings {
     bool enabled=false;
+    bool pack=false;
+    float ridgeHeight=.18f;
     float amount=0.f,thickness=0.f,patchSize=0.f,shore=0.f,flow=0.f,slush=0.f;
     float clarity=.68f,bubbles=.55f,cracks=.55f;
     float snowRetention=1.f;
@@ -212,7 +214,7 @@ struct IceSettings {
         return enabled==b.enabled && amount==b.amount && thickness==b.thickness && patchSize==b.patchSize &&
             shore==b.shore && flow==b.flow && slush==b.slush && seed==b.seed &&
             clarity==b.clarity && bubbles==b.bubbles && cracks==b.cracks && snowRetention==b.snowRetention &&
-            resistance==b.resistance && refreezeTime==b.refreezeTime &&
+            resistance==b.resistance && refreezeTime==b.refreezeTime && pack==b.pack && ridgeHeight==b.ridgeHeight &&
             width==b.width && height==b.height && mask==b.mask;
     }
 };
@@ -247,6 +249,7 @@ struct Settings {
     float iceExtent() const {
         const float pad=.02f*ice.thickness;
         float top=iceSnow()>0.f?.064f:0.f;
+        if(ice.pack && ice.amount>0.f)top+=ice.ridgeHeight;
         // Free plates have bounded heave and tilt, even on still water
         // after the impulse has decayed. Reserve this throughout the shot.
         for(const auto& w:wakes)if(w.iceLoad>=1.f){top+=.22f;break;}
@@ -478,6 +481,8 @@ Settings readSettings(const Json& json) {
         const auto& j=json.at("ice");
         auto& i=s.ice;
         i.enabled=true;
+        i.pack=j.value("pack",false);
+        i.ridgeHeight=j.value("ridgeHeight",i.ridgeHeight);
         i.amount=j.at("freezeAmount");i.thickness=j.at("thickness");i.patchSize=j.at("patchSize");
         i.shore=j.at("shoreInfluence");i.flow=j.at("flowInfluence");i.slush=j.at("slushAmount");
         i.clarity=j.value("clarity",i.clarity);
@@ -492,6 +497,7 @@ Settings readSettings(const Json& json) {
              i.flow>=0 && i.flow<=1 && i.slush>=0 && i.slush<=1 &&
              i.clarity>=0 && i.clarity<=1 && i.bubbles>=0 && i.bubbles<=1 && i.cracks>=0 && i.cracks<=1 &&
              i.resistance>=0 && i.resistance<=10 && i.refreezeTime>=0 && i.refreezeTime<=86400 &&
+             i.ridgeHeight>=0 && i.ridgeHeight<=2 &&
              i.snowRetention>=0 && i.snowRetention<=1))
             throw std::runtime_error("Invalid WaterIce controls");
         if(j.contains("mask")) {
@@ -501,7 +507,8 @@ Settings readSettings(const Json& json) {
                 throw std::runtime_error("Invalid WaterIce mask dimensions");
             i.mask=j.at("mask").template get<std::vector<unsigned char>>();
         }
-        if(s.fall.active())throw std::runtime_error("WaterIce requires a horizontal water surface");
+        if(s.fall.active() && !s.fall.pool && (i.pack || !i.mask.empty()))
+            throw std::runtime_error("A waterfall curtain requires Sheet ice without an XZ mask");
     }
     if(json.contains("wake"))append(json.at("wake")); // Single-source descriptors from saved frames.
     if(json.contains("wakes")) {
@@ -510,7 +517,7 @@ Settings readSettings(const Json& json) {
         for(const auto& w:sources)append(w);
     }
     // A closed sheet without moving sources needs no timeline rebuild.
-    if(s.ice.amount==1.f && s.ice.mask.empty() && s.wakes.empty() && !s.rainRate)s.time=0.f;
+    if(s.ice.amount==1.f && !s.ice.pack && !s.fall.active() && s.ice.mask.empty() && s.wakes.empty() && !s.rainRate)s.time=0.f;
     return s;
 }
 } // namespace zeno::water

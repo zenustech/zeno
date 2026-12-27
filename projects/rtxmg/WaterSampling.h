@@ -1181,6 +1181,30 @@ __device__ __forceinline__ float2 restPosition(const Surface& s,const Patch& p,u
     }
     return make_float2(x,z);
 }
+__device__ inline float3 platePoint(const Surface& s,const Patch& patch,unsigned v) {
+    const auto& w=s.wakes[patch.x].wake;
+    const auto& p=s.ice.breaks[patch.x].plates[patch.y];
+    float x=0.f,z=0.f,y=0.f;
+    if(p.radius>0.f) {
+        if(v>=4*PlateSides)y=v==4*PlateSides?0.f:-p.draft;
+        else {
+            const unsigned ring=v/PlateSides;
+            const unsigned i=s.flipWinding?PlateSides-1-v%PlateSides:v%PlateSides;
+            const unsigned h=foamHash(p.seed,i);
+            const auto point=p.outline[i];
+            const float r=p.radius*hypotf(point.x,point.z);
+            const float cut=float(h>>16)/65535.f;
+            const float bevel=fminf(.21f*r,p.draft*(.06f+.24f*cut));
+            const float inset=ring==0?bevel:ring==1?0.f:ring==2?.16f*bevel:1.28f*bevel;
+            const float span=p.radius*(1.f-inset/fmaxf(1.e-8f,r));
+            const float localX=point.x*span,localZ=point.z*span;
+            x=p.c*localX-p.s*localZ;z=p.s*localX+p.c*localZ;
+            y=ring==0?0.f:ring==1?-bevel*.68f:ring==2?-p.draft+.42f*bevel:-p.draft;
+        }
+    }
+    const auto point=make_float3(w.x+p.x+x,s.center[1]+p.top+y+p.dx*x+p.dz*z,w.z+p.z+z);
+    return s.transformed?transformPoint(s.objectToGeometry,point):point;
+}
 __device__ __forceinline__ float3 position(const Surface& s,const Patch& p,unsigned int i,unsigned int j) {
     if(s.fall.stations && !s.fall.impact) {
         if(s.flipWinding){const auto swap=i;i=j;j=swap;}
