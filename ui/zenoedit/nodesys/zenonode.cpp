@@ -36,6 +36,75 @@
 #include <zenomodel/include/nodeparammodel.h>
 
 
+namespace {
+// Preserve the graph model (including keyframes and links) across mode
+// changes. A driven selector has no fixed mode, so expose every choice.
+bool filterWaterSockets(const QString& type, const QVector<ZSocketLayout*>& inputs,
+                        const QVector<ZSocketLayout*>& outputs, bool showLabels)
+{
+    const bool terrain = type == "WaterTerrain";
+    const bool interaction = type == "WaterInteraction";
+    if (!terrain && !interaction && type != "WaterSpectrum")
+        return false;
+
+    auto wired = [](const QModelIndex& index) {
+        return !index.data(ROLE_PARAM_LINKS).value<PARAM_LINKS>().isEmpty()
+            || !index.data(ROLE_PARAM_NETLABEL).toString().isEmpty();
+    };
+    const QString selector = type == "WaterSpectrum" ? "spectrum" : "mode";
+    QString mode;
+    for (auto row : inputs) {
+        const auto idx = row->viewSocketIdx();
+        if (idx.data(ROLE_VPARAM_NAME).toString() == selector && !wired(idx))
+            mode = idx.data(ROLE_PARAM_VALUE).toString();
+    }
+    auto visible = [&](const QString& name, bool output) {
+        if (mode.isEmpty() || name == "SRC" || name == "DST") return true;
+        if (output) return !interaction || (mode == "Spray" ? name == "xforms" : name == "source");
+        if (terrain) {
+            if (name == "terrain" || name == "resolution") return mode != "Bathymetry";
+            if (name == "Lake" || name == "waterLevel" || name == "seedXZ") return mode == "Lake";
+            if (name == "River" || name == "guide" || name == "guideType" || name == "outlet" ||
+                name == "currentSpeed" || name == "width") return mode == "River";
+            if (name == "Bathymetry" || name == "center" || name == "direction" ||
+                name == "bathymetry" || name == "mapWidth") return mode == "Bathymetry";
+        } else if (interaction) {
+            if (name == "mode") return true;
+            if (name == "Spray" || name == "surface" || name == "source" || name == "xforms" ||
+                name == "count" || name == "bowOffset" || name == "sprayRadius" || name == "lift") return mode == "Spray";
+            if (name == "sourceId" || name == "foam") return mode != "Spray";
+            if (name == "amplitude") return mode == "Wake" || mode == "Impulse";
+            if (name == "Impact" || name == "position" || name == "duration") return mode == "Impulse" || mode == "Drop";
+            if (name == "Impulse" || name == "startTime" || name == "radius") return mode == "Impulse";
+            if (name == "Drop" || name == "object" || name == "height" || name == "mass" || name == "releaseTime")
+                return mode == "Drop";
+            return mode == "Wake";
+        } else {
+            if (name == "Phillips" || name == "amplitude") return mode == "Phillips";
+            if (name == "JONSWAP" || name == "significantHeight" || name == "peakPeriod" ||
+                name == "windFetch" || name == "windDuration" || name == "peakEnhancement" || name == "windSpread")
+                return mode == "JONSWAP";
+        }
+        return true;
+    };
+    auto filter = [&](ZSocketLayout* row, bool output) {
+        const auto idx = row->viewSocketIdx();
+        const bool linked = wired(idx);
+        const bool show = linked || visible(idx.data(ROLE_VPARAM_NAME).toString(), output);
+        row->setVisible(show && showLabels);
+        if (auto socket = row->socketItem()) {
+            socket->setVisible(show);
+            row->setContentsMargin(0, 0, 0, show ? ZenoStyle::dpiScaled(16) : 0);
+            if (auto control = row->control())
+                control->setVisible(show && showLabels && !linked);
+        }
+    };
+    for (auto row : inputs) filter(row, false);
+    if (interaction) for (auto row : outputs) filter(row, true);
+    return true;
+}
+}
+
 ZenoNode::ZenoNode(const NodeUtilParam &params, QGraphicsItem *parent)
     : _base(parent)
     , m_renderParams(params)
@@ -300,6 +369,8 @@ ZLayoutBackground* ZenoNode::initBodyWidget(ZenoSubGraphScene* pScene)
     m_bodyLayout->addSpacing(13, QSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed));
     m_bodyLayout->addItem(m_dirtyMarker);
 
+    if (filterWaterSockets(nodeName(), m_inSockets, m_outSockets, m_bVisible))
+        m_inputsLayout->setSpacing(0);
     bodyWidget->setLayout(m_bodyLayout);
     return bodyWidget;
 }
@@ -654,6 +725,9 @@ void ZenoNode::onViewParamDataChanged(const QModelIndex& topLeft, const QModelIn
                 break;
             }
         }
+        if ((role == ROLE_PARAM_NETLABEL || paramName == "mode" || paramName == "spectrum") &&
+            filterWaterSockets(nodeName(), m_inSockets, m_outSockets, m_bVisible))
+            updateWhole();
     }
     else if (groupName == iotags::params::node_params)
     {
@@ -1269,6 +1343,8 @@ void ZenoNode::onSocketLinkChanged(const QModelIndex& paramIdx, bool bInput, boo
             updateWhole();
         }
     }
+    if (filterWaterSockets(nodeName(), m_inSockets, m_outSockets, m_bVisible))
+        updateWhole();
 }
 
 void ZenoNode::markError(bool isError)
@@ -1314,7 +1390,7 @@ ZenoSocketItem* ZenoNode::getNearestSocket(const QPointF& pos, bool bInput)
     {
         //todo: socket now is a children of sockettext.
         ZenoSocketItem* pSocketItem = sock->socketItem();
-        if (!pSocketItem || !pSocketItem->isEnabled())
+        if (!pSocketItem || !pSocketItem->isEnabled() || !pSocketItem->isVisible())
             continue;
 
         QPointF sockPos = pSocketItem->center();
@@ -1499,6 +1575,7 @@ void ZenoNode::onZoomed()
             if (it->second.param_name)
                 it->second.param_name->setVisible(bVisible);
         }
+        filterWaterSockets(nodeName(), m_inSockets, m_outSockets, bVisible);
         if (m_NameItem) {
             m_NameItem->setVisible(bVisible);
         }

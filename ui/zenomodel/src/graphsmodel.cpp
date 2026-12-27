@@ -972,6 +972,7 @@ QModelIndex GraphsModel::forkMaterial(const QModelIndex& currSubgIdx, const QMod
         QVector<SubGraphModel*> vec;
         vec << pSubgModel;
         QList<SEARCH_RESULT> resLst = search("ShaderFinalize", SEARCH_NODECLS, SEARCH_MATCH_EXACTLY, vec);
+        resLst += search("ShaderWater", SEARCH_NODECLS, SEARCH_MATCH_EXACTLY, vec);
         if (resLst.size() == 1)
         {
             SEARCH_RESULT result = resLst.first();

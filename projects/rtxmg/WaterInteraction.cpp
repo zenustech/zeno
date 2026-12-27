@@ -6,6 +6,8 @@
 #include "WaterHydrostatics.h"
 #include <zeno/zeno.h>
 #include <zeno/types/PrimitiveObject.h>
+#include <zeno/types/WaterAuthoring.h>
+#include <mutex>
 #include <zeno/types/UserData.h>
 #include <tinygltf/json.hpp>
 #include <algorithm>
@@ -40,16 +42,16 @@ Json waterlineProfile(const PrimitiveObject& hull,float level,const Prim& pose,f
     // trim. FloatOnWater already supplies the incident level at the boat.
     float roll=0.f,pitch=0.f;
     if(pose) {
-        if(pose->size()!=1)throw std::runtime_error("WaterWake expects one hull transform");
+        if(pose->size()!=1)throw std::runtime_error("WaterInteraction wake expects one hull transform");
         const float vertical=pose->attr<vec3f>("r1")[0][1];
-        if(!(vertical>.1f))throw std::runtime_error("WaterWake needs an upright hull");
+        if(!(vertical>.1f))throw std::runtime_error("WaterInteraction wake needs an upright hull");
         const float water=pose->has_attr("waterLevel")?pose->attr<float>("waterLevel")[0]:seaLevel;
         level=(water-pose->verts[0][1])/vertical;
         roll=pose->attr<vec3f>("r0")[0][1]/vertical;
         pitch=pose->attr<vec3f>("r2")[0][1]/vertical;
     }
     if(hull.verts.values.empty() || !std::isfinite(level+roll+pitch))
-        throw std::runtime_error("Invalid WaterWake hull or pose");
+        throw std::runtime_error("Invalid WaterInteraction wake hull or pose");
     auto height=[&](float x,float z){return level-roll*x-pitch*z;};
     float half=0.f,low=std::numeric_limits<float>::max(),high=-low,minGap=low;
     for(const auto& v:hull.verts) {
@@ -57,7 +59,7 @@ Json waterlineProfile(const PrimitiveObject& hull,float level,const Prim& pose,f
         minGap=std::min(minGap,v[1]-height(v[0],v[2]));
     }
     if(!(half>0.f && high>low && std::isfinite(half+high-low)))
-        throw std::runtime_error("Invalid WaterWake hull bounds");
+        throw std::runtime_error("Invalid WaterInteraction wake hull bounds");
     water::boat::Hull columns(2.f*half,high-low,.5f*(low+high));
     const auto& vertices=hull.verts.values;
     auto triangle=[&](int i,int j,int k){columns.triangle(vertices.at(i),vertices.at(j),vertices.at(k));};
@@ -79,7 +81,7 @@ Json waterlineProfile(const PrimitiveObject& hull,float level,const Prim& pose,f
         const float da=a[1]-height(a[0],a[2]),db=b[1]-height(b[0],b[2]);
         if((da<=0.f)==(db<=0.f))return;
         const auto p=a+(b-a)*(da/(da-db));
-        if(!std::isfinite(p[0]+p[2]))throw std::runtime_error("Nonfinite WaterWake hull");
+        if(!std::isfinite(p[0]+p[2]))throw std::runtime_error("Nonfinite WaterInteraction wake hull");
         cuts.emplace_back(p[0],p[2]);
     };
     for(const auto& t:hull.tris)for(int i=0;i<3;++i)edge(t[i],t[(i+1)%3]);
@@ -88,7 +90,7 @@ Json waterlineProfile(const PrimitiveObject& hull,float level,const Prim& pose,f
         edge(hull.loops.values.at(p[0]+i),hull.loops.values.at(p[0]+(i+1)%p[1]));
     auto limits=std::minmax_element(cuts.begin(),cuts.end(),[](auto a,auto b){return a[1]<b[1];});
     if(cuts.empty()) {
-        if(!pose || minGap<0.f)throw std::runtime_error("WaterWake hull does not intersect the specified waterline");
+        if(!pose || minGap<0.f)throw std::runtime_error("WaterInteraction wake hull does not intersect the specified waterline");
         // During a jump, keep the old waves moving without emitting more.
         wake["hydrostatics"]={0.f,0.f,0.f,trim};
         Json empty=Json::array({low,high});
@@ -96,7 +98,7 @@ Json waterlineProfile(const PrimitiveObject& hull,float level,const Prim& pose,f
         return empty;
     }
     const float z0=(*limits.first)[1],z1=(*limits.second)[1];
-    if(z1-z0<.001f)throw std::runtime_error("Degenerate WaterWake hull section");
+    if(z1-z0<.001f)throw std::runtime_error("Degenerate WaterInteraction wake hull section");
     Json profile=Json::array({z0,z1});
     constexpr int count=water::Waterline::stations;
     float area=0.f;
@@ -116,6 +118,28 @@ Json waterlineProfile(const PrimitiveObject& hull,float level,const Prim& pose,f
     }
     wake["hydrostatics"]={volume,area,volume>0.f?moment/volume:0.f,trim};
     return profile;
+}
+
+static_assert(WaterSourceObject::capacity==zeno_water_device::MaxWakes);
+
+size_t sourceIndex(const Json& surface,const WaterSourceObject& source) {
+    if(surface.contains("wakes")) {
+        const auto& a=surface.at("wakes");
+        for(size_t i=0;i<a.size();++i)
+            if(a[i].value("sourceId",std::string())==source.id)return i;
+    }
+    throw std::runtime_error("Water source "+source.id+" is missing from the connected surface");
+}
+
+// Wake data has three parallel arrays in the renderer. Keep them aligned
+// when removing the driven hull from a physical buoyancy query.
+void removeSource(water::Settings& s,size_t i) {
+    for(size_t j=i+1;j<s.wakes.size();++j) {
+        s.foamSources[j-1]=s.foamSources[j];
+        s.waterlines[j-1]=s.waterlines[j];
+        s.profiles[j-1]=s.profiles[j];
+    }
+    s.wakes.erase(s.wakes.begin()+i);
 }
 
 struct Frames {
@@ -165,19 +189,11 @@ struct FloatOnWater : INode {
     water::QueryField field;
     water::boat::Response body;
 
-    void physical(water::Settings s,water::Probe center,float heading,vec2f size,float draft,float tilt) {
+    void physical(const water::Settings& s,float speed,water::Probe center,float heading,vec2f size,float draft,float tilt) {
         if(!has_input("hull"))throw std::runtime_error("Physical FloatOnWater requires a local hull mesh");
         auto mesh=get_input<PrimitiveObject>("hull");
         const float sn=std::sin(heading),cs=std::cos(heading);
         const vec3f right(cs,0,-sn),forward(sn,0,cs),up(0,1,0);
-        // Exclude the driven hull from its own incident wave field.
-        float speed=0.f;
-        if(!s.wakes.empty()) {
-            const auto& w=s.wakes.back();
-            if(std::hypot(center.x-w.x,center.z-w.z)<.001f) {
-                speed=w.speed;s.wakes.pop_back();
-            }
-        }
         water::boat::Hull hull(size[0],size[1],0.f);
         auto face=[&](int i,int j,int k) {
             const auto& v=mesh->verts.values;
@@ -237,17 +253,48 @@ struct FloatOnWater : INode {
         set_output("xforms",std::move(out.prim));
     }
     void apply() override {
-        const auto s=water::readSettings(descriptor(get_input<PrimitiveObject>("surface")));
-        auto points=has_input("points")?get_input<PrimitiveObject>("points"):nullptr;
-        const auto origins=centers(points,get_input2<vec2f>("position"));
+        const auto json=descriptor(get_input<PrimitiveObject>("surface"));
+        auto s=water::readSettings(json);
+        const auto points=get_input<PrimitiveObject>("points",nullptr);
+        const auto source=get_input<WaterSourceObject>("source",nullptr);
+        const bool dynamic=get_input2<std::string>("response","Plane")=="Physical";
+        vec2f pos=get_input2<vec2f>("position");
+        float heading=get_input2<float>("heading"),speed=0.f;
+        if(source) {
+            if(points)throw std::runtime_error("FloatOnWater expects points or a single source");
+            const auto i=sourceIndex(json,*source);
+            const auto& item=json.at("wakes").at(i);
+            const auto& w=s.wakes.at(i);
+            pos={w.x,w.z};
+            heading=item.value("heading",0.f);
+            speed=w.speed;
+            if(item.contains("drop")) {
+                const auto& drop=item.at("drop");
+                Frames pose(1);
+                pose.right[0]={1,0,0};pose.up[0]={0,1,0};pose.forward[0]={0,0,1};
+                pose.prim->verts[0]={drop.at("x"),drop.at("y"),drop.at("z")};
+                set_output("xforms",std::move(pose.prim));
+                set_output2("position",pos);
+                set_output2("heading",heading);
+                set_output2("energy",drop.at("energy").get<float>());
+                set_output2("impactTime",drop.at("impactTime").get<float>());
+                return;
+            }
+            if(dynamic)removeSource(s,i);
+        }
+        set_output2("position",pos);
+        set_output2("heading",heading);
+        set_output2("energy",0.f);
+        set_output2("impactTime",0.f);
+        const auto origins=centers(points,pos);
         const auto size=get_input2<vec2f>("footprint");
         const float draft=get_input2<float>("draft"),heel=get_input2<float>("tilt");
-        const float angle=radians*get_input2<float>("heading");
+        const float angle=radians*heading;
         if(!(size[0]>0.f && size[1]>0.f && heel>=0.f && heel<=1.f && std::isfinite(size[0]+size[1]+angle+draft)))
             throw std::runtime_error("FloatOnWater requires positive hull dimensions, finite pose and tilt in [0,1]");
-        if(get_input2<std::string>("response","Plane")=="Physical") {
+        if(dynamic) {
             if(origins.size()!=1)throw std::runtime_error("Physical FloatOnWater expects one hull per node");
-            physical(s,origins.front(),angle,size,draft,heel);return;
+            physical(s,speed,origins.front(),angle,size,draft,heel);return;
         }
         body.clear();
         const float sn=std::sin(angle),cs=std::cos(angle);
@@ -292,8 +339,7 @@ struct FloatOnWater : INode {
             auto strike=[&](int n) {
                 const auto& q=c[n];
                 const float slope=-(q.nx*sn+q.nz*cs);
-                return all?q.vy-v[1]/9.f+std::clamp(slope,-1.f,1.f)*
-                    (s.wakes.empty()?0.f:s.wakes.back().speed):0.f;
+                return all?q.vy-v[1]/9.f+std::clamp(slope,-1.f,1.f)*speed:0.f;
             };
             waterline[k]={c[6].y,c[7].y,c[8].y};
             impact[k]={strike(6),strike(7),strike(8)};
@@ -302,7 +348,9 @@ struct FloatOnWater : INode {
     }
 };
 ZENDEFNODE(FloatOnWater,{
-    {{"prim","surface"},{"prim","points","","Optional centre positions. Meshes and water must share a parent coordinate system."},
+    {{"prim","surface"},
+     {"WaterSource","source","","Optional WaterInteraction on this surface. Supplies position and heading, or the full drop trajectory. Physical excludes its own wake."},
+     {"prim","points","","Optional centre positions. Meshes and water must share a parent coordinate system."},
      {"vec2f","position","0,0","Single X,Z centre in metres when points is disconnected."},
      {"float","heading","0","Degrees from local +Z towards +X."},
      {"vec2f","footprint","1,2","Beam and length of the waterline in metres."},
@@ -314,7 +362,9 @@ ZENDEFNODE(FloatOnWater,{
      {"vec3f","centerOfGravity","0,0.1,0","X and Z offsets from the buoyancy centre, Y above waterline in metres."},
      {"vec2f","inertia","0,0","Roll and pitch inertia in kg m². Zero estimates from hull dimensions."},
      {"float","drag","1","Relative water resistance, from 0 to 4."}},
-    {{"prim","xforms","","Set matrixMode to TotalChange on MakeSceneNode_v2 and MergeMultiScenes. Includes mean water velocity and valid flag."}},
+    {{"prim","xforms","","Set matrixMode to TotalChange on MakeSceneNode_v2 and MergeMultiScenes. Includes mean water velocity and valid flag."},
+     {"vec2f","position"},{"float","heading"},{"float","impactTime","","Drop contact time in seconds."},
+     {"float","energy","","Drop impact energy in joules."}},
     {},{"water"}
 });
 
@@ -358,83 +408,111 @@ struct BankTerrain {
 };
 }
 
-struct WaterLake : INode {
-    uint64_t previous=0;
-    size_t minimumClusters=0;
-    float x=0,z=0,width=0;
-    std::string file;
 
-    void apply() override {
-        auto surface=get_input<PrimitiveObject>("surface");
-        const auto terrain=get_input<PrimitiveObject>("terrain");
-        auto json=descriptor(surface);
+namespace {
+struct Bed {
+    enum Mode { Lake, River } mode;
+    uint64_t key=0;
+    std::string file;
+    water::lake::Basin basin;
+    water::river::Outlet outlet=water::river::Outlet::None;
+    float level=0.f,relief=0.f;
+    unsigned blocks=0;
+
+    // A shared basin can feed several spectra. Keep the expensive bake
+    // independent of time, wind and the requested breaker height.
+    unsigned required(float height) const {
+        if(mode==River)return outlet==water::river::Outlet::None?blocks:0;
+        std::lock_guard<std::mutex> lock(mutex);
+        if(height!=lastHeight) {
+            count=water::lake::cut(basin.depth,basin.size,height,[](unsigned,unsigned,unsigned){});
+            lastHeight=height;
+        }
+        return count;
+    }
+private:
+    mutable std::mutex mutex;
+    mutable float lastHeight=-1.f;
+    mutable unsigned count=0;
+};
+
+struct TerrainBinding : IObjectClone<TerrainBinding,WaterTerrainObject> {
+    std::shared_ptr<const Bed> bed;
+    std::string file;
+    vec2f center{},direction{};
+    float width=0.f,current=0.f,height=0.f,period=0.f,foam=0.f;
+
+    void bind(Json& json) const override {
+        using water::river::Outlet;
         const auto s=water::readSettings(json);
-        if(!s.shore.file.empty() || !s.wakes.empty() || s.planetRadius>0)
-            throw std::runtime_error("Use WaterLake on a planar MakeWaterSurface before adding interactions");
+        const float h=height==-1.f?std::min(50.f,2.f*s.rmsHeight()):height;
+        if(!bed) {
+            json["shore"]={{"file",file},{"width",width},{"center",{center[0],center[1]}},
+                           {"direction",{direction[0],direction[1]}},{"period",period},{"height",h},{"foam",foam}};
+        } else {
+            if(s.planetRadius>0.f)throw std::runtime_error("WaterTerrain lakes and rivers need planar water");
+            const unsigned required=bed->required(h);
+            if(s.maxClusters<required)
+                throw std::runtime_error("WaterTerrain needs "+std::to_string(required)+
+                    " clusters. Increase maxClusters or lower terrain resolution");
+            const auto& b=bed->basin;
+            const bool lake=bed->mode==Bed::Lake;
+            const bool outlet=bed->outlet!=Outlet::None;
+            const auto wind=(lake || outlet) && std::hypot(s.wind[0],s.wind[1])>0.f?
+                s.wind:std::array<float,2>{1,0};
+            json["center"]={b.x,bed->level,b.z};json["size"]={b.width,b.width};
+            json["ellipse"]=0;json["infinite"]=bed->outlet==Outlet::Ocean;json["boundaryWidth"]=0.f;
+            auto& a=json["shore"];
+            a={{"file",bed->file},{"width",b.width},{"center",{b.x,b.z}},{"direction",wind},
+               {"period",period},{"height",h},{"foam",foam}};
+            if(lake)a["lake"]=true;
+            else {
+                a["relief"]=bed->relief;a["current"]=current;
+                if(outlet){a["outlet"]=true;a["lake"]=bed->outlet==Outlet::Lake;}
+                else a["riverBlocks"]=bed->blocks;
+            }
+        }
+        water::readSettings(json); // Validate the assembled footprint, including the outlet.
+    }
+};
+}
+
+struct WaterTerrain : INode {
+    std::shared_ptr<const Bed> cached;
+
+    void lake() {
+        if(!has_input("terrain"))throw std::runtime_error("Lake mode needs a terrain mesh");
+        const auto terrain=get_input<PrimitiveObject>("terrain");
         const auto seed=get_input2<vec2f>("seedXZ");
         const float level=get_input2<float>("waterLevel");
         const int cells=get_input2<int>("resolution");
-        float height=get_input2<float>("shoreHeight");
-        if(height==-1.f)height=std::min(50.f,2.f*s.rmsHeight());
         // Mesh identity alone misses in-place edits. Ignore presentation
         // attributes, changes to wind and the animated surface clock.
         ChannelKey stamp;
-        stamp.hash(seed);stamp.hash(level);stamp.hash(cells);stamp.hash(height);stamp.geometry(*terrain);
+        stamp.hash(seed);stamp.hash(level);stamp.hash(cells);stamp.geometry(*terrain);
         const auto key=stamp.key;
-        if(previous!=key || file.empty() || !std::filesystem::exists(std::filesystem::u8path(file))) {
+        if(!cached || cached->key!=key || cached->mode!=Bed::Lake ||
+           !std::filesystem::exists(std::filesystem::u8path(cached->file))) {
             const BankTerrain bank(terrain);
             auto b=water::lake::extract(bank.points,bank.faces,level,seed[0],seed[1],cells);
-            const unsigned required=water::lake::cut(b.depth,b.size,height,[](unsigned,unsigned,unsigned){});
-            file=water::lake::publish(b);
-            minimumClusters=required;
-            x=b.x;z=b.z;width=b.width;previous=key;
+            auto bed=std::make_shared<Bed>();
+            bed->mode=Bed::Lake;bed->key=key;
+            bed->file=water::lake::publish(b);
+            bed->level=level;bed->basin=std::move(b);
+            cached=std::move(bed);
         }
-        if(minimumClusters>s.maxClusters)
-            throw std::runtime_error("WaterLake shoreline needs "+std::to_string(minimumClusters)+
-                " clusters. Increase maxClusters or reduce the lake resolution");
-        const auto wind=std::hypot(s.wind[0],s.wind[1])>0.f?s.wind:std::array<float,2>{1,0};
-        json["center"]={x,level,z};json["size"]={width,width};
-        json["ellipse"]=0;json["infinite"]=false;json["boundaryWidth"]=0.f;
-        json["shore"]={{"file",file},{"lake",true},{"width",width},{"center",{x,z}},
-                       {"direction",wind},{"period",get_input2<float>("shorePeriod")},
-                       {"height",height},{"foam",get_input2<float>("foam")}};
-        water::readSettings(json);
-        auto out=std::make_shared<PrimitiveObject>(*surface);
-        out->userData().set2("waterSettings",json.dump());
-        set_output("surface",std::move(out));
     }
-};
-ZENDEFNODE(WaterLake,{
-    {{"prim","surface","","Connect MakeWaterSurface. The lake replaces its shape, size and center."},
-     {"prim","terrain","","Single-valued +Y terrain in water-local coordinates. Add the terrain to the scene separately."},
-     {"float","waterLevel","0","Local Y elevation of the still surface in metres."},
-     {"vec2f","seedXZ","0,0","A submerged point in the desired basin."},
-     {"int","resolution","256","Shoreline cells across the basin. Power of two from 32 to 1024."},
-     {"float","shoreHeight","-1","Incoming wave height in metres. -1 follows the spectrum, 0 disables breakers."},
-     {"float","shorePeriod","3","Seconds between breakers, from 1 to 60."},
-     {"float","foam","1","Shoreline foam strength from 0 to 2."}},
-    {{"prim","surface","","Connect to water interactions or BindMaterial."}},{},{"water"}});
 
-struct WaterRiver : INode {
-    uint64_t previous=0;
-    std::string file;
-    float x=0,y=0,z=0,width=0,relief=0;
-    unsigned blocks=0;
-
-    void apply() override {
-        auto surface=get_input<PrimitiveObject>("surface");
-        auto path=get_input<PrimitiveObject>("guide");
-        auto terrain=has_input("terrain")?get_input<PrimitiveObject>("terrain"):nullptr;
-        auto json=descriptor(surface);
-        const auto s=water::readSettings(json);
-        if(!s.shore.file.empty() || !s.wakes.empty() || s.planetRadius>0)
-            throw std::runtime_error("Use WaterRiver on a planar MakeWaterSurface before adding interactions");
+    void river() {
+        if(!has_input("guide"))throw std::runtime_error("River mode needs a guide");
+        const auto path=get_input<PrimitiveObject>("guide");
+        const auto terrain=get_input<PrimitiveObject>("terrain",nullptr);
         const bool pairs=get_input2<std::string>("guideType")=="BankPairs";
         const auto end=get_input2<std::string>("outlet");
         using water::river::Outlet;
         const auto outlet=end=="Lake"?Outlet::Lake:end=="Ocean"?Outlet::Ocean:Outlet::None;
         if(outlet!=Outlet::None && !terrain)
-            throw std::runtime_error("WaterRiver needs terrain for a lake or ocean outlet");
+            throw std::runtime_error("WaterTerrain river needs terrain for a lake or ocean outlet");
         const float full=get_input2<float>("width");
         const int cells=get_input2<int>("resolution");
         ChannelKey stamp;
@@ -442,9 +520,10 @@ struct WaterRiver : INode {
         const auto* widths=!pairs && path->verts.has_attr("width")?&path->verts.attr<float>("width"):nullptr;
         if(widths)stamp.append(*widths);else if(!pairs)stamp.hash(full);
         if(terrain)stamp.geometry(*terrain);
-        if(previous!=stamp.key || file.empty() || !std::filesystem::exists(std::filesystem::u8path(file))) {
-            if(pairs && path->size()%2)throw std::runtime_error("WaterRiver needs two vertices per bank pair");
-            if(widths && widths->size()!=path->size())throw std::runtime_error("Invalid WaterRiver width attribute");
+        if(!cached || cached->key!=stamp.key || cached->mode!=Bed::River ||
+           !std::filesystem::exists(std::filesystem::u8path(cached->file))) {
+            if(pairs && path->size()%2)throw std::runtime_error("WaterTerrain river needs two vertices per bank pair");
+            if(widths && widths->size()!=path->size())throw std::runtime_error("Invalid WaterTerrain river width attribute");
             std::vector<water::river::Station> stations;
             for(size_t i=0;i<path->size();i+=pairs?2:1) {
                 const auto& a=path->verts[i];
@@ -458,145 +537,116 @@ struct WaterRiver : INode {
             }
             const BankTerrain bank(terrain);
             auto g=water::river::bake(stations,pairs,cells,bank.points,bank.faces,outlet);
-            file=water::lake::publish(g.bed,g.channels);
-            x=g.bed.x;y=g.level;z=g.bed.z;width=g.bed.width;relief=g.relief;blocks=g.blocks;
-            previous=stamp.key;
+            auto bed=std::make_shared<Bed>();
+            bed->mode=Bed::River;bed->key=stamp.key;bed->outlet=outlet;
+            bed->file=water::lake::publish(g.bed,g.channels);
+            bed->level=g.level;bed->relief=g.relief;bed->blocks=g.blocks;
+            bed->basin.x=g.bed.x;bed->basin.z=g.bed.z;bed->basin.width=g.bed.width;
+            cached=std::move(bed);
         }
-        if(outlet==Outlet::None && s.maxClusters<blocks)
-            throw std::runtime_error("Increase maxClusters for this WaterRiver guide");
-        float height=get_input2<float>("shoreHeight");
-        if(height==-1.f)height=std::min(50.f,2.f*s.rmsHeight());
-        json["center"]={x,y,z};json["size"]={width,width};
-        json["ellipse"]=0;json["infinite"]=outlet==Outlet::Ocean;json["boundaryWidth"]=0.f;
-        const auto wind=outlet!=Outlet::None && std::hypot(s.wind[0],s.wind[1])>0.f ?
-                        s.wind:std::array<float,2>{1,0};
-        json["shore"]={{"file",file},{"width",width},{"center",{x,z}},
-                       {"relief",relief},{"current",get_input2<float>("currentSpeed")},
-                       {"direction",wind},{"period",get_input2<float>("shorePeriod")},
-                       {"height",height},{"foam",get_input2<float>("foam")}};
-        if(outlet==Outlet::None)json["shore"]["riverBlocks"]=blocks;
-        else {
-            json["shore"]["outlet"]=true;
-            json["shore"]["lake"]=outlet==Outlet::Lake;
-        }
-        water::readSettings(json);
-        auto out=std::make_shared<PrimitiveObject>(*surface);
-        out->userData().set2("waterSettings",json.dump());
-        set_output("surface",std::move(out));
+    }
+
+    void apply() override {
+        auto out=std::make_shared<TerrainBinding>();
+        const auto mode=get_input2<std::string>("mode");
+        out->height=get_input2<float>("shoreHeight");
+        out->period=get_input2<float>("shorePeriod");
+        out->foam=get_input2<float>("foam");
+        if(mode=="River") {
+            river();
+            out->current=get_input2<float>("currentSpeed");
+        } else if(mode=="Lake")lake();
+        else if(mode=="Bathymetry") {
+            cached.reset();
+            out->file=get_input2<std::string>("bathymetry");
+            out->width=get_input2<float>("mapWidth");
+            out->center=get_input2<vec2f>("center");
+            out->direction=get_input2<vec2f>("direction");
+        } else throw std::runtime_error("Unknown WaterTerrain mode");
+        out->bed=cached;
+        set_output("terrain",std::move(out));
     }
 };
-ZENDEFNODE(WaterRiver,{
-    {{"prim","surface","","Connect MakeWaterSurface before water interactions."},
-     {"prim","guide","","Ordered local vertices from upstream to downstream. Y is water elevation."},
-     {"prim","terrain","","Optional +Y terrain for depth and shore foam. Add it to the scene separately."},
+
+ZENDEFNODE(WaterTerrain,{
+    {{"enum Lake River Bathymetry","mode","Lake"},
+     {"prim","terrain","","Local +Y mesh. Required for lakes and river outlets, optional for channels. Add it to the scene separately."},
+     {"int","resolution","256","Depth cells. Power of two from 32 to 1024."},
+     {"group-line","Lake"},
+     {"float","waterLevel","0","Local still surface elevation, in metres."},
+     {"vec2f","seedXZ","0,0","A submerged point in the desired basin."},
+     {"group-line","River"},
+     {"prim","guide","","Ordered downstream centre points or left and right bank pairs."},
      {"enum Centerline BankPairs","guideType","Centerline","One point per station or consecutive left/right pairs. Pairs use their mean elevation."},
      {"enum None Lake Ocean","outlet","None","Extend into a lake or open ocean on the same terrain. End the guide in open water at the receiving water level. The last channel width sets the mixing length."},
      {"float","width","6","Full channel width in metres. A float width vertex attribute overrides this on centerlines."},
      {"float","currentSpeed","1.5","Reference downstream speed in m/s. Depth, channel width and obstacles change the local flow. Zero disables the current."},
-     {"int","resolution","256","Channel samples and depth cells. Power of two from 32 to 1024."},
-     {"float","shoreHeight","-1","Bank and rapid disturbance height in metres. -1 follows the spectrum, 0 disables surges and river foam."},
-     {"float","shorePeriod","3","Shore wave period in seconds at the outlet, from 1 to 60."},
-     {"float","foam","1","Foam on banks, around obstacles and in rapids, from 0 to 2."}},
-    {{"prim","surface","","Connect to water interactions or BindMaterial."}},{},{"water"}});
-
-struct WaterShore : INode {
-    void apply() override {
-        auto water=get_input<PrimitiveObject>("surface");
-        auto json=descriptor(water);
-        if(json.contains("shore") && json.at("shore").value("lake",false))
-            throw std::runtime_error("WaterLake already supplies bathymetry. Set shoreline waves on WaterLake.");
-        if(json.contains("shore") && (json.at("shore").contains("riverBlocks") || json.at("shore").value("outlet",false)))
-            throw std::runtime_error("Set shoreline waves on WaterRiver.");
-        auto c=get_input2<vec2f>("center"),d=get_input2<vec2f>("direction");
-        json["shore"]={{"file",get_input2<std::string>("bathymetry")},{"width",get_input2<float>("width")},
-                       {"center",{c[0],c[1]}},{"direction",{d[0],d[1]}},{"period",get_input2<float>("period")},
-                       {"height",get_input2<float>("height")},{"foam",get_input2<float>("foam")}};
-        water::readSettings(json);
-        auto out=std::make_shared<PrimitiveObject>(*water);
-        out->userData().set2("waterSettings",json.dump());
-        set_output("surface",std::move(out));
-    }
-};
-ZENDEFNODE(WaterShore,{
-    {{"prim","surface","","Connect MakeWaterSurface before buoyancy or wakes."},
-     {"readpath","bathymetry","","Square grayscale PFM. Depth in metres below still water, negative on land. First file row is minimum Z."},
-     {"vec2f","center","0,0","Map centre in local X,Z."},
-     {"float","width","100","Map width in metres."},
+     {"group-line","Bathymetry"},
+     {"readpath","bathymetry","","Square grayscale PFM. Depth below still water in metres, negative on land. First row is minimum Z."},
+     {"vec2f","center","0,0","Map centre in water X,Z."},
+     {"float","mapWidth","100","Map width in metres."},
      {"vec2f","direction","0,-1","Direction of incoming swell in local X,Z."},
-     {"float","height","1","Incident wave height in metres."},
-     {"float","period","5","Seconds between breakers. Rounded to repeat within the water loop."},
-     {"float","foam","1","Breaking foam strength from 0 to 2. Use waterFoam in the bound shader."}},
-    {{"prim","surface"}},{},{"water"}});
+     {"group-line","Breakers"},
+     {"float","shoreHeight","-1","Incident height in metres. -1 follows the spectrum. Use a positive height for depth maps."},
+     {"float","shorePeriod","3","Seconds between breakers, from 1 to 60."},
+     {"float","foam","1","Bank, rapid or breaking foam strength from 0 to 2."}},
+    {{"WaterTerrain","terrain","","Connect to the terrain input of MakeWaterSurface."}},{},{"water"}});
 
 // Both a hand placed impulse and a falling rigid object feed the same
 // transient gravity packet. No history dependency when scrubbing the shot.
-static Prim impulse(const Prim& source,Json json,const vec2f& pos,float start,float duration,
+static Json impulse(float time,float depth,const vec2f& pos,float start,float duration,
                     float radius,float strength,float foam,float aspect=0.f,vec2f axis=vec2f(0,1)) {
-    const auto s=water::readSettings(json);
-    const float age=s.time-start;
+    const float age=time-start;
     if(!(radius>=.02f && radius<=100.f && strength>=0.f && strength<=100.f &&
          duration>=.05f && duration<=60.f && foam>=0.f && foam<=1.f &&
-         std::isfinite(age+pos[0]+pos[1]) && s.depth>0.f))
+         std::isfinite(age+pos[0]+pos[1]) && depth>0.f))
         throw std::runtime_error("Invalid water impact position, dimensions or timing");
-    if(s.wakes.size()>=zeno_water_device::MaxWakes)
-        throw std::runtime_error("Water impact exceeds water source limit");
     const bool active=age>0.f && age<duration && strength>0.f;
     const float wavelength=3.f*radius,k=6.28318530718f/wavelength;
-    const float kd=std::min(30.f,k*s.depth),c=std::tanh(kd);
+    const float kd=std::min(30.f,k*depth),c=std::tanh(kd);
     const float omega=std::sqrt(9.81f*k*c);
     const float group=.5f*9.81f*(c+kd*(1.f-c*c))/omega;
     const float reach=5.f*radius+2.f*duration*group;
-    json["wakes"].push_back({{"x",pos[0]},{"z",pos[1]},{"fx",axis[0]},{"fz",axis[1]},
+    return {{"x",pos[0]},{"z",pos[1]},{"fx",axis[0]},{"fz",axis[1]},
         {"speed",0.f},{"width",radius},{"length",reach},{"wavelength",wavelength},
         {"amplitude",active?strength:0.f},{"foam",active?foam:0.f},{"phase",age},{"phaseRate",omega},
-        {"propeller",false},{"groupSpeed",group},{"impulseDuration",duration},{"entryAspect",aspect}});
-    auto out=std::make_shared<PrimitiveObject>(*source);
-    out->userData().set2("waterSettings",json.dump());
-    return out;
+        {"propeller",false},{"groupSpeed",group},{"impulseDuration",duration},{"entryAspect",aspect}};
 }
 
-struct WaterImpulse : INode {
-    void apply() override {
-        const auto source=get_input<PrimitiveObject>("surface");
-        set_output("surface",impulse(source,descriptor(source),get_input2<vec2f>("position"),
-            get_input2<float>("startTime"),get_input2<float>("duration"),get_input2<float>("radius"),
-            get_input2<float>("amplitude"),get_input2<float>("foam")));
+namespace {
+struct ImpactSource : IObjectClone<ImpactSource,WaterSourceObject> {
+    vec2f pos;
+    float start,duration,radius,strength,foam;
+    Json evaluate(const Json& surface) const override {
+        return impulse(surface.at("time"),surface.at("depth"),pos,start,duration,radius,strength,foam);
     }
 };
-ZENDEFNODE(WaterImpulse,{
-    {{"prim","surface"},{"vec2f","position","0,0","Impact position in local X and Z."},
-     {"float","startTime","0","Surface simulation time in seconds."},{"float","duration","4","Lifetime in seconds."},
-     {"float","radius","0.5","Initial footprint radius in metres."},{"float","amplitude","0.15","Height scale in metres."},
-     {"float","foam","0.6","Foam along the spreading front."}},
-    {{"prim","surface"}},{},{"water"}
-});
 
-// Vertical entry of a sinking rigid object. The same clock drives the
-// instance and the wave. Approximate the contact patch by an oriented
-// ellipse. The impulse is independent of the camera and render grid.
-struct WaterDrop : INode {
+struct EntryCache {
+    std::mutex mutex;
     water::QueryField field;
     Json last;
     float flight=0.f,relative=0.f;
-    void apply() override {
-        const auto source=get_input<PrimitiveObject>("surface");
-        const auto body=get_input<PrimitiveObject>("object");
-        const auto json=descriptor(source);
+};
+
+struct DropSource : IObjectClone<DropSource,WaterSourceObject> {
+    Prim body;
+    vec2f pos;
+    float release,height,mass,foam,duration;
+    std::shared_ptr<EntryCache> cache;
+
+    Json evaluate(const Json& json) const override {
         auto s=water::readSettings(json);
-        const auto pos=get_input2<vec2f>("position");
-        const float release=get_input2<float>("releaseTime"),height=get_input2<float>("height");
-        const float mass=get_input2<float>("mass"),foam=get_input2<float>("foam");
         const float time=s.time;
         if(body->size()<3 || !(mass>0.f && height>0.f && foam>=0.f && foam<=1.f &&
-           std::isfinite(release+height+mass+pos[0]+pos[1])) || !s.shore.file.empty() ||
-           !s.wakes.empty())
-            throw std::runtime_error("WaterDrop needs a mesh, positive height and mass, and undisturbed water");
+           std::isfinite(release+height+mass+pos[0]+pos[1])))
+            throw std::runtime_error("WaterInteraction drop needs a mesh, positive height and mass, and a valid entry position");
 
         // Take spans of the actual mesh in the principal directions of
         // its XZ projection. Centre the instance even for an offset pivot.
         vec3f lo=body->verts[0],hi=lo;
         for(const auto& v:body->verts) {
-            if(!std::isfinite(v[0]+v[1]+v[2]))throw std::runtime_error("Nonfinite WaterDrop vertex");
+            if(!std::isfinite(v[0]+v[1]+v[2]))throw std::runtime_error("Nonfinite WaterInteraction drop vertex");
             for(int j=0;j<3;++j){lo[j]=std::min(lo[j],v[j]);hi[j]=std::max(hi[j],v[j]);}
         }
         const auto center=(hi+lo)*.5f;
@@ -614,24 +664,28 @@ struct WaterDrop : INode {
             minor=std::max(minor,std::abs(z*axis[0]-x*axis[1]));
         }
         if(minor>major){std::swap(major,minor);axis=vec2f(-axis[1],axis[0]);}
-        if(!(minor>.001f && major<=100.f && major*minor>=.0004f))throw std::runtime_error("Invalid WaterDrop footprint");
+        if(!(minor>.001f && major<=100.f && major*minor>=.0004f))throw std::runtime_error("Invalid WaterInteraction drop footprint");
         const float radius=std::sqrt(major*minor);
         const float area=3.14159265f*major*minor;
         constexpr float gravity=9.81f;
         // The trajectory starts with its bottom height above mean level.
         // Bracket the intersection with the animated surface, then refine
         // the time using the signed vertical gap. Cache for random seeks.
+        std::lock_guard<std::mutex> lock(cache->mutex);
+        auto& last=cache->last;
+        auto& flight=cache->flight;
+        auto& relative=cache->relative;
         auto key=json;
         key["time"]={release,height,pos[0],pos[1]};
         if(last!=key) {
             auto sample=[&](float t) {
                 s.time=release+t;
-                auto hit=field.evaluate(s,{{pos[0],pos[1]}}).front();
-                if(!hit.valid)throw std::runtime_error("WaterDrop is outside the water surface");
+                auto hit=cache->field.evaluate(s,{{pos[0],pos[1]}}).front();
+                if(!hit.valid)throw std::runtime_error("WaterInteraction drop is outside the water surface");
                 return hit;
             };
             const float y=s.center[1]+height;
-            if(sample(0.f).y>=y)throw std::runtime_error("WaterDrop starts below the wave. Increase height.");
+            if(sample(0.f).y>=y)throw std::runtime_error("WaterInteraction drop starts below the wave. Increase height.");
             float a=0.f,b=std::sqrt(2.f*(height+6.f*s.rmsHeight())/gravity)+.01f;
             for(int i=0;i<6 && y-.5f*gravity*b*b>sample(b).y;++i)b*=1.5f;
             for(int i=0;i<16;++i) {
@@ -640,13 +694,13 @@ struct WaterDrop : INode {
             }
             flight=b;
             const auto hit=sample(flight);
-            if(y-.5f*gravity*b*b>hit.y)throw std::runtime_error("WaterDrop did not reach water");
+            if(y-.5f*gravity*b*b>hit.y)throw std::runtime_error("WaterInteraction drop did not reach water");
             const float rise=hit.vy+(hit.vx*hit.nx+hit.vz*hit.nz)/std::max(.2f,hit.ny);
             relative=std::max(0.f,gravity*flight+rise);
             last=std::move(key);
         }
         const float energy=.5f*mass*relative*relative;
-        if(!std::isfinite(energy))throw std::runtime_error("WaterDrop energy is out of range");
+        if(!std::isfinite(energy))throw std::runtime_error("WaterInteraction drop energy is out of range");
         // A finite amount of liquid participates. Limit the transfer for
         // heavy projectiles and the amplitude for steep, breaking waves.
         const float liquid=1000.f*area*radius;
@@ -654,82 +708,56 @@ struct WaterDrop : INode {
         const float amplitude=std::min(.92f*radius,std::sqrt(.095f*transferred/(1000.f*gravity*area)));
         const float aeration=foam*std::min(1.f,2.2f*amplitude/radius);
         const float start=release+flight;
-        auto surface=impulse(source,json,pos,start,get_input2<float>("duration"),radius,
+        auto entry=impulse(time,s.depth,pos,start,duration,radius,
             amplitude,aeration,std::min(8.f,major/minor),axis);
         // Quadratic drag after contact. Position and speed are continuous.
         const float t=std::clamp(time-release,0.f,flight);
         const float drag=.5f*1000.f*.65f*area/mass;
         const float travel=gravity*flight*std::max(0.f,time-start);
         const float immersion=drag>0.f?std::log1p(drag*travel)/drag:travel;
-        Frames pose(1);
-        pose.right[0]={1,0,0};pose.up[0]={0,1,0};pose.forward[0]={0,0,1};
-        pose.prim->verts[0]={pos[0]-center[0],s.center[1]+height-lo[1]-.5f*gravity*t*t-immersion,pos[1]-center[2]};
-        set_output("surface",std::move(surface));
-        set_output("xforms",std::move(pose.prim));
-        set_output2("impactTime",start);
-        set_output2("energy",energy);
+        entry["drop"]={{"x",pos[0]-center[0]},{"y",s.center[1]+height-lo[1]-.5f*gravity*t*t-immersion},
+                       {"z",pos[1]-center[2]},{"impactTime",start},{"energy",energy}};
+        return entry;
     }
 };
-ZENDEFNODE(WaterDrop,{
-    {{"prim","surface","","Connect MakeWaterSurface before other interactions."},
-     {"prim","object","","Local mesh of the sinking body. Instance this mesh with xforms."},
-     {"vec2f","position","0,0","Horizontal entry position in water coordinates."},
-     {"float","height","2","Bottom clearance above mean water level in metres at release."},
-     {"float","mass","150","Mass in kilograms."},{"float","releaseTime","0","Surface time at release in seconds."},
-     {"float","duration","3","Lifetime of the disturbance in seconds."},{"float","foam","1","Breaking foam strength."}},
-    {{"prim","surface"},{"prim","xforms"},{"float","impactTime"},{"float","energy","","Relative impact energy in joules."}},{},{"water"}
-});
 
-struct WaterWake : INode {
-    water::HullSequence sequence;
-    void apply() override {
-        auto water=get_input<PrimitiveObject>("surface");
-        auto json=descriptor(water);
-        const auto origin=get_input2<vec2f>("origin");
-        const float heading=get_input2<float>("heading"),speed=get_input2<float>("speed");
-        const float width=get_input2<float>("width"),length=get_input2<float>("length");
-        const float hull=get_input2<float>("hullLength");
-        const float wavelength=get_input2<float>("wavelength"),amplitude=get_input2<float>("amplitude");
-        const float foam=get_input2<float>("foam");
+struct HullSource : IObjectClone<HullSource,WaterSourceObject> {
+    Prim mesh,pose;
+    water::HullProfile shape;
+    vec2f origin;
+    float heading,speed,width,length,hull,wavelength,amplitude,foam,line;
+    bool animatedOrigin,propeller;
+    std::array<float,4> gains;
+
+    Json evaluate(const Json& surface) const override {
+        const float time=surface.at("time"),depth=surface.at("depth"),loop=surface.at("loopDuration");
+        const float seaLevel=surface.at("center")[1];
         if(!(speed>=0.f && width>=.01f && length>=width && wavelength>=.01f && amplitude>=0.f &&
              amplitude<=100.f && foam>=0.f && foam<=1.f && hull>=0.f && std::isfinite(speed+length+wavelength+heading+hull)))
             throw std::runtime_error("Invalid water wake dimensions, speed, heading, amplitude or foam");
-        const auto s=water::readSettings(json);
         const float fx=std::sin(heading*radians),fz=std::cos(heading*radians);
-        if(s.wakes.size()>=zeno_water_device::MaxWakes)
-            throw std::runtime_error("WaterWake limit per surface is "+std::to_string(zeno_water_device::MaxWakes));
-        const vec2f pos=get_input2<bool>("animatedOrigin")?origin:origin+vec2f(fx,fz)*(speed*s.time);
+        const vec2f pos=animatedOrigin?origin:origin+vec2f(fx,fz)*(speed*time);
         if(!std::isfinite(pos[0])||!std::isfinite(pos[1]))throw std::runtime_error("Nonfinite water wake position");
         const float k=6.28318530718f/wavelength;
-        float omega=std::sqrt(9.81f*k*std::tanh(k*s.depth));
-        if(s.loopDuration>0.f) {
-            const float fundamental=6.28318530718f/s.loopDuration;
+        float omega=std::sqrt(9.81f*k*std::tanh(k*depth));
+        if(loop>0.f) {
+            const float fundamental=6.28318530718f/loop;
             omega=std::round(omega/fundamental)*fundamental;
         }
-        json["wakes"].push_back({{"x",pos[0]},{"z",pos[1]},{"fx",fx},{"fz",fz},{"speed",speed},{"width",width},
+        Json wake={{"heading",heading},{"x",pos[0]},{"z",pos[1]},{"fx",fx},{"fz",fz},{"speed",speed},{"width",width},
                       {"length",length},{"hullLength",hull},{"wavelength",wavelength},{"amplitude",amplitude},{"foam",foam},
-                      {"phase",speed>0.f?0.f:omega*s.time},{"phaseRate",omega},{"propeller",get_input2<bool>("propeller")}});
-        const std::array<float,4> gains{get_input2<float>("bowFoam",1.f),get_input2<float>("hullFoam",1.f),
-                                        get_input2<float>("breakerFoam",1.f),get_input2<float>("propellerFoam",1.f)};
+                      {"phase",speed>0.f?0.f:omega*time},{"phaseRate",omega},{"propeller",propeller}};
         for(float gain:gains)if(!(gain>=0.f && gain<=2.f))
-            throw std::runtime_error("WaterWake foam source gains must be between 0 and 2");
-        if(gains!=std::array<float,4>{1.f,1.f,1.f,1.f})json["wakes"].back()["foamSources"]=gains;
-        if(has_input("hull")) {
-            const auto mesh=get_input<PrimitiveObject>("hull");
-            const auto& data=mesh->userData();
-            const float line=get_input2<float>("waterline",0.f);
-            auto& wake=json["wakes"].back();
-            if(data.has<std::string>("megaSurfaceSettings")) {
-                const auto asset=Json::parse(data.get2<std::string>("megaSurfaceSettings"));
-                const auto shape=sequence.sample(asset.at("source").get<std::string>(),
-                    asset.at("frame").get<double>(),mega::playbackMode(asset.value("playback",std::string("Loop"))));
+            throw std::runtime_error("WaterInteraction wake foam source gains must be between 0 and 2");
+        if(gains!=std::array<float,4>{1.f,1.f,1.f,1.f})wake["foamSources"]=gains;
+        if(mesh) {
+            if(shape.bow>shape.stern) {
                 vec3f axisX(fz,0,-fx),axisY(0,1,0),axisZ(fx,0,fz);
                 float height=-line;
-                if(has_input("hullPose")) {
-                    const auto pose=get_input<PrimitiveObject>("hullPose");
-                    if(pose->size()!=1)throw std::runtime_error("WaterWake expects one animated hull transform");
+                if(pose) {
+                    if(pose->size()!=1)throw std::runtime_error("WaterInteraction wake expects one animated hull transform");
                     axisX=pose->attr<vec3f>("r0")[0];axisY=pose->attr<vec3f>("r1")[0];axisZ=pose->attr<vec3f>("r2")[0];
-                    height=pose->verts[0][1]-(pose->has_attr("waterLevel")?pose->attr<float>("waterLevel")[0]:s.center[1]);
+                    height=pose->verts[0][1]-(pose->has_attr("waterLevel")?pose->attr<float>("waterLevel")[0]:seaLevel);
                 }
                 Json a=Json::array({shape.stern,shape.bow});
                 for(int i=0;i<water::HullProfile::count;++i) {
@@ -740,64 +768,44 @@ struct WaterWake : INode {
                 }
                 wake["profile"]=std::move(a);
             } else {
-                const auto pose=has_input("hullPose")?get_input<PrimitiveObject>("hullPose"):nullptr;
-                auto section=waterlineProfile(*mesh,line,pose,s.center[1],wake);
+                auto section=waterlineProfile(*mesh,line,pose,seaLevel,wake);
                 wake["waterline"]=std::move(section);
             }
         }
-        auto out=std::make_shared<PrimitiveObject>(*water);
-        out->userData().set2("waterSettings",json.dump());
-        set_output("surface",std::move(out));
-        set_output2("position",pos);
-        set_output2("heading",heading);
+        return wake;
     }
 };
-ZENDEFNODE(WaterWake,{
-    {{"prim","surface","","Chain WaterWake outputs to combine sources on one water surface."},
-     {"vec2f","origin","0,0","Source X,Z in local water coordinates."},
-     {"bool","animatedOrigin","0","Use origin as the current position. Otherwise advance it from time zero."},
-     {"float","heading","0","Degrees from +Z towards +X."},
-     {"float","speed","3","Speed in m/s, also shapes the wake when origin is animated. Set zero for concentric ripples."},
-     {"float","width","1","Beam at the waterline in metres."},{"float","length","15","Maximum wake reach behind the centre in metres."},
-     {"float","hullLength","0","Waterline length in metres. Zero estimates 2.7 times the beam."},
-     {"float","wavelength","1.4","Ripple wavelength or short-wave filtering scale for a moving hull, in metres."},
-     {"float","amplitude","0.08","Wave height scale in metres."},
-     {"float","foam","0.85","Contribution to the material's waterFoam attribute, from 0 to 1."},
-     {"bool","propeller","1","Include a turbulent jet and aerated trail behind powered vessels."},
-     {"prim","hull","","Local hull mesh or animated MegaGeometryAsset OBJ sequence, bow along +Z."},
-     {"prim","hullPose","","FloatOnWater transform for immersion, heel and trim. Without a pose, use the waterline."},
-     {"float","waterline","0","Local Y of the resting water plane, normally the FloatOnWater draft."},
-     {"float","bowFoam","1","Bow spray and the outward-moving shoulders of a boat wake. Gain 0 to 2."},
-     {"float","hullFoam","1","Air entrained at the hull and shed from its sides. Gain 0 to 2."},
-     {"float","breakerFoam","1","Air from steep, breaking wake crests. Gain 0 to 2."},
-     {"float","propellerFoam","1","Aeration of the propeller wash, independent of its thrust. Gain 0 to 2."}},
-    {{"prim","surface"},{"vec2f","position"},{"float","heading"}},{},{"water"}
-});
+}
 
-// Droplet instances are emitted on both sides of a moving bow. The current
-// waterline and orbital velocity set the launch frame, with deterministic
-// age and velocity per drop. No particle cache is needed to scrub the shot.
-struct WaterSpray : INode {
+struct WaterInteraction : INode {
+    water::HullSequence sequence;
+    std::shared_ptr<EntryCache> cache;
     struct Pose {
         float time,speed,width;
         vec3f bow,right,forward,impact,velocity,waterline;
     };
     std::deque<Pose> poses;
+    std::string sprayId;
     static float random(unsigned i) {
         i^=i>>16;i*=0x7feb352du;i^=i>>15;i*=0x846ca68bu;i^=i>>16;
         return float(i>>8)*(1.f/16777216.f);
     }
-    void apply() override {
-        const auto s=water::readSettings(descriptor(get_input<PrimitiveObject>("surface")));
+    void spray() {
+        if(!has_input("source") || !has_input("surface") || !has_input("xforms"))
+            throw std::runtime_error("Spray needs a surface, wake source and FloatOnWater xforms");
+        const auto source=get_input<WaterSourceObject>("source");
+        if(!std::dynamic_pointer_cast<HullSource>(source))throw std::runtime_error("Spray requires a wake source");
+        const auto json=descriptor(get_input<PrimitiveObject>("surface"));
+        const auto s=water::readSettings(json);
         auto bodies=get_input<PrimitiveObject>("xforms");
-        if(s.wakes.empty())throw std::runtime_error("WaterSpray requires a WaterWake source");
-        const auto& w=s.wakes.back();
+        const auto& w=s.wakes.at(sourceIndex(json,*source));
+        if(sprayId!=source->id){poses.clear();sprayId=source->id;}
         const int count=get_input2<int>("count");
-        const float size=get_input2<float>("radius"),lift=get_input2<float>("lift");
+        const float size=get_input2<float>("sprayRadius"),lift=get_input2<float>("lift");
         const float offset=get_input2<float>("bowOffset");
         if(!(w.width>0.f && bodies->size()==1 && count>=0 && count<=65536 &&
              std::isfinite(size+lift+offset) && size>0.f && lift>0.f))
-            throw std::runtime_error("WaterSpray requires one floating transform, positive radius and lift, and 0..65536 drops");
+            throw std::runtime_error("WaterInteraction spray requires one floating transform, positive radius and lift, and 0..65536 drops");
         if(!count || s.splashScale<=0.f) {
             poses.clear();
             auto empty=Frames(0).prim;
@@ -875,11 +883,100 @@ struct WaterSpray : INode {
         frames.prim->resize(active);
         set_output("xforms",std::move(frames.prim));
     }
+
+    void apply() override {
+        const auto mode=get_input2<std::string>("mode");
+        if(mode=="Spray"){spray();return;}
+        poses.clear();
+        std::shared_ptr<WaterSourceObject> src;
+        if(mode=="Wake") {
+            auto a=std::make_shared<HullSource>();
+            a->origin=get_input2<vec2f>("origin");
+            a->animatedOrigin=get_input2<bool>("animatedOrigin");
+            a->heading=get_input2<float>("heading");
+            a->speed=get_input2<float>("speed");
+            a->width=get_input2<float>("width");
+            a->length=get_input2<float>("length");
+            a->hull=get_input2<float>("hullLength");
+            a->wavelength=get_input2<float>("wavelength");
+            a->amplitude=get_input2<float>("amplitude");
+            a->foam=get_input2<float>("foam");
+            a->propeller=get_input2<bool>("propeller");
+            a->gains={get_input2<float>("bowFoam"),get_input2<float>("hullFoam"),
+                      get_input2<float>("breakerFoam"),get_input2<float>("propellerFoam")};
+            a->line=get_input2<float>("waterline");
+            a->mesh=get_input<PrimitiveObject>("hull",nullptr);
+            a->pose=get_input<PrimitiveObject>("hullPose",nullptr);
+            if(a->mesh && a->mesh->userData().has<std::string>("megaSurfaceSettings")) {
+                const auto asset=Json::parse(a->mesh->userData().get2<std::string>("megaSurfaceSettings"));
+                a->shape=sequence.sample(asset.at("source").get<std::string>(),
+                    asset.at("frame").get<double>(),mega::playbackMode(asset.value("playback",std::string("Loop"))));
+            }
+            src=a;
+        } else if(mode=="Impulse") {
+            auto a=std::make_shared<ImpactSource>();
+            a->pos=get_input2<vec2f>("position");a->start=get_input2<float>("startTime");
+            a->duration=get_input2<float>("duration");a->radius=get_input2<float>("radius");
+            a->strength=get_input2<float>("amplitude");a->foam=get_input2<float>("foam");
+            src=a;
+        } else if(mode=="Drop") {
+            if(!has_input("object"))throw std::runtime_error("Drop requires the local mesh of the falling object");
+            auto a=std::make_shared<DropSource>();
+            a->body=get_input<PrimitiveObject>("object");a->pos=get_input2<vec2f>("position");
+            a->release=get_input2<float>("releaseTime");a->height=get_input2<float>("height");
+            a->mass=get_input2<float>("mass");a->foam=get_input2<float>("foam");
+            a->duration=get_input2<float>("duration");
+            if(!cache)cache=std::make_shared<EntryCache>();
+            a->cache=cache;
+            src=a;
+        } else throw std::runtime_error("Unknown WaterInteraction mode");
+        src->id=get_input2<std::string>("sourceId","");
+        if(src->id.empty())src->id=myname;
+        set_output("source",std::move(src));
+    }
 };
-ZENDEFNODE(WaterSpray,{
-    {{"prim","surface","","Spray comes from the last WaterWake in the chain."},{"prim","xforms","","One FloatOnWater transform."},
-     {"int","count","128"},{"float","bowOffset","0.5","Metres ahead of the floating pivot."},
-     {"float","radius","0.012","Droplet radius in metres for a unit sphere."},{"float","lift","2","Launch speed in m/s."}},
-    {{"prim","xforms","","Instance a unit sphere with these transforms."}},{},{"water"}
+
+ZENDEFNODE(WaterInteraction,{
+    {{"enum Wake Impulse Drop Spray","mode","Wake","Connect Wake, Impulse and Drop sources to MakeWaterSurface. Spray reads the completed surface."},
+     {"string","sourceId","","Unique on this surface. Empty uses the node ID. Use explicit IDs for repeated subgraphs."},
+     {"float","foam","0.85","Foam gain from 0 to 1."},
+     {"float","amplitude","0.08","Wave height scale in metres."},
+     {"group-line","Wake"},
+     {"vec2f","origin","0,0","Source X,Z in local water coordinates."},
+     {"bool","animatedOrigin","0","Use origin as the current position. Otherwise advance it from time zero."},
+     {"float","heading","0","Degrees from +Z towards +X."},
+     {"float","speed","3","Speed in m/s, also shapes the wake when origin is animated. Set zero for concentric ripples."},
+     {"float","width","1","Beam at the waterline in metres."},{"float","length","15","Maximum wake reach behind the centre in metres."},
+     {"float","hullLength","0","Waterline length in metres. Zero estimates 2.7 times the beam."},
+     {"float","wavelength","1.4","Ripple wavelength or short-wave filtering scale for a moving hull, in metres."},
+     {"bool","propeller","1","Include a turbulent jet and aerated trail behind powered vessels."},
+     {"prim","hull","","Local hull mesh or animated MegaGeometryAsset OBJ sequence, bow along +Z."},
+     {"prim","hullPose","","FloatOnWater transform for immersion, heel and trim. Without a pose, use the waterline."},
+     {"float","waterline","0","Local Y of the resting water plane, normally the FloatOnWater draft."},
+     {"float","bowFoam","1","Bow spray and the outward-moving shoulders of a boat wake. Gain 0 to 2."},
+     {"float","hullFoam","1","Air entrained at the hull and shed from its sides. Gain 0 to 2."},
+     {"float","breakerFoam","1","Air from steep, breaking wake crests. Gain 0 to 2."},
+     {"float","propellerFoam","1","Aeration of the propeller wash, independent of its thrust. Gain 0 to 2."},
+     {"group-line","Impact"},
+     {"vec2f","position","0,0","Horizontal entry point in local X,Z."},
+     {"float","duration","4","Lifetime in seconds."},
+     {"group-line","Impulse"},
+     {"float","startTime","0","Surface time at impact in seconds."},
+     {"float","radius","0.5","Initial footprint radius in metres."},
+     {"group-line","Drop"},
+     {"prim","object","","Falling mesh. Connect this source and the resulting surface to FloatOnWater for the trajectory."},
+     {"float","height","2","Bottom clearance above mean water level in metres at release."},
+     {"float","mass","150","Mass in kilograms."},
+     {"float","releaseTime","0","Surface time at release in seconds."},
+     {"group-line","Spray"},
+     {"prim","surface","","Surface containing the selected wake."},
+     {"WaterSource","source","","Connect the wake that emits this spray."},
+     {"prim","xforms","","One FloatOnWater transform for that wake."},
+     {"int","count","128"},
+     {"float","bowOffset","0.5","Metres ahead of the floating pivot."},
+     {"float","sprayRadius","0.012","Droplet radius in metres for a unit sphere."},
+     {"float","lift","2","Launch speed in m/s."}},
+    {{"WaterSource","source","","Wake, impulse or drop for MakeWaterSurface or MakeList."},
+     {"prim","xforms","","Spray mode only. Instance a unit sphere with these transforms."}},{},{"water"}
 });
 } // namespace zeno

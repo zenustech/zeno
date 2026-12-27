@@ -15,6 +15,28 @@
 
 namespace zeno {
 
+namespace {
+// Use the same scalar expression path as connected shader nodes. This keeps
+// foam in the compact callable and lets either socket be overridden alone.
+struct WaterChannel : ShaderNodeClone<WaterChannel> {
+    std::shared_ptr<IObject> base,amount;
+    bool transmission=false;
+    int determineType(EmissionPass* em) override {
+        if(em->determineType(base.get())!=1 || em->determineType(amount.get())!=1)
+            throw zeno::Exception("ShaderWater foam controls must be scalar");
+        return 1;
+    }
+    void emitCode(EmissionPass* em) override {
+        const auto v=em->determineExpr(base.get());
+        const auto a=em->determineExpr(amount.get());
+        if(transmission)
+            em->emitCode(v+" * (1.0 - clamp(float(att_waterFoam) + float(att_waterBubbles) * "+a+", 0.0, 1.0))");
+        else
+            em->emitCode("clamp(float(att_waterFoam), 0.0, 1.0) * ("+a+" - "+v+") + "+v);
+    }
+};
+}
+
 struct ShaderFinalize : INode {
     void apply() override { emitSurface(false); }
 
@@ -53,6 +75,18 @@ protected:
             }
             switches += "bool mat_" + (input == "emission_only" ? "emissionOnly" : input) + " = " + expr + ";\n";
         }
+
+        const bool foam=water && get_input2<bool>("autoFoam",true);
+        auto channel=[&](const std::string& name,float fallback,bool transmission) -> std::shared_ptr<IObject> {
+            auto value=get_input<IObject>(name,std::make_shared<NumericObject>(fallback));
+            if(!foam || inputBounds.count(name) || has_input<ShaderObject>(name))return value;
+            WaterChannel node;
+            node.transmission=transmission;
+            node.base=std::move(value);
+            node.amount=get_input<IObject>(transmission?"bubbleOpacity":"foamRoughness",
+                std::make_shared<NumericObject>(transmission?.115f:.66f));
+            return std::make_shared<ShaderObject>(&node);
+        };
 
         auto code = em.finalizeCode({
             {1, "mat_base"},
@@ -105,7 +139,7 @@ protected:
         }, {
             get_input<IObject>("base", std::make_shared<NumericObject>(float(1.0f))),
             get_input<IObject>("basecolor", std::make_shared<NumericObject>(vec3f(1.0f))),
-            get_input<IObject>("roughness", std::make_shared<NumericObject>(float(0.4f))),
+            channel("roughness",water?.02f:.4f,false),
             get_input<IObject>("metallic", std::make_shared<NumericObject>(float(0.0f))),
             get_input<IObject>("metalColor", std::make_shared<NumericObject>(vec3f(1.0f))),
             get_input<IObject>("specular", std::make_shared<NumericObject>(float(0.5f))),//for disney principled model specular shall be 0.5
@@ -127,7 +161,7 @@ protected:
             get_input<IObject>("clearcoatRoughness", std::make_shared<NumericObject>(float(0.0f))),
             get_input<IObject>("clearcoatIOR", std::make_shared<NumericObject>(float(1.5f))),
 
-            get_input<IObject>("specTrans", std::make_shared<NumericObject>(water ? 1.f : 0.f)),
+            channel("specTrans",water?1.f:0.f,true),
             get_input<IObject>("specF0", std::make_shared<NumericObject>(water ? .02037318f : .04f)),
             get_input<IObject>("transColor", std::make_shared<NumericObject>(vec3f(1.0f))),
             get_input<IObject>("transTint", std::make_shared<NumericObject>(vec3f(1.0f))),
@@ -202,13 +236,17 @@ protected:
                                      quality == "High"  ? Sampling{.05f, .022f} :
                                      quality == "Ultra" ? Sampling{.03125f, .015625f} :
                                                           Sampling{.09f, .025f};
-            j["waterCaustics"] = {
+            const float refraction=parameter("causticStrength",1.f,0.f,4.f);
+            const float reflection=parameter("reflectionCausticStrength",0.f,0.f,8.f);
+            // Presence of this block enables the two-segment light path for
+            // every receiver, even when both strengths would evaluate to zero.
+            if (refraction>0.f || reflection>0.f) j["waterCaustics"] = {
                 {"ior", has_input<ShaderObject>("ior") ? 0.f : parameter("ior", 1.333f, 1.f, 5.f)},
                 {"lightDirection", {direction[0], direction[1], direction[2]}},
                 {"cosAngle", std::cos(parameter("causticLightAngle", 2.f, .05f, 30.f) * .01745329252f)},
-                {"strength", parameter("causticStrength", 1.f, 0.f, 4.f)},
+                {"strength", refraction},
                 {"spacing", samples.radius},
-                {"reflectionStrength", parameter("reflectionCausticStrength", 0.f, 0.f, 8.f)},
+                {"reflectionStrength", reflection},
                 {"reflectionDistance", parameter("reflectionCausticDistance", 3.2f, 0.f, 100.f)},
                 {"reflectionSpacing", samples.pitch},
                 {"reflectionRoughness", has_input<ShaderObject>("roughness") ? .02f : parameter("roughness", .02f, 0.f, 1.f)},
@@ -265,6 +303,10 @@ ZENDEFNODE(ShaderWater, {
         {"colorvec3f", "transTint", "0.68,0.91,0.96"},
         {"float", "transTintDepth", "1"},
         {"vec3f", "normal", "0,0,1"},
+        {"group-line", "Foam and bubbles"},
+        {"bool", "autoFoam", "1", "Apply foam to unconnected roughness and transmission. A connection replaces that channel."},
+        {"float", "foamRoughness", "0.66", "Roughness at full surface foam coverage."},
+        {"float", "bubbleOpacity", "0.115", "Transmission loss from submerged bubbles."},
         {"group-line", "Caustics (zero direction is Auto)"},
         {"vec3f", "causticLightDirection", "0,0,0", "World direction toward the light. Auto uses the strongest distant light or the HDR sky highlight."},
         {"float", "causticLightAngle", "2", "Half-angle in degrees for matching the light direction. The light itself sets its apparent size."},

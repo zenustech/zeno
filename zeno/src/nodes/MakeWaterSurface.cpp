@@ -2,11 +2,13 @@
 #include <zeno/types/PrimitiveObject.h>
 #include <zeno/types/StringObject.h>
 #include <zeno/types/ListObject.h>
+#include <zeno/types/WaterAuthoring.h>
 #include <zeno/funcs/PrimitiveUtils.h>
 #include <zeno/types/UserData.h>
 #include <zeno/extra/GlobalState.h>
 #include <tinygltf/json.hpp>
 #include <cmath>
+#include <map>
 #include <algorithm>
 #include <glm/gtc/quaternion.hpp>
 #include "SnowDisturbance.h"
@@ -691,168 +693,134 @@ ZENDEFNODE(MakeSnowSurface,{
      {"primitive","clumpXforms","","Connect to xforms on the dynamic scene node for clumpMesh. Keep its mesh unchanged and animate the matrices."}},{},{"primitive"},
 });
 
-struct MakeWaterSurface : INode {
+void WaterSpectrumObject::write(nlohmann::json& settings) const {
+    auto check=[](const char* name,float v,float low,float high) {
+        if(!std::isfinite(v)||v<low||v>high)
+            throw std::runtime_error(std::string("Water ")+name+" is out of range");
+        return v;
+    };
+    if(!std::isfinite(windDirection[0]+windDirection[1]) || !std::isfinite(amplitude+period+windSpeed) ||
+       resolution<0 || seed<0)throw std::runtime_error("Invalid WaterSpectrum wind or FFT grid");
+    settings["wind"]={windDirection[0],windDirection[1]};
+    settings["amplitude"]=amplitude;
+    settings["period"]=period;
+    settings["windSpeed"]=windSpeed;
+    settings["resolution"]=resolution;
+    settings["seed"]=seed;
+    if(!std::isfinite(choppiness)||choppiness<0.f||choppiness>2.f)
+        throw std::runtime_error("Water choppiness must be between 0 and 2");
+    if(choppiness>0.f)settings["choppiness"]=choppiness;
+    settings["bubbleScattering"]=check("bubbleScattering",bubbleScattering,0.f,4.f);
+    settings["splashScale"]=check("splashScale",splashScale,0.f,4.f);
+    settings["bubbleFeedback"]=check("bubbleFeedback",bubbleFeedback,0.f,2.f);
+    settings["localFlip"]=localFlip;
+    if(!std::isfinite(foamThreshold)||foamThreshold<0.f||foamThreshold>1.f||
+       !std::isfinite(foamLifetime)||foamLifetime<0.f)
+        throw std::runtime_error("Water requires a foam threshold in [0,1] and a nonnegative foam lifetime");
+    if(foamThreshold!=.24f)settings["foamThreshold"]=foamThreshold;
+    if(choppiness>0.f && foamLifetime>0.f)settings["foamLifetime"]=foamLifetime;
+    if(cascades<1 || cascades>4)throw std::runtime_error("Water requires 1 to 4 FFT cascades");
+    if(cascades>1)settings["cascades"]=cascades;
+    if(spectrum!="Phillips" && spectrum!="JONSWAP")
+        throw std::runtime_error("Water spectrum must be Phillips or JONSWAP");
+    check("salinity",salinity,0.f,40.f);
+    const float persistence=check("foamPersistence",foamPersistence,.1f,4.f);
+    const float lifetime=check("bubbleLifetime",bubbleLifetime,.1f,4.f);
+    if(!(std::abs(current[0])<=5.f && std::abs(current[1])<=5.f))
+        throw std::runtime_error("Wake current must be within +/-5 m/s on each axis");
+    if(salinity!=35.f)settings["salinity"]=salinity;
+    if(persistence!=1.f)settings["foamPersistence"]=persistence;
+    if(lifetime!=1.f)settings["bubbleLifetime"]=lifetime;
+    if(current[0]!=0.f || current[1]!=0.f)settings["current"]={current[0],current[1]};
+    check("wakeChop",wakeChop,0.f,2.f);
+    if(wakeChop>0.f)settings["wakeChop"]=wakeChop;
+    check("crestDepth",crestDepth,0.f,10.f);
+    if(crestDepth>0.f)settings["crestDepth"]=crestDepth;
+    const float spread=check("windSpread",windSpread,0.f,90.f);
+    if(spread>0.f && spread<1.f)throw std::runtime_error("Water wind spread must be zero or at least one degree");
+    if(spread>0.f)settings["windSpread"]=spread;
+    if(spectrum=="JONSWAP") {
+        settings["spectrum"]=spectrum;
+        settings["peakPeriod"]=check("peakPeriod",peakPeriod,0.f,100.f);
+        settings["peakEnhancement"]=check("peakEnhancement",peakEnhancement,1.f,7.f);
+        // The renderer measures amplitude as RMS height. Hs is four times RMS.
+        settings["amplitude"]=.25f*check("significantHeight",significantHeight,0.f,400.f);
+        // Deep-water JONSWAP growth in dimensionless fetch (Apsley,
+        // Hydraulics 3, section 3.5.1). Limit the available fetch when
+        // the wind has not persisted long enough to develop the sea.
+        const double fetch=1000.*check("windFetch",windFetch,0.f,10000.f);
+        if(fetch>0.) {
+            constexpr double g=9.81;
+            const double u=check("windSpeed",windSpeed,0.f,100.f);
+            const double seconds=3600.*check("windDuration",windDuration,0.f,8760.f);
+            if(u>0.) {
+                double x=g*fetch/(u*u);
+                if(seconds>0.)x=std::min(x,std::pow(g*seconds/(68.8*u),1.5));
+                settings["amplitude"]=.25*u*u/g*std::min(.2433,.0016*std::sqrt(x));
+                settings["peakPeriod"]=u/g*std::min(8.134,.286*std::cbrt(x));
+            } else {
+                settings["amplitude"]=0.f;
+                settings["peakPeriod"]=0.f;
+            }
+        }
+    }
+    const float swell=check("swellHeight",swellHeight,0.f,400.f);
+    if(swell>0.f) {
+        const auto& direction=swellDirection;
+        if(!std::isfinite(direction[0])||!std::isfinite(direction[1])||(!direction[0]&&!direction[1]))
+            throw std::runtime_error("Water swell requires a finite nonzero direction");
+        settings["swellHeight"]=swell;
+        const float gamma=check("swellEnhancement",swellEnhancement,0.f,7.f);
+        if(gamma>0.f) {
+            if(gamma<1.f)throw std::runtime_error("Swell peak enhancement must be zero or at least one");
+            settings["swellEnhancement"]=gamma;
+        }
+        settings["swellDirection"]={direction[0],direction[1]};
+        settings["swellPeriod"]=check("swellPeriod",swellPeriod,.1f,100.f);
+        settings["swellSpread"]=check("swellSpread",swellSpread,1.f,90.f);
+    }
+}
+
+struct WaterSpectrum : INode {
     void apply() override {
-        const auto center=get_input2<vec3f>("center");
-        const auto size=get_input2<vec2f>("size");
-        const auto wind=get_input2<vec2f>("windDirection");
-        nlohmann::json settings{{"center",{center[0],center[1],center[2]}},{"size",{size[0],size[1]}},
-            {"wind",{wind[0],wind[1]}}};
-        for(const char* name:{"time","amplitude","period","windSpeed","depth","edgePixels","boundaryWidth"}) {
-            const auto value=get_input2<float>(name);
-            if(!std::isfinite(value))throw std::runtime_error(std::string("Nonfinite water parameter: ")+name);
-            settings[name]=value;
-        }
-        const float choppiness=get_input2<float>("choppiness",0.f);
-        if(!std::isfinite(choppiness)||choppiness<0.f||choppiness>2.f)
-            throw std::runtime_error("Water choppiness must be between 0 and 2");
-        if(choppiness>0.f)settings["choppiness"]=choppiness;
-        const float foamThreshold=get_input2<float>("foamThreshold",.24f);
-        for(const char* name:{"bubbleScattering","splashScale"}) {
-            const float scale=get_input2<float>(name,1.f);
-            if(!(scale>=0.f && scale<=4.f))throw std::runtime_error(std::string(name)+" must be between 0 and 4");
-            settings[name]=scale;
-        }
-        const float feedback=get_input2<float>("bubbleFeedback",1.f);
-        if(!(feedback>=0.f && feedback<=2.f))throw std::runtime_error("Bubble feedback must be between 0 and 2");
-        settings["bubbleFeedback"]=feedback;
-        settings["localFlip"]=get_input2<bool>("localFlip",false);
-        const float foamLifetime=get_input2<float>("foamLifetime",0.f);
-        if(!std::isfinite(foamThreshold)||foamThreshold<0.f||foamThreshold>1.f||
-           !std::isfinite(foamLifetime)||foamLifetime<0.f)
-            throw std::runtime_error("Water requires a foam threshold in [0,1] and a nonnegative foam lifetime");
-        if(foamThreshold!=.24f)settings["foamThreshold"]=foamThreshold;
-        if(choppiness>0.f && foamLifetime>0.f)settings["foamLifetime"]=foamLifetime;
-        const float loop=get_input2<float>("loopDuration",0.f);
-        if(!std::isfinite(loop)||loop<0.f)throw std::runtime_error("Water loop duration must be finite and nonnegative");
-        settings["loopDuration"]=loop;
-        // Cache only a small descriptor per graph frame. The renderer retains
-        // the spectrum, FFT plan and GPU topology across descriptor changes.
-        if(get_input2<bool>("animate",false)) {
-            const auto* state=getGlobalState();
-            const double seconds=double(state->frameid)*state->frame_time+state->frame_time_elapsed;
-            settings["time"]=settings["time"].get<double>()+seconds;
-        }
-        for(const char* name:{"resolution","seed","maxClusters"}) {
-            const auto value=get_input2<int>(name);
-            if(value<0)throw std::runtime_error(std::string("Negative water parameter: ")+name);
-            settings[name]=value;
-        }
-        if(size[0]<=0||size[1]<=0)throw std::runtime_error("Water dimensions must be positive");
-        for(float value:center)if(!std::isfinite(value))throw std::runtime_error("Water center must be finite");
-        for(float value:size)if(!std::isfinite(value))throw std::runtime_error("Water size must be finite");
-        for(float value:wind)if(!std::isfinite(value))throw std::runtime_error("Water wind must be finite");
-        const auto shape=get_input2<std::string>("shape","Rectangle");
-        if(shape!="Rectangle" && shape!="Ellipse" && shape!="Infinite")
-            throw std::runtime_error("Water shape must be Rectangle, Ellipse or Infinite");
-        settings["ellipse"]=shape=="Ellipse"?1:0;
-        if(shape=="Infinite") {
-            settings["infinite"]=true;
-            const float radius=get_input2<float>("planetRadius",0.f);
-            if(!(radius>=0.f && std::isfinite(radius)))
-                throw std::runtime_error("Water planet radius must be finite and nonnegative");
-            if(radius>0.f)settings["planetRadius"]=radius;
-            if(get_input2<bool>("stabilizeRR",false))settings["stabilizeRR"]=true;
-        }
-        const int cascades=get_input2<int>("cascades",1);
-        if(cascades<1 || cascades>4)throw std::runtime_error("Water requires 1 to 4 FFT cascades");
-        if(cascades>1)settings["cascades"]=cascades;
-        const auto spectrum=get_input2<std::string>("spectrum","Phillips");
-        if(spectrum!="Phillips" && spectrum!="JONSWAP")
-            throw std::runtime_error("Water spectrum must be Phillips or JONSWAP");
-        auto parameter=[&](const char* name,float fallback,float low,float high) {
-            const float v=get_input2<float>(name,fallback);
-            if(!std::isfinite(v)||v<low||v>high)
-                throw std::runtime_error(std::string("Water ")+name+" is out of range");
-            return v;
-        };
-        if(has_input("precipitation")) {
-            const auto field=get_input<PrimitiveObject>("precipitation");
-            const auto& data=field->userData();
-            if(data.get2<std::string>("ResourceType","")!="Precipitation")
-                throw std::runtime_error("Connect MakePrecipitation to the precipitation input");
-            settings["precipitation"]=nlohmann::json::parse(data.get2<std::string>("precipitationSettings"));
-        }
-        const float salinity=parameter("salinity",35.f,0.f,40.f);
-        const float persistence=parameter("foamPersistence",1.f,.1f,4.f);
-        const float lifetime=parameter("bubbleLifetime",1.f,.1f,4.f);
-        const auto current=get_input2<vec2f>("current",vec2f(0.f));
-        if(!(std::abs(current[0])<=5.f && std::abs(current[1])<=5.f))
-            throw std::runtime_error("Wake current must be within +/-5 m/s on each axis");
-        if(salinity!=35.f)settings["salinity"]=salinity;
-        if(persistence!=1.f)settings["foamPersistence"]=persistence;
-        if(lifetime!=1.f)settings["bubbleLifetime"]=lifetime;
-        if(current[0]!=0.f || current[1]!=0.f)settings["current"]={current[0],current[1]};
-        const float wakeChop=parameter("wakeChop",0.f,0.f,2.f);
-        if(wakeChop>0.f)settings["wakeChop"]=wakeChop;
-        const float crestDepth=parameter("crestDepth",0.f,0.f,10.f);
-        if(crestDepth>0.f)settings["crestDepth"]=crestDepth;
-        const float spread=parameter("windSpread",0.f,0.f,90.f);
-        if(spread>0.f && spread<1.f)throw std::runtime_error("Water wind spread must be zero or at least one degree");
-        if(spread>0.f)settings["windSpread"]=spread;
-        if(spectrum=="JONSWAP") {
-            settings["spectrum"]=spectrum;
-            settings["peakPeriod"]=parameter("peakPeriod",0.f,0.f,100.f);
-            settings["peakEnhancement"]=parameter("peakEnhancement",3.3f,1.f,7.f);
-            // The renderer measures amplitude as RMS height. Hs is four times RMS.
-            settings["amplitude"]=.25f*parameter("significantHeight",1.f,0.f,400.f);
-            // Deep-water JONSWAP growth in dimensionless fetch (Apsley,
-            // Hydraulics 3, section 3.5.1). Limit the available fetch when
-            // the wind has not persisted long enough to develop the sea.
-            const double fetch=1000.*parameter("windFetch",0.f,0.f,10000.f);
-            if(fetch>0.) {
-                constexpr double g=9.81;
-                const double u=parameter("windSpeed",3.f,0.f,100.f);
-                const double seconds=3600.*parameter("windDuration",0.f,0.f,8760.f);
-                if(u>0.) {
-                    double x=g*fetch/(u*u);
-                    if(seconds>0.)x=std::min(x,std::pow(g*seconds/(68.8*u),1.5));
-                    settings["amplitude"]=.25*u*u/g*std::min(.2433,.0016*std::sqrt(x));
-                    settings["peakPeriod"]=u/g*std::min(8.134,.286*std::cbrt(x));
-                } else {
-                    settings["amplitude"]=0.f;
-                    settings["peakPeriod"]=0.f;
-                }
-            }
-        }
-        const float swell=parameter("swellHeight",0.f,0.f,400.f);
-        if(swell>0.f) {
-            const auto direction=get_input2<vec2f>("swellDirection",vec2f(1.f,0.f));
-            if(!std::isfinite(direction[0])||!std::isfinite(direction[1])||(!direction[0]&&!direction[1]))
-                throw std::runtime_error("Water swell requires a finite nonzero direction");
-            settings["swellHeight"]=swell;
-            const float gamma=parameter("swellEnhancement",0.f,0.f,7.f);
-            if(gamma>0.f) {
-                if(gamma<1.f)throw std::runtime_error("Swell peak enhancement must be zero or at least one");
-                settings["swellEnhancement"]=gamma;
-            }
-            settings["swellDirection"]={direction[0],direction[1]};
-            settings["swellPeriod"]=parameter("swellPeriod",10.f,.1f,100.f);
-            settings["swellSpread"]=parameter("swellSpread",10.f,1.f,90.f);
-        }
-        auto object=std::make_shared<PrimitiveObject>();
-        object->userData().set2("ResourceType",std::string("WaterSurface"));
-        object->userData().set2("ObjectName",get_input2<std::string>("objectName"));
-        object->userData().set2("waterSettings",settings.dump());
-        set_output("surface",std::move(object));
+        auto o=std::make_shared<WaterSpectrumObject>();
+        o->spectrum=get_input2<std::string>("spectrum",o->spectrum);
+        o->windDirection=get_input2<vec2f>("windDirection",o->windDirection);
+        o->windSpeed=get_input2<float>("windSpeed",o->windSpeed);
+        o->windSpread=get_input2<float>("windSpread",o->windSpread);
+        o->amplitude=get_input2<float>("amplitude",o->amplitude);
+        o->significantHeight=get_input2<float>("significantHeight",o->significantHeight);
+        o->peakPeriod=get_input2<float>("peakPeriod",o->peakPeriod);
+        o->windFetch=get_input2<float>("windFetch",o->windFetch);
+        o->windDuration=get_input2<float>("windDuration",o->windDuration);
+        o->peakEnhancement=get_input2<float>("peakEnhancement",o->peakEnhancement);
+        o->swellHeight=get_input2<float>("swellHeight",o->swellHeight);
+        o->swellDirection=get_input2<vec2f>("swellDirection",o->swellDirection);
+        o->swellEnhancement=get_input2<float>("swellEnhancement",o->swellEnhancement);
+        o->swellPeriod=get_input2<float>("swellPeriod",o->swellPeriod);
+        o->swellSpread=get_input2<float>("swellSpread",o->swellSpread);
+        o->choppiness=get_input2<float>("choppiness",o->choppiness);
+        o->foamThreshold=get_input2<float>("foamThreshold",o->foamThreshold);
+        o->crestDepth=get_input2<float>("crestDepth",o->crestDepth);
+        o->foamLifetime=get_input2<float>("foamLifetime",o->foamLifetime);
+        o->current=get_input2<vec2f>("current",o->current);
+        o->salinity=get_input2<float>("salinity",o->salinity);
+        o->foamPersistence=get_input2<float>("foamPersistence",o->foamPersistence);
+        o->bubbleLifetime=get_input2<float>("bubbleLifetime",o->bubbleLifetime);
+        o->wakeChop=get_input2<float>("wakeChop",o->wakeChop);
+        o->bubbleFeedback=get_input2<float>("bubbleFeedback",o->bubbleFeedback);
+        o->bubbleScattering=get_input2<float>("bubbleScattering",o->bubbleScattering);
+        o->splashScale=get_input2<float>("splashScale",o->splashScale);
+        o->localFlip=get_input2<bool>("localFlip",o->localFlip);
+        o->period=get_input2<float>("period",o->period);
+        o->resolution=get_input2<int>("resolution",o->resolution);
+        o->cascades=get_input2<int>("cascades",o->cascades);
+        o->seed=get_input2<int>("seed",o->seed);
+        set_output("spectrum",std::move(o));
     }
 };
-ZENDEFNODE(MakeWaterSurface,{
-    {{"group-line","Surface"},
-     {"string","objectName","Water"},
-     {"enum Rectangle Ellipse Infinite","shape","Rectangle","Infinite uses a flat or spherical ocean. Detail follows the camera and size controls UV scale."},
-     {"vec3f","center","0,0,0"},
-     {"vec2f","size","10,10","Surface dimensions in metres. Infinite water uses these for UV scale."},
-     {"float","planetRadius","0","Infinite ocean radius in metres. 0 keeps a flat horizon. Use 6371000 for Earth. The surface touches center with local +Y up."},
-     {"float","depth","1","Water depth in metres for wave dispersion."},
-     {"float","boundaryWidth","0.1","Fade displacement near the edge of a finite surface over this many metres."},
-
-     {"group-line","Animation"},
-     {"prim","precipitation","","Optional shared MakePrecipitation field. Rain also generates surface impacts."},
-     {"bool","animate","0","Add timeline time to the time offset."},
-     {"float","time","0","Simulation time in seconds, or a time offset during playback."},
-     {"float","loopDuration","0","Loop length in seconds. Zero uses continuous wave motion."},
-
+ZENDEFNODE(WaterSpectrum,{
+    {
      {"group-line","Wind waves"},
      {"enum Phillips JONSWAP","spectrum","Phillips","Wind wave model. Swell can be added to either model."},
      {"vec2f","windDirection","1,0","Local X,Z direction of travel. Symmetric Phillips waves use this as their axis."},
@@ -878,7 +846,7 @@ ZENDEFNODE(MakeWaterSurface,{
 
      {"group-line","Crests and foam"},
      {"float","choppiness","0","Move water toward wave crests. 0 disables horizontal motion, 1 is natural and 2 exaggerates crests. Steep spectra are limited."},
-     {"float","foamThreshold","0.24","Fractional area compression where whitecaps start. Lower values give more foam. Connect ShaderInputAttr waterFoam to your material."},
+     {"float","foamThreshold","0.24","Fractional area compression where whitecaps start. Lower values give more foam. ShaderWater shades this automatically."},
      {"float","crestDepth","0","Optical path length at a backlit crest in metres. Zero uses the standard crest lighting."},
      {"float","foamLifetime","0","FFT whitecap lifetime in seconds. Zero uses only current crests. Requires choppiness."},
 
@@ -892,19 +860,140 @@ ZENDEFNODE(MakeWaterSurface,{
      {"float","wakeChop","0","Lateral compression of dispersive ship waves from 0 to 2. Zero preserves the linear wake."},
      {"float","bubbleFeedback","1","Wake bubble drag transferred to the surrounding water, from 0 to 2. Zero disables feedback."},
      {"float","bubbleScattering","1","Submerged bubble scattering strength from 0 to 4. Zero disables the aerated layer."},
-     {"float","splashScale","1","WaterSpray particle strength from 0 to 4. Zero disables spray."},
+     {"float","splashScale","1","Spray particle strength from 0 to 4. Zero disables spray."},
      {"bool","localFlip","0","Offline 3D particle and pressure simulation around the longest moving wake. Extra GPU time and memory."},
 
      {"group-line","FFT grid"},
      {"float","period","12","Largest FFT tile length in metres. Use a tile longer than the longest peak wavelength."},
      {"int","resolution","256","Grid samples per side of each cascade. Choose a power of two from 32 to 2048."},
      {"int","cascades","1","Use 1 to 4 FFT grids. Period is the largest grid length. Each additional grid covers one eighth of the previous length."},
-     {"int","seed","42","Random wave phases. Keep the same seed to compare settings."},
+     {"int","seed","42","Random wave phases. Keep the same seed to compare settings."}},
+    {{"WaterSpectrum","spectrum"}},{},{"water"}
+});
+
+namespace {
+WaterSpectrumObject waterPreset(const std::string& name) {
+    WaterSpectrumObject o;
+    if(name=="Pond")return o;
+    if(name=="Still"){o.amplitude=0.f;return o;}
+    if(name=="Lake"){
+        o.salinity=0.f;o.amplitude=.035f;o.period=48.f;o.windSpeed=5.f;o.cascades=2;
+        return o;
+    }
+    if(name!="Coastal" && name!="Ocean" && name!="Storm")
+        throw std::runtime_error("Unknown water preset");
+    o.spectrum="JONSWAP";
+    o.period=512.f;o.cascades=4;o.choppiness=1.f;o.foamLifetime=1.5f;
+    o.windSpeed=name=="Storm"?18.f:name=="Ocean"?10.f:6.f;
+    o.significantHeight=name=="Storm"?4.f:name=="Ocean"?1.6f:.55f;
+    return o;
+}
+
+void attachSources(nlohmann::json& settings,const std::shared_ptr<IObject>& input) {
+    std::map<std::string,std::shared_ptr<WaterSourceObject>> sources;
+    auto add=[&](const std::shared_ptr<IObject>& item) {
+        auto src=std::dynamic_pointer_cast<WaterSourceObject>(item);
+        if(!src)throw std::runtime_error("Expected WaterInteraction or a list of WaterInteraction sources");
+        if(!sources.emplace(src->id,src).second)
+            throw std::runtime_error("Duplicate water source ID: "+src->id);
+    };
+    if(auto list=std::dynamic_pointer_cast<ListObject>(input)) {
+        for(const auto& item:list->arr)add(item);
+    } else add(input);
+    if(sources.size()>WaterSourceObject::capacity)
+        throw std::runtime_error("A water surface supports up to eight wakes and impacts combined");
+    if(sources.empty())return;
+    auto wakes=nlohmann::json::array();
+    for(const auto& [id,src]:sources) {
+        auto wake=src->evaluate(settings);
+        wake["sourceId"]=id;
+        wakes.push_back(std::move(wake));
+    }
+    settings["wakes"]=std::move(wakes);
+}
+}
+
+struct MakeWaterSurface : INode {
+    void apply() override {
+        const auto center=get_input2<vec3f>("center");
+        const auto size=get_input2<vec2f>("size");
+        nlohmann::json settings{{"center",{center[0],center[1],center[2]}},{"size",{size[0],size[1]}}};
+        if(has_input("spectrum"))get_input<WaterSpectrumObject>("spectrum")->write(settings);
+        else waterPreset(get_input2<std::string>("preset","Pond")).write(settings);
+        for(const char* name:{"time","depth","edgePixels","boundaryWidth"}) {
+            const auto value=get_input2<float>(name);
+            if(!std::isfinite(value))throw std::runtime_error(std::string("Nonfinite water parameter: ")+name);
+            settings[name]=value;
+        }
+        const float loop=get_input2<float>("loopDuration",0.f);
+        if(!std::isfinite(loop)||loop<0.f)throw std::runtime_error("Water loop duration must be finite and nonnegative");
+        settings["loopDuration"]=loop;
+        // Cache only a small descriptor per graph frame. The renderer retains
+        // the spectrum, FFT plan and GPU topology across descriptor changes.
+        if(get_input2<bool>("animate",false)) {
+            const auto* state=getGlobalState();
+            const double seconds=double(state->frameid)*state->frame_time+state->frame_time_elapsed;
+            settings["time"]=settings["time"].get<double>()+seconds;
+        }
+        const int limit=get_input2<int>("maxClusters");
+        if(limit<0)throw std::runtime_error("Negative water cluster budget");
+        settings["maxClusters"]=limit;
+        if(size[0]<=0||size[1]<=0)throw std::runtime_error("Water dimensions must be positive");
+        for(float value:center)if(!std::isfinite(value))throw std::runtime_error("Water center must be finite");
+        for(float value:size)if(!std::isfinite(value))throw std::runtime_error("Water size must be finite");
+        const auto shape=get_input2<std::string>("shape","Rectangle");
+        if(shape!="Rectangle" && shape!="Ellipse" && shape!="Infinite")
+            throw std::runtime_error("Water shape must be Rectangle, Ellipse or Infinite");
+        settings["ellipse"]=shape=="Ellipse"?1:0;
+        if(shape=="Infinite") {
+            settings["infinite"]=true;
+            const float radius=get_input2<float>("planetRadius",0.f);
+            if(!(radius>=0.f && std::isfinite(radius)))
+                throw std::runtime_error("Water planet radius must be finite and nonnegative");
+            if(radius>0.f)settings["planetRadius"]=radius;
+            if(get_input2<bool>("stabilizeRR",false))settings["stabilizeRR"]=true;
+        }
+        if(has_input("precipitation")) {
+            const auto field=get_input<PrimitiveObject>("precipitation");
+            const auto& data=field->userData();
+            if(data.get2<std::string>("ResourceType","")!="Precipitation")
+                throw std::runtime_error("Connect MakePrecipitation to the precipitation input");
+            settings["precipitation"]=nlohmann::json::parse(data.get2<std::string>("precipitationSettings"));
+        }
+        if(has_input("terrain"))get_input<WaterTerrainObject>("terrain")->bind(settings);
+        if(has_input("interactions"))attachSources(settings,get_input("interactions"));
+        auto object=std::make_shared<PrimitiveObject>();
+        object->userData().set2("ResourceType",std::string("WaterSurface"));
+        object->userData().set2("ObjectName",get_input2<std::string>("objectName"));
+        object->userData().set2("waterSettings",settings.dump());
+        set_output("surface",std::move(object));
+    }
+};
+ZENDEFNODE(MakeWaterSurface,{
+    {{"group-line","Surface"},
+     {"string","objectName","Water"},
+     {"enum Rectangle Ellipse Infinite","shape","Rectangle","Infinite uses a flat or spherical ocean. Detail follows the camera and size controls UV scale."},
+     {"vec3f","center","0,0,0"},
+     {"vec2f","size","10,10","Surface dimensions in metres. Infinite water uses these for UV scale."},
+     {"float","planetRadius","0","Infinite ocean radius in metres. 0 keeps a flat horizon. Use 6371000 for Earth. The surface touches center with local +Y up."},
+     {"float","depth","1","Water depth in metres for wave dispersion."},
+     {"float","boundaryWidth","0.1","Fade displacement near the edge of a finite surface over this many metres."},
+
+     {"group-line","Environment"},
+     {"enum Still Pond Lake Coastal Ocean Storm","preset","Pond","Wave preset when spectrum is disconnected. Select shape and water depth separately."},
+     {"WaterSpectrum","spectrum","","Optional WaterSpectrum overrides the preset."},
+     {"WaterTerrain","terrain","","Optional lake, river or depth map. Lakes and rivers define the footprint."},
+     {"object","interactions","","WaterInteraction source or MakeList of up to eight unique sources."},
+     {"prim","precipitation","","Optional shared MakePrecipitation field. Rain also generates surface impacts."},
+     {"group-line","Animation"},
+     {"bool","animate","0","Add timeline time to the time offset."},
+     {"float","time","0","Simulation time in seconds, or a time offset during playback."},
+     {"float","loopDuration","0","Loop length in seconds. Zero uses continuous wave motion."},
 
      {"group-line","Rendering"},
      {"float","edgePixels","2","Target tessellation edge length in pixels. Smaller values request finer geometry."},
      {"int","maxClusters","8192","Maximum geometry clusters per surface. The renderer can coarsen tessellation to fit."},
      {"bool","stabilizeRR","0","Experimental. Reduce brightness seams on infinite water during camera movement at native DLSS-RR resolution."}},
-    {"surface"},{},{"primitive"},
+    {{"prim","surface"}},{},{"water"},
 });
 }

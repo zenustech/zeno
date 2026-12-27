@@ -17,7 +17,7 @@ QSet<QString> lightCameraNodes({
     "LightNode", "BindLight", "ProceduralSky", "HDRSky", "SkyComposer", "SetPhysicalCamera",
     });
 
-std::set<std::string> matNodeNames = {"ShaderFinalize", "ShaderVolume", "ShaderVolumeHomogeneous"};
+std::set<std::string> matNodeNames = {"ShaderFinalize", "ShaderWater", "ShaderVolume", "ShaderVolumeHomogeneous"};
 
 static QString nameMangling(const QString& prefix, const QString& ident) {
     if (prefix.isEmpty())
