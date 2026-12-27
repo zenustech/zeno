@@ -149,6 +149,7 @@ using Vertex = float3;
 
 struct PathTracerState
 {
+    bool hasTimelineMaterial = false;
     raii<CUdeviceptr>              d_uniforms;
 
     raii<CUstream>                       stream;
@@ -870,6 +871,7 @@ static void createSBT( PathTracerState& state, bool raygen=false)
 
     std::vector<HitGroupRecord> hitgroup_records(hitgroup_record_count);
     defaultScene.waterProjections.clear();
+    state.hasTimelineMaterial = false;
     std::vector<CallablesRecord> callable_records(shader_count);
 
     // Store a single contiguous parameter block after the callable records.
@@ -938,6 +940,8 @@ static void createSBT( PathTracerState& state, bool raygen=false)
                 rec.data.shadowClosestHit = json.value("shadowClosestHit",false);
                 rec.data.sunInterface = shader_ref.core->materialOcclusionClosestHit && !rec.data.shadowClosestHit && json.contains("waterCaustics");
                 rec.data.shadowTransparency = json.value("shadowTransparency",-1.f);
+                rec.data.additiveEmission = json.value("additiveEmission",false);
+                state.hasTimelineMaterial |= json.value("usesSceneFrame",false);
 
                 auto hasomm = json.contains("omm");
                 auto& jomm = hasomm? json["omm"] : nlohmann::json();
@@ -3276,6 +3280,11 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
 #endif
     }
     state.params.cluster_debug_view=debugView;
+    if (state.hasTimelineMaterial && state.params.sceneFrame != defaultScene.frameid) {
+        state.params.subframe_index = 0;
+        state.params.history_samples = 0;
+    }
+    state.params.sceneFrame = defaultScene.frameid;
     finalizeLightSelectionWeights(state);
 #if defined(ZENO_WITH_SHARC) && ZENO_WITH_SHARC
     // Primary-hit diagnostic colors do not consume or update radiance caches.

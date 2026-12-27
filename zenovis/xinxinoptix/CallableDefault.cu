@@ -118,6 +118,7 @@ extern "C" __device__ MatOutput __direct_callable__evalmat(cudaTextureObject_t z
     auto att_rayLength = attrs.rayLength;
     auto att_isBackFace = attrs.isBackFace;
     auto att_isShadowRay = attrs.isShadowRay;
+    const float att_incidence = dot(attrs.V, vec3(attrs.wldNorm));
 
     vec3 b = normalize(cross(attrs.T, attrs.N));
     vec3 t = normalize(cross(attrs.N, b));

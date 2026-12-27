@@ -185,6 +185,17 @@ static __forceinline__ __device__ bool indexedClusterHit()
 #endif
 }
 
+// Constant-fold both hit programs for additive mesh bindings. Other geometry
+// types keep their existing runtime switch and the same material graph ABI.
+static __forceinline__ __device__ bool additiveLayer(const HitGroupData* data)
+{
+#ifdef ZENO_ADDITIVE_ONLY
+    return true;
+#else
+    return data->additiveEmission;
+#endif
+}
+
 template<bool ClosestHit>
 __forceinline__ __device__ void evaluateShadowCutout()
 {
@@ -211,6 +222,10 @@ __forceinline__ __device__ void evaluateShadowCutout()
             if(coverage<=0.f||(coverage<1.f&&rnd(prd->seed)>=coverage)){ignoreShadowIntersection<ClosestHit>(prd);return;}
         }
         prd->attanuation={};stopShadowIntersection<ClosestHit>(prd);return;
+    }
+    if (additiveLayer(rt_data)) {
+        ignoreShadowIntersection<ClosestHit>(prd);
+        return;
     }
     bool opaque = rt_data->opacity == +1.0f;
     bool useomm = rt_data->opacity == -1.0f;
@@ -1142,6 +1157,14 @@ extern "C" __global__ void __closesthit__radiance()
     } else {
         mats = surfaceMaterial(rt_data, attrs, prd->textureConeWidth, prd->textureConeSpread,
                                prd->depth == 0 ? &prd->primaryTextureMissing : nullptr);
+        if (additiveLayer(rt_data)) {
+            // Integrate thin luminous layers in front of the next opaque hit.
+            // Leave the first solid surface responsible for depth and RR guides.
+            if (!prd->test_distance) prd->emission += static_cast<float3>(mats.emission);
+            prd->_tmin_ = optixGetRayTmax();
+            prd->alphaHit = true;
+            return;
+        }
     }
 
     // Scattering through a translucent crest changes the BSDF weights,

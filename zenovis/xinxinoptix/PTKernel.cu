@@ -757,7 +757,7 @@ extern "C" __global__ void __raygen__rg()
             ray_direction = prd.direction;
 
             {
-                auto temp_radiance = prd.radiance * _attenuation;
+                auto temp_radiance = (prd.radiance + prd.emission) * _attenuation;
 
                 float upperBound = prd.fromDiff?10.0f:1000.0f;
                 float3 clampped = clamp(vec3(temp_radiance), vec3(0), vec3(10.0f));

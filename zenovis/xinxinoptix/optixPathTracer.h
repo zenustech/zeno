@@ -162,6 +162,7 @@ struct Params
     uint32_t subframe_index;
     uint32_t history_samples; // Effective history weight, independent of the RNG sequence.
     uint16_t     frame_time;
+    uint32_t     sceneFrame;
     float3*      accum_buffer;
     float3*      accum_buffer_D;
     float3*      accum_buffer_S;
@@ -314,6 +315,7 @@ struct HitGroupData
     bool shadowClosestHit=false;
     bool sunInterface=false;
     bool waterGeometry=false;
+    bool additiveEmission=false;
     uchar3 maskRGB{};
     float shadowTransparency = -1.f;
     const unsigned* materialValues = nullptr;

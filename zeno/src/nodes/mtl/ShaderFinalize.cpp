@@ -200,6 +200,7 @@ protected:
         mtl->frag = std::move(code);
 
         nlohmann::json j;
+        if (em.usesSceneFrame) j["usesSceneFrame"] = true;
         // AOV color is constant per material and independent of the BSDF.
         const auto mask = get_input2<vec3i>("mask_value", vec3i(0));
         if (mask[0] || mask[1] || mask[2])
@@ -213,6 +214,11 @@ protected:
         }
         if (mayReceiveShadow)
             j["opacity"] = 2.0f;
+        if (get_input2<bool>("additiveEmission", false)) {
+            j["additiveEmission"] = true;
+            j["opacity"] = 0.f;
+            j["shadowTransparency"] = 1.f;
+        }
         const auto caustic = get_input2<std::string>("caustic:", "none");
         j["causticReceiver"] = caustic == "receiver";
         j["causticCaster"] = caustic == "caster";
@@ -379,6 +385,7 @@ ZENDEFNODE(ShaderFinalize, {
         {"float", "emissionIntensity", "1"},
         {"colorvec3f", "emission", "0,0,0"},
         {"bool", "emission_only", "0"},
+        {"bool", "additiveEmission", "0", "Add emission along the ray and continue through the surface without shading or casting a shadow."},
         {"vec3f", "reflectance", "1,1,1"},
         {"float", "opacity", "0"},
         {"float", "thickness", "0.0"},
