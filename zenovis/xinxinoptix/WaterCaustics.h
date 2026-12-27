@@ -128,7 +128,7 @@ struct WaveField {
         const auto rain=sampleRain(s,q.x,q.y,variance);
         wave.height+=rain.height;wave.dx+=rain.dx;wave.dz+=rain.dz;
         applyBoundary(s,q.x,q.y,wave,chop?&d:nullptr);
-        if(hasShore(s) || s.wakeCount || s.flow.cells)
+        if(hasShore(s) || s.wakeCount || s.flow.cells || s.ice.amount>0.f)
             addInteraction(s,q.x,q.y,wave,&d);
         if(chop)d.slopes(wave.dx,wave.dz);
         displacement=make_float3(d.x,wave.height,d.z);

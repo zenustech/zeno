@@ -4,6 +4,7 @@
 #include "WaterKelvin.cuh"
 #include "WaterTimeline.cuh"
 #include "WaterSwash.cuh"
+#include "WaterIce.cuh"
 #include <cufft.h>
 #include <limits>
 #include <cfloat>
@@ -70,6 +71,7 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
         wave=sample(s,x,z,lateral?&d:nullptr);
         if((!lateral && !s.ocean.radius) || rest){best=0.f;break;}
         if(s.shore.cells)addShore(s.shore,x,z,wave,nullptr,nullptr,nullptr,&d);
+        freezeWater(s,x,z,wave,&d,nullptr,nullptr,nullptr,nullptr);
         auto delta=make_float3(d.x,wave.height,d.z);
         if(s.ocean.radius>0.f)delta=planetFrame(planetUpAt(s,x,z),delta);
         const float ex=(x-target.x)+delta.x,ez=(z-target.z)+delta.z;
@@ -87,7 +89,7 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
             x=target.x-delta.x;z=target.z-delta.z;
         }
     }
-    if(s.shore.cells && (lateral || s.ocean.radius>0.f) && !rest) {
+    if((s.shore.cells || s.ice.amount>0.f) && (lateral || s.ocean.radius>0.f) && !rest) {
         d={};wave=sample(s,x,z,&d);
     }
     Surface rate=s;rate.field=rates;rate.rain={};
@@ -105,7 +107,7 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
         applyBoundary(s,x,z,dv,nullptr);
         v.y+=dv.height;
     }
-    addInteraction(s,x,z,wave,&d,nullptr,nullptr,&v);
+    const float liquid=addInteraction(s,x,z,wave,&d,nullptr,nullptr,&v);
     d.slopes(wave.dx,wave.dz);
     const bool valid=best<=16.f*tol*tol && contains(s,x,z);
     float restY=s.center[1];
@@ -123,7 +125,7 @@ __global__ void query(Surface s,const float4* rates,const Probe* probes,Contact*
         const float f=cu-j,b=cw-l;
         restY+=(1-b)*((1-f)*p[0].x+f*p[1].x)+b*((1-f)*p[m].x+f*p[m+1].x);
         const auto cell=shore::riverbank::at({riverBed,m},cu,cw);
-        float vx=cell.y*current,vz=cell.z*current;
+        float vx=cell.y*current*liquid,vz=cell.z*current*liquid;
         if(influence) {
             const auto* a=influence+l*m+j;
             const float weight=(1-b)*((1-f)*a[0]+f*a[1])+b*((1-f)*a[m]+f*a[m+1]);
@@ -156,7 +158,7 @@ struct QueryField::Impl {
     Buffer<float4> field;
     shore::Swash swash;
     flow::Timeline interaction;
-    Buffer<unsigned char> currents;
+    Buffer<unsigned char> currents,ice;
     Buffer<float4> bathymetry,surf;
     std::array<Buffer<float>,MaxWakes> wakeHeights;
     std::array<kelvin::Cache,MaxWakes> wakes;
@@ -221,6 +223,8 @@ struct QueryField::Impl {
             surface.shore=swash.update(s,surf.data,nullptr,stream);
             check(cudaGetLastError());
         }
+        ice.reserve(shore::iceBytes(s.ice,surface.shore.size));
+        shore::prepareIce(surface,s,&swash,ice.data,stream);
         surface.wakeCount=unsigned(s.wakes.size());
         const auto frame=interaction.plan(s);
         if(frame.mask) {

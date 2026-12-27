@@ -9,6 +9,7 @@
 #include "WaterWhitewater.cuh"
 #include "WaterTimeline.cuh"
 #include "WaterSwash.cuh"
+#include "WaterIce.cuh"
 #include "ClusterRuntime.h"
 #include "AllocatorBudget.h"
 #include "OtkGeometryPool.h"
@@ -31,7 +32,7 @@ bool Settings::operator==(const Settings& b) const {
     if(planetRadius!=b.planetRadius || rainRate!=b.rainRate || rainDropSize!=b.rainDropSize || (rainRate>0.f &&
        (weather.time!=b.weather.time || weather.seed!=b.weather.seed || weather.loopDuration!=b.weather.loopDuration)) ||
        wakeChop!=b.wakeChop || crestDepth!=b.crestDepth ||
-       !(fall==b.fall) || !(shore==b.shore) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
+       !(fall==b.fall) || !(shore==b.shore) || !(ice==b.ice) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
        bubbleScattering!=b.bubbleScattering || bubbleFeedback!=b.bubbleFeedback ||
        (!wakes.empty() && !(conditions==b.conditions)) ||
        waterlines!=b.waterlines || profiles!=b.profiles || foamSources!=b.foamSources)return false;
@@ -113,6 +114,7 @@ std::array<float,4> wakeBounds(const Settings& s,const zeno_water_device::Wake& 
     return {x.first,z.first,x.second,z.second};
 }
 bool sameTopology(const Settings& a,const Settings& b) {
+    if(a.ice.thickness!=b.ice.thickness)return false;
     if(a.planetRadius!=b.planetRadius || !(a.fall==b.fall) || !(a.shore==b.shore) || a.rainExtent()!=b.rainExtent() || a.rainRate!=b.rainRate)return false;
     // The ocean selector uses the spectrum's slope and curvature. Advancing
     // wave time alone still allows both kinds of water to reuse the cut.
@@ -301,7 +303,7 @@ struct Runtime::Impl {
         struct ShipWave { Buffer heights,whitewater;kelvin::Cache cache; };
         Buffer patches,surfaces,arguments,clas,clasHandles,gas,gasHandle,gasArgs,tessellationInputs,tessellationStats,tessellationTotal,instanceTransforms;
         std::vector<std::unique_ptr<Buffer>> fields;
-        std::vector<std::unique_ptr<Buffer>> surf,flowFields;
+        std::vector<std::unique_ptr<Buffer>> surf,flowFields,iceFields;
         std::vector<FallSettings> fallCache;
         std::vector<std::array<std::unique_ptr<ShipWave>,zeno_water_device::MaxWakes>> shipWaves;
         std::vector<float> fieldTimes,fieldLoopDurations,fieldFoamLifetimes;
@@ -631,7 +633,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     while(b.fields.size()<settings.size()) {
         b.fields.push_back(std::make_unique<Buffer>());
         b.shipWaves.emplace_back();
-        b.surf.emplace_back();b.flowFields.emplace_back();b.fallCache.emplace_back();
+        b.surf.emplace_back();b.flowFields.emplace_back();b.iceFields.emplace_back();b.fallCache.emplace_back();
         b.fieldTimes.push_back(std::numeric_limits<float>::quiet_NaN());
         b.fieldLoopDurations.push_back(0);b.fieldFoamLifetimes.push_back(0);b.fieldGenerations.push_back(0);
         b.fieldFoamShapes.push_back({});
@@ -668,7 +670,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         std::copy(view.right.begin(),view.right.end(),t.right);std::copy(view.up.begin(),view.up.end(),t.up);std::copy(view.front.begin(),view.front.end(),t.front);t.tanX=view.tanX;t.tanY=view.tanY;
         t.choppiness=p.spectra[i]->strength(s.choppiness);
         t.projection=view.projection;t.amplitude=s.rmsHeight()+.125f*s.wakeAmplitude();t.edgePixels=s.edgePixels;t.ellipse=s.ellipse;t.capacity=s.maxClusters;t.offset=offset;t.hashOffset=hashCapacity;
-        t.amplitude+=s.rainExtent();
+        t.amplitude+=s.rainExtent()+.02f*s.ice.thickness;
         // The planar selector bounds displacement by eight amplitudes.
         // A sloping feeder can still rise metres above a glassy receiver.
         if(s.shore.outlet)t.amplitude+=.125f*s.shore.relief;
@@ -889,6 +891,16 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
             if(surf){surf->release(p.stream);surf.reset();}
             if(map){map->cells.release(p.stream);map.reset();}
         }
+        auto& ice=b.iceFields[i];
+        const auto iceSize=shore::iceBytes(s.ice,d.shore.size);
+        if(iceSize) {
+            if(!ice)ice=std::make_unique<Buffer>();
+            ice->reserve(iceSize,p.stream);
+        } else if(ice) {
+            ice->release(p.stream);ice.reset();
+        }
+        shore::prepareIce(d,b.settings[i],map?&map->solver:nullptr,
+                          ice?ptr<unsigned char>(ice->p):nullptr,p.stream);
         d.wakeCount=unsigned(s.wakes.size());
         auto& interaction=p.flows[i];
         auto& output=b.flowFields[i];
@@ -1073,8 +1085,9 @@ void Runtime::commitMotion() {
         const auto bytes=size_t(surface.resolution)*surface.resolution*surface.cascades*sizeof(float4);
         const auto profileBytes=surface.fall.count*sizeof(float4);
         const auto fallBytes=profileBytes+(surface.fall.impact?FallMapSize*FallMapSize*sizeof(float):0);
+        const auto iceBytes=shore::iceBytes(bank.settings[i].ice,surface.shore.size);
         if(!sameFields) {
-            size_t total=bytes+fallBytes+size_t(surface.shore.size)*surface.shore.size*sizeof(float4);
+            size_t total=bytes+fallBytes+size_t(surface.shore.size)*surface.shore.size*sizeof(float4)+iceBytes;
             if(surface.flow.cells)total+=flow::outputBytes;
             for(unsigned j=0;j<surface.wakeCount;++j)
                 if(surface.wakes[j].grid.heights)total+=kelvin::gridBytes;
@@ -1114,6 +1127,12 @@ void Runtime::commitMotion() {
             grid.heights=ptr<const float>(dst);
             dst+=kelvin::gridBytes;
         }
+        if(iceBytes) {
+            if(!sameFields)check(cudaMemcpyAsync(ptr<void>(dst),ptr<void>(bank.iceFields[i]->p),
+                                                iceBytes,cudaMemcpyDeviceToDevice,0));
+            if(surface.ice.bed)surface.ice.bed=ptr<const float2>(dst);
+            if(surface.ice.mask)surface.ice.mask=ptr<const unsigned char>(dst+size_t(surface.shore.size)*surface.shore.size*sizeof(float2));
+        }
         surface.foamLifetime=0.f; // Previous positions never sample whitecap history.
         surface.field=ptr<const float4>(p.motionFields[i]->p);p.motionUpload.data[i]=surface;
     }
@@ -1145,6 +1164,7 @@ Statistics Runtime::statistics() const {
         for(const auto& field:b.fields)s.bytes+=field->bytes;
         for(const auto& surf:b.surf)if(surf)s.bytes+=surf->bytes;
         for(const auto& output:b.flowFields)if(output)s.bytes+=output->bytes;
+        for(const auto& output:b.iceFields)if(output)s.bytes+=output->bytes;
         for(const auto& ships:b.shipWaves)for(const auto& ship:ships)if(ship)s.bytes+=ship->heights.bytes+ship->whitewater.bytes;
     }
     for(const auto& spectrum:p.spectra)if(spectrum)s.bytes+=spectrum->initial.bytes+spectrum->workspace.bytes;

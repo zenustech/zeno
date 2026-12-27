@@ -200,7 +200,19 @@ struct FallSettings {
             mist==b.mist && spray==b.spray && foam==b.foam && stations==b.stations;
     }
 };
+struct IceSettings {
+    bool enabled=false;
+    float amount=0.f,thickness=0.f,patchSize=0.f,shore=0.f,flow=0.f,slush=0.f;
+    unsigned seed=0,width=0,height=0;
+    std::vector<unsigned char> mask;
+    bool operator==(const IceSettings& b) const {
+        return enabled==b.enabled && amount==b.amount && thickness==b.thickness && patchSize==b.patchSize &&
+            shore==b.shore && flow==b.flow && slush==b.slush && seed==b.seed &&
+            width==b.width && height==b.height && mask==b.mask;
+    }
+};
 struct Settings {
+    IceSettings ice;
     FallSettings fall;
     std::array<float,3> center{0,0,0};
     std::array<float,2> size{10,10}, wind{1,0};
@@ -223,7 +235,7 @@ struct Settings {
     // Eight times the extent scale bounds the short-lived central rebound.
     float rainExtent() const { return rainRate>0.f?.0004f*rainDropSize:0.f; }
     float extentScale() const {
-        return rmsHeight()+wakeAmplitude()+rainExtent()+(shore.file.empty()?0.f:shore.height)+
+        return rmsHeight()+wakeAmplitude()+rainExtent()+.02f*ice.thickness+(shore.file.empty()?0.f:shore.height)+
                (shore.outlet?.125f*shore.relief:0.f);
     }
     zeno_water_device::Rain rainField(double offset=0.) const {
@@ -432,12 +444,34 @@ Settings readSettings(const Json& json) {
         if(g.bow==0.f && g.hull==0.f && g.breaker==0.f && (!wake.propeller || g.propeller==0.f))
             wake.foam=0.f;
     };
+    if(json.contains("ice")) {
+        const auto& j=json.at("ice");
+        auto& i=s.ice;
+        i.enabled=true;
+        i.amount=j.at("freezeAmount");i.thickness=j.at("thickness");i.patchSize=j.at("patchSize");
+        i.shore=j.at("shoreInfluence");i.flow=j.at("flowInfluence");i.slush=j.at("slushAmount");
+        i.seed=unsigned(j.at("seed").template get<int>());
+        if(!(i.amount>=0 && i.amount<=1 && i.thickness>=.001f && i.thickness<=2 &&
+             i.patchSize>=.25f && i.patchSize<=1000 && i.shore>=0 && i.shore<=1 &&
+             i.flow>=0 && i.flow<=1 && i.slush>=0 && i.slush<=1))
+            throw std::runtime_error("Invalid WaterIce controls");
+        if(j.contains("mask")) {
+            i.width=j.at("maskWidth");i.height=j.at("maskHeight");
+            if(!i.width || !i.height || i.width>128 || i.height>128 ||
+               !j.at("mask").is_array() || j.at("mask").size()!=i.width*i.height)
+                throw std::runtime_error("Invalid WaterIce mask dimensions");
+            i.mask=j.at("mask").template get<std::vector<unsigned char>>();
+        }
+        if(s.fall.active())throw std::runtime_error("WaterIce requires a horizontal water surface");
+    }
     if(json.contains("wake"))append(json.at("wake")); // Single-source descriptors from saved frames.
     if(json.contains("wakes")) {
         const auto& sources=json.at("wakes");
         if(!sources.is_array())throw std::runtime_error("Expected an array of water wake sources");
         for(const auto& w:sources)append(w);
     }
+    // A closed sheet without moving sources needs no timeline rebuild.
+    if(s.ice.amount==1.f && s.ice.mask.empty() && s.wakes.empty() && !s.rainRate)s.time=0.f;
     return s;
 }
 } // namespace zeno::water

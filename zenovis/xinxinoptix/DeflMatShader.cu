@@ -124,10 +124,10 @@ __forceinline__ __device__ void motionHit(SurfaceMotionHit& hit,float3 point,uns
 #endif
 }
 
-__forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool shadow, float3* variance=nullptr, float footprint=0.f, float2* foamSlope=nullptr, float* crestLight=nullptr)
+__forceinline__ __device__ void attributes(MatInput& attrs, float2* uv, bool shadow, float3* variance=nullptr, float footprint=0.f, float2* foamSlope=nullptr, float* crestLight=nullptr, zeno_water_device::IceSample* ice=nullptr)
 {
 #if defined(ZENO_WATER_ONLY)
-    decoder::attributes(attrs, uv, variance, footprint, foamSlope, crestLight);
+    decoder::attributes(attrs, uv, variance, footprint, foamSlope, crestLight, ice);
 #else
     decoder::attributes(attrs, uv);
 #endif
@@ -250,6 +250,7 @@ __forceinline__ __device__ void evaluateShadowCutout()
     const float3 P = ray_orig + optixGetRayTmax() * ray_dir;
 
     SurfaceInput attrs {};
+    zeno_water_device::IceSample ice{};
     float2 proceduralUVs[3];
     attrs.ptype = optixGetPrimitiveType();
     attrs.gas = gas;
@@ -306,7 +307,7 @@ __forceinline__ __device__ void evaluateShadowCutout()
 
     attrs.barys2 = barys;
     if constexpr (structuredHit) {
-        structuredGeometry::attributes(attrs, proceduralUVs, true);
+        structuredGeometry::attributes(attrs, proceduralUVs, true, nullptr, 0.f, nullptr, nullptr, &ice);
     } else {
         let gas_ptr = (void**)optixGetGASPointerFromHandle(gas);
         let idx_ptr = reinterpret_cast<uint3*>(  *(gas_ptr-1) );
@@ -318,6 +319,7 @@ __forceinline__ __device__ void evaluateShadowCutout()
 
     attrs.isShadowRay = true;
     MatOutput mats = surfaceMaterial(rt_data, attrs, prd->textureConeWidth, prd->textureConeSpread);
+    waterGeometry::iceMaterial(mats,ice);
     shadingNorm = mats.nrm;
     shadingNorm = faceforward( shadingNorm, -ray_dir, shadingNorm );
 
@@ -860,6 +862,7 @@ static __forceinline__ __device__ bool coat(MatOutput& mat,float3 point,float3 n
 extern "C" __global__ void __closesthit__radiance()
 {
     float3 waterVariance{};
+    zeno_water_device::IceSample ice{};
     float crestLight=0.f;
     float2 foamSlope{};
     const bool clusterHit = indexedClusterHit();
@@ -1100,7 +1103,7 @@ extern "C" __global__ void __closesthit__radiance()
         attrs.T={};
     } else if (structuredHit) {
         structuredGeometry::attributes(attrs, proceduralUVs, false, &waterVariance,
-            prd->textureConeWidth + optixGetRayTmax()*prd->textureConeSpread, &foamSlope, &crestLight);
+            prd->textureConeWidth + optixGetRayTmax()*prd->textureConeSpread, &foamSlope, &crestLight, &ice);
     } else {
         let gas_ptr = (void**)optixGetGASPointerFromHandle(gas);
         let idx_ptr = reinterpret_cast<uint3*>(  *(gas_ptr-1) );
@@ -1171,11 +1174,12 @@ extern "C" __global__ void __closesthit__radiance()
     // not the presence of the liquid interface or its refraction guide.
     bool clearWater=false, submergedBubbles=false;
 #if defined(ZENO_WATER_ONLY)
+    waterGeometry::iceMaterial(mats,ice);
     if(mats.specTrans>0.f && mats.metallic<1.f) {
         // Redistribute transmitted energy through the material's diffuse
         // response, so visibility, exposure and indirect lighting still apply.
         float bubblePath=0.f;
-        const float air=mats.specTrans*waterGeometry::aeration(attrs,ray_dir,mats.ior,bubblePath);
+        const float air=mats.specTrans*(1.f-ice.solid)*waterGeometry::aeration(attrs,ray_dir,mats.ior,bubblePath);
         submergedBubbles=air>0.f;
         clearWater=mats.specTrans==1.f && !submergedBubbles;
         const float crest=mats.thin?0.f:(mats.specTrans-air)*crestLight*(1.f-attrs.waterFoam);

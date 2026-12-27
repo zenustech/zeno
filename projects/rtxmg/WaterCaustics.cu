@@ -82,9 +82,10 @@ __device__ __forceinline__ float4 opticalWave(const Surface& s,float2 q,float va
         guide.pixelVariance=variance;
         float foam=chop?foamMask(s,d,phase,rim,wave,&guide):0.f;
         float air=0.f;
-        if(foam>0.f || s.shore.cells || s.wakeCount || s.flow.cells)
-            addInteraction(s,q.x,q.y,wave,&d,&foam,&guide,nullptr,&air);
-        *clear=__saturatef(1.f-foam-.5f*air);
+        float liquid=1.f;
+        if(foam>0.f || s.shore.cells || s.wakeCount || s.flow.cells || s.ice.amount>0.f)
+            liquid=addInteraction(s,q.x,q.y,wave,&d,&foam,&guide,nullptr,&air);
+        *clear=liquid*__saturatef(1.f-foam-.5f*air);
         const auto& shore=s.shore;
         if(shore.lakeDepth && !lakeContains(shore,q.x,q.y))*clear=0.f;
         if(shore.contact) {
@@ -105,7 +106,7 @@ __device__ __forceinline__ float4 opticalWave(const Surface& s,float2 q,float va
                          b*((1.f-a)*support(shore.size)+a*support(shore.size+1));
             }
         }
-    } else if(s.shore.cells || s.wakeCount || s.flow.cells)addInteraction(s,q.x,q.y,wave,&d);
+    } else if(s.shore.cells || s.wakeCount || s.flow.cells || s.ice.amount>0.f)addInteraction(s,q.x,q.y,wave,&d);
     if(chop)d.slopes(wave.dx,wave.dz);
     return make_float4(-wave.dx,1.f,-wave.dz,wave.height);
 }

@@ -106,6 +106,7 @@ enum ShaderCompileFeature : unsigned int {
     ShaderFeatureWaterRain = 8192u,
     ShaderFeatureMeshRain = 16384u,
     ShaderFeatureMeshSnow = 32768u,
+    ShaderFeatureWaterIce = 65536u,
     ShaderFeatureMeshWeather = ShaderFeatureMeshRain | ShaderFeatureMeshSnow,
     ShaderFeaturesAll = ShaderFeatureSharc | ShaderFeatureCaustics | ShaderFeatureLocalLights | ShaderFeatureHorizontalWater | ShaderFeatureWaterWake
 };

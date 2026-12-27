@@ -913,6 +913,61 @@ void attachSources(nlohmann::json& settings,const std::shared_ptr<IObject>& inpu
 }
 }
 
+struct WaterIceObject : IObjectClone<WaterIceObject> {
+    nlohmann::json settings;
+};
+
+struct WaterIce : INode {
+    void apply() override {
+        auto ice=std::make_shared<WaterIceObject>();
+        auto& j=ice->settings;
+        auto parameter=[&](const char* name,float lo,float hi) {
+            const float v=get_input2<float>(name);
+            if(!(v>=lo && v<=hi))throw std::runtime_error(std::string("Invalid WaterIce ")+name);
+            j[name]=v;
+        };
+        parameter("freezeAmount",0.f,1.f);
+        parameter("thickness",.001f,2.f);
+        parameter("patchSize",.25f,1000.f);
+        for(auto name:{"shoreInfluence","flowInfluence","slushAmount"})parameter(name,0.f,1.f);
+        j["seed"]=get_input2<int>("seed");
+        if(has_input("freezeMask")) {
+            // A coarse control map, independent of the procedural edge detail.
+            // Bound both the graph cache and the device allocation per frame.
+            const auto image=get_input<PrimitiveObject>("freezeMask");
+            const int w=image->userData().get2<int>("w",0),h=image->userData().get2<int>("h",0);
+            if(w<1 || h<1 || size_t(w)*h!=image->verts.size())
+                throw std::runtime_error("WaterIce freezeMask requires an image");
+            const int nx=std::min(w,128),ny=std::min(h,128);
+            std::vector<unsigned char> mask(nx*ny);
+            for(int j=0;j<ny;++j)for(int i=0;i<nx;++i) {
+                const size_t x0=size_t(i)*w/nx,x1=size_t(i+1)*w/nx;
+                const size_t y0=size_t(j)*h/ny,y1=size_t(j+1)*h/ny;
+                double sum=0;
+                for(size_t y=y0;y<y1;++y)for(size_t x=x0;x<x1;++x) {
+                    const float v=image->verts[y*w+x][0];
+                    if(!std::isfinite(v))throw std::runtime_error("Nonfinite WaterIce mask value");
+                    sum+=std::clamp(v,0.f,1.f);
+                }
+                mask[j*nx+i]=static_cast<unsigned char>(std::round(255.*sum/((x1-x0)*(y1-y0))));
+            }
+            j["maskWidth"]=nx;j["maskHeight"]=ny;j["mask"]=mask;
+        }
+        set_output("ice",ice);
+    }
+};
+ZENDEFNODE(WaterIce,{
+    {{"float","freezeAmount","0.5","Animate from open water (0) to solid ice (1). Decrease to thaw."},
+     {"float","thickness","0.15","Maximum ice thickness in metres [0.001, 2]. Only the freeboard rises above the water."},
+     {"prim","freezeMask","","Optional image in surface XZ. Black keeps water open. White allows full freezing."},
+     {"float","shoreInfluence","0.8","Earlier freezing in shallow or sheltered water [0,1]."},
+     {"float","flowInfluence","0.85","Delay freezing in fast river channels [0,1]."},
+     {"float","slushAmount","0.7","Broken slush at the moving ice front [0,1]."},
+     {"float","patchSize","6","Typical ice patch size in metres [0.25,1000]."},
+     {"int","seed","42"}},
+    {{"WaterIce","ice"}},{},{"water"}
+});
+
 struct MakeWaterSurface : INode {
     void apply() override {
         const auto center=get_input2<vec3f>("center");
@@ -961,6 +1016,7 @@ struct MakeWaterSurface : INode {
             settings["precipitation"]=nlohmann::json::parse(data.get2<std::string>("precipitationSettings"));
         }
         if(has_input("terrain"))get_input<WaterTerrainObject>("terrain")->bind(settings);
+        if(has_input("ice"))settings["ice"]=get_input<WaterIceObject>("ice")->settings;
         if(has_input("interactions"))attachSources(settings,get_input("interactions"));
         auto object=std::make_shared<PrimitiveObject>();
         object->userData().set2("ResourceType",std::string("WaterSurface"));
@@ -983,6 +1039,7 @@ ZENDEFNODE(MakeWaterSurface,{
      {"enum Still Pond Lake Coastal Ocean Storm","preset","Pond","Wave preset when spectrum is disconnected. Select shape and water depth separately."},
      {"WaterSpectrum","spectrum","","Optional WaterSpectrum overrides the preset."},
      {"WaterTerrain","terrain","","Optional lake, river or depth map. Lakes and rivers define the footprint."},
+     {"WaterIce","ice","","Optional WaterIce controls freezing and thawing."},
      {"object","interactions","","WaterInteraction source or MakeList of up to eight unique sources."},
      {"prim","precipitation","","Optional shared MakePrecipitation field. Rain also generates surface impacts."},
      {"group-line","Animation"},

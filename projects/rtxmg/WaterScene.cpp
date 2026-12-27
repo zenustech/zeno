@@ -384,7 +384,8 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
             // Only writable outputs can be used for temporary wave samples.
             // The other map may still hold a valid result for this frame.
             // Shore and wake terms can depend on the reflection foam guide.
-            const bool wavesOnly=input.settings.shore.file.empty() && input.settings.wakes.empty();
+            const bool wavesOnly=input.settings.shore.file.empty() && input.settings.wakes.empty() &&
+                                 input.settings.ice.amount<=0.f;
             projectWaterLight(source.runtime->launch().surfaces,map,input.caustics.spacing,
                               rebuildMap?source.texels:nullptr,field,rebuildField?source.rays:nullptr,
                               p.scratch,wavesOnly);

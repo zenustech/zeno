@@ -5,6 +5,24 @@
 // Geometry decoding for structured water clusters. Materials are evaluated by
 // the same bound callable used by ordinary primitives.
 namespace waterGeometry {
+using zeno_water_device::IceSample;
+
+// Thin ice exchanges part of the transmitted lobe for diffuse ice and
+// slush. Keep custom material inputs and the water medium beneath it.
+__forceinline__ __device__ void iceMaterial(MatOutput& m,const IceSample& ice) {
+#ifdef ZENO_WATER_ICE
+    const float cover=ice.solid+(1.f-ice.solid)*ice.slush;
+    if(cover<=0.f)return;
+    const float frost=ice.frost;
+    const float loss=ice.solid*(.075f+.79f*frost);
+    const float scatter=loss+(1.f-loss)*ice.slush*.83f;
+    const float cloud=__saturatef(frost+.75f*ice.slush);
+    const vec3 color=vec3(.47f,.62f,.72f)+cloud*vec3(.36f,.26f,.20f);
+    m.basecolor=vec3(m.basecolor)*(1.f-cover)+color*cover;
+    m.roughness+=(.044f+.21f*frost+.38f*ice.slush-m.roughness)*cover;
+    m.specTrans*=1.f-scatter;
+#endif
+}
 // A mixed scene still needs the per-surface test. For height-only scenes
 // omit the extra triangle decoding and Jacobian from the hit program.
 __forceinline__ __device__ bool horizontal(const zeno_water_device::Surface& s) {
@@ -63,7 +81,7 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
                                                             float3 position,const float4* worldToObject,
                                                             float2 offset,zeno_water_device::Horizontal* d,
                                                             zeno_water_device::SlopeFilter* guide=nullptr,
-                                                            float* foam=nullptr,float* bubbles=nullptr) {
+                                                            float* foam=nullptr,float* bubbles=nullptr,IceSample* ice=nullptr) {
     if(!worldToObject || !isOcean(s)) {
         const auto local=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,position):position;
         const float x=local.x+offset.x,z=local.z+offset.y;
@@ -74,7 +92,8 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
             const auto phase=make_float2((x-s.center[0])/s.period,(z-s.center[2])/s.period);
             *foam=zeno_water_device::foamMask(s,*d,phase,shore,wave);
         }
-        zeno_water_device::addInteraction(s,x,z,wave,d,foam,nullptr,nullptr,bubbles);
+        const float gain=zeno_water_device::addInteraction(s,x,z,wave,d,foam,nullptr,nullptr,bubbles,ice);
+        if(guide)guide->variance*=gain*gain;
         return wave;
     }
     // A horizon triangle can span billions of metres. Interpolating its
@@ -107,8 +126,11 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
     }
 #endif
     if(foam && d)*foam=zeno_water_device::foamMask(s,*d,phase,1.f,wave,guide);
-    if(s.wakeCount || hasShore(s) || (foam && *foam>0.f))
-        zeno_water_device::addInteraction(s,fmaf(dir.x,t,origin.x)+offset.x,fmaf(dir.z,t,origin.z)+offset.y,wave,d,foam,guide,nullptr,bubbles);
+    if(s.wakeCount || hasShore(s) || (foam && *foam>0.f)
+#ifdef ZENO_WATER_ICE
+       || s.ice.amount>0.f
+#endif
+    ) zeno_water_device::addInteraction(s,fmaf(dir.x,t,origin.x)+offset.x,fmaf(dir.z,t,origin.z)+offset.y,wave,d,foam,guide,nullptr,bubbles,ice);
     return wave;
 }
 // Invert the structured triangle in parameter space. XZ alone cannot
@@ -290,7 +312,7 @@ __forceinline__ __device__ float backlight(const zeno_water_device::Surface& s,
 }
 // Specialize the wave lookup so height-only hits carry no lateral derivatives.
 template<bool lateral>
-__forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float3* variance,float footprint,float2* foamSlope,float* crestLight) {
+__forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float3* variance,float footprint,float2* foamSlope,float* crestLight,IceSample* ice) {
     const auto* s=surface();
     // U follows +X and V follows +Z on the undisplaced surface.
     zeno_water_device::SlopeFilter filtered{};
@@ -300,7 +322,7 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float3
     float2 rest[3];
     const auto offset=lateral?restOffset(*s,attrs.vertices,-1,rest):make_float2(0.f);
     auto wave=s?waves(*s,attrs.objPos,attrs.worldToObject,offset,lateral?&d:nullptr,
-                       filtered.pixelVariance>0.f?&filtered:nullptr,&attrs.waterFoam,&attrs.waterBubbles):zeno_water_device::Sample{};
+                       filtered.pixelVariance>0.f?&filtered:nullptr,&attrs.waterFoam,&attrs.waterBubbles,ice):zeno_water_device::Sample{};
     if(filtered.pixelVariance>0.f) {
         if(isOcean(*s)) {
             wave.dx=filtered.dx;wave.dz=filtered.dz;
@@ -338,7 +360,7 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float3
     }
     attrs.proceduralTriangle=true;attrs.triangleUVs=uv;attrs.vertex_idx=make_uint3(0,1,2);
 }
-__forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float3* variance=nullptr,float footprint=0.f,float2* foamSlope=nullptr,float* crestLight=nullptr) {
+__forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float3* variance=nullptr,float footprint=0.f,float2* foamSlope=nullptr,float* crestLight=nullptr,IceSample* ice=nullptr) {
     const auto* s=surface();
     if(s && s->fall.stations && !s->fall.impact) {
         float3 tangent;
@@ -351,8 +373,8 @@ __forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float3* va
         attrs.proceduralTriangle=true;attrs.triangleUVs=uv;attrs.vertex_idx=make_uint3(0,1,2);
         return;
     }
-    if(s && horizontal(*s)) return waveAttributes<true>(attrs,uv,variance,footprint,foamSlope,crestLight);
-    waveAttributes<false>(attrs,uv,variance,footprint,foamSlope,crestLight);
+    if(s && horizontal(*s)) return waveAttributes<true>(attrs,uv,variance,footprint,foamSlope,crestLight,ice);
+    waveAttributes<false>(attrs,uv,variance,footprint,foamSlope,crestLight,ice);
 }
 // Integrate one sample per submerged slab on the refracted view line.
 // Decode before interpolation to keep optical depth linear at the edge.

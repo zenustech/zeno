@@ -103,6 +103,12 @@ struct FlowField {
     const unsigned char* film; // Fine coverage, for shading only.
     const unsigned* bubbleLayers; // Two planes of four packed extinction samples. Render banks only.
 };
+struct IceField {
+    float amount,thickness,patchSize,shore,flow,slush;
+    unsigned seed,width,height;
+    const float2* bed; // Freeze bias and undisturbed river grade, per shoreline cell.
+    const unsigned char* mask;
+};
 struct Surface {
     FallField fall;
     const float4* field;
@@ -125,6 +131,7 @@ struct Surface {
     float bubblePhase;
     float crestDepth;
     Rain rain;
+    IceField ice;
 };
 // Maps are in the water's rest plane. Each texel stores four depths at
 // the same flat-interface entry point, so oblique rays interpolate in phase.

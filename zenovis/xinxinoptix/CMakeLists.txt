@@ -366,6 +366,7 @@ set(FILE_LIST
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@MegaSurfaceDevice.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@MegaSurfaceSampling.h
     ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterSampling.h
+    ${CMAKE_SOURCE_DIR}/projects/rtxmg/@WaterFreezing.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@StructuredTriangle.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@WaterGeometry.h
     ${CMAKE_CURRENT_SOURCE_DIR}/@WaterCaustics.h

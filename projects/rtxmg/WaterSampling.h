@@ -1042,9 +1042,12 @@ __device__ __forceinline__ void addFlow(const Surface& s,float x,float z,Sample&
     *foam+=(1.f-*foam)*film;
 }
 #endif
-__device__ __forceinline__ void addInteraction(const Surface& s,float x,float z,Sample& wave,
+} // namespace zeno_water_device
+#include "WaterFreezing.h"
+namespace zeno_water_device {
+__device__ __forceinline__ float addInteraction(const Surface& s,float x,float z,Sample& wave,
                     Horizontal* d,float* foam=nullptr,SlopeFilter* guide=nullptr,float3* velocity=nullptr,
-                    float* bubbles=nullptr) {
+                    float* bubbles=nullptr,IceSample* ice=nullptr) {
     if(foam && *foam>0.f) {
         // At the horizon the spacing between representable positions
         // can exceed a foam patch even for rays with no pixel footprint.
@@ -1090,6 +1093,13 @@ __device__ __forceinline__ void addInteraction(const Surface& s,float x,float z,
         }
     }
     if(bubbles)*bubbles=(foam?1.f-*foam:1.f)*air;
+#if !defined(__CUDACC_RTC__) || defined(ZENO_WATER_ICE)
+    const float gain=freezeWater(s,x,z,wave,d,foam,guide,bubbles,ice);
+    if(velocity) {velocity->x*=gain;velocity->y*=gain;velocity->z*=gain;}
+    return gain;
+#else
+    return 1.f;
+#endif
 }
 // Rotate the tangent plane onto the sphere without changing azimuth at
 // the authored origin. Use a stable equivalent on the lower hemisphere
