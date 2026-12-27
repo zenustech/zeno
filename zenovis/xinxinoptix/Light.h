@@ -792,9 +792,9 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
         }
         emission *= lsr.intensity;
         if (sum(emission)==0) return;
-        if (!isfinite(lsr.PDF)) return;
 
-        if (lsr.NoL > _FLT_EPL_ && lsr.PDF > (fogExtinction ? 0.0f : 1e-6f)) {
+        // A valid joint PDF can be tiny when the tree rarely selects this light.
+        if (lsr.NoL > _FLT_EPL_ && LightSelection::positiveFinite(lsr.PDF)) {
 
             shadowPRD.lightIdx = lighIdx;
             shadowPRD.maxDistance = lsr.dist;
@@ -829,7 +829,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
                 }
             }
                 misWeight = misWeight / lsr.PDF;
-                if (fogExtinction && !isfinite(misWeight)) return;
+                if (!isfinite(misWeight)) return;
 
                 float3 radianceNoShadow = emission * bxdf_value;
                 radianceNoShadow *= misWeight;

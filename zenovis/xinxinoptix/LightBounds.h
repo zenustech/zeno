@@ -122,7 +122,7 @@ struct Bounds3f {
     }
 
     void BoundingSphere(Vec3 *center, float *radius) const {
-        *center = (pMin + pMax) / 2;
+        *center = this->center();
         *radius = inside(*center) ? distance(*center, pMax) : 0;
     }
 
@@ -198,10 +198,23 @@ struct LightBounds {
         this->isLeaf = isLeaf;
     } 
 
-    Vector3f centroid() const { return (bounds.pMin + bounds.pMax) / 2.0f; }
+    Vector3f centroid() const { return bounds.center(); }
 
     float importance(Vector3f p, Vector3f n) const;
 };
+
+// At grazing incidence a distant emitter still spans a nonzero angle, even
+// when its cosine rounds to 1. Compute the sine directly from radius / distance.
+inline void SubtendedAngle(float radius2, float distance2, float& sinTheta, float& cosTheta) {
+    if (distance2 <= radius2) {
+        sinTheta = 0;
+        cosTheta = -1;
+        return;
+    }
+    const float sin2 = radius2 / distance2;
+    sinTheta = SafeSqrt(sin2);
+    cosTheta = SafeSqrt(1 - sin2);
+}
 
 inline DirectionCone BoundSubtendedDirections(const Bounds3f &b, Vector3f p) {
     // Compute bounding sphere for _b_ and check if _p_ is inside
@@ -210,7 +223,7 @@ inline DirectionCone BoundSubtendedDirections(const Bounds3f &b, Vector3f p) {
 
     float lenSquared = lengthSquared(pCenter - p);
 
-    if (lenSquared < Sqr(radius))
+    if (lenSquared <= Sqr(radius))
         return DirectionCone::EntireSphere();
 
     // Compute and return _DirectionCone_ for bounding sphere
@@ -320,7 +333,7 @@ inline LightBounds Union(const LightBounds& a, const LightBounds& b) {
     float cosTheta_o = cone.cosTheta;
     float cosTheta_e = fminf(a.cosTheta_e, b.cosTheta_e);
 
-    return LightBounds(Union(a.bounds, b.bounds), cone.w, a.phi + b.phi, cosTheta_o,
+    return LightBounds(Union(a.bounds, b.bounds), cone.w, fminf(a.phi + b.phi, FLT_MAX), cosTheta_o,
                     cosTheta_e, a.doubleSided | b.doubleSided);
 }
 

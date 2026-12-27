@@ -273,10 +273,9 @@ struct CompactLightBounds {
         // Return importance for light bounds at reference point
         // Compute clamped squared distance to reference point
         Vector3f pc = bounds.center();
-        float d2 = lengthSquared(p - pc);
-        const float centerDistance2 = d2;
-        float r2 = lengthSquared(bounds.diagonal() * 0.5f);
-        d2 = fmaxf(d2, r2);
+        const float centerDistance2 = lengthSquared(p - pc);
+        const float r2 = lengthSquared(bounds.diagonal() * 0.5f);
+        const float d2 = fmaxf(centerDistance2, r2);
 
         // Define cosine and sine clamped subtraction lambdas
         auto cosSubClamped = [](float sinTheta_a, float cosTheta_a, float sinTheta_b, float cosTheta_b) -> float {
@@ -296,8 +295,8 @@ struct CompactLightBounds {
         Vector3f wi = centerDistance2 > 0 ? normalize(p - pc) : axis;
 
         // Compute $\cos\,\theta_\roman{\+b}$ for reference point
-        const float cosTheta_b = centerDistance2 <= r2 ? -1.0f : SafeSqrt(1 - r2 / centerDistance2);
-        float sinTheta_b = SafeSqrt(1 - Sqr(cosTheta_b));
+        float sinTheta_b, cosTheta_b;
+        SubtendedAngle(r2, centerDistance2, sinTheta_b, cosTheta_b);
 
         // Compute $\cos\,\theta'$ and test against $\cos\,\theta_\roman{e}$
         float cosThetap;
@@ -322,18 +321,15 @@ struct CompactLightBounds {
         } else if (cosTheta_e > 0) {
             cosTerm = smoothstep(cosTheta_e, 1.0f, cosThetap);
         }
-        float importance = phi * cosTerm / d2;
-
-        if (n[0]!=0 && n[1]!=0 && n[2]!=0) {
-
+        if (n[0] != 0 || n[1] != 0 || n[2] != 0) {
             float cosTheta_i = AbsDot(wi, n);
             float sinTheta_i = SafeSqrt(1 - Sqr(cosTheta_i));
             float cosThetap_i = cosSubClamped(sinTheta_i, cosTheta_i, sinTheta_b, cosTheta_b);
-            importance *= cosThetap_i;
+            cosTerm *= cosThetap_i;
         }
 
-        importance = fmaxf(importance, 0);
-        return importance;
+        // Use the point-light falloff for selection only. It stays finite at d2 == 0.
+        return phi * fmaxf(cosTerm, 0.0f) * PointIntensity(d2, sqrtf(d2), 1.0f);
     }
     
   private:
