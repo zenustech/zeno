@@ -181,20 +181,13 @@ static __inline__ __device__ void sampleSphereIES(LightSampleRecord& lsr, const 
     lsr.intensity = PointIntensity(dist2, lsr.dist, 1.0f);
 }
 
-static __inline__ __device__ float light_spread_attenuation(
-                                            const float NdotL,
-                                            const float spread,
-                                            const float spreadNormalize)
+static __inline__ __device__ float light_spread_attenuation(const LightSampleRecord& lsr, const GenericLight& light)
 {
-    const float cos_a = NdotL;
-    auto angle_a = acosf(fabsf(NdotL));
-    auto angle_b = spread * 0.5f * M_PIf;
-    
-    auto angle_v = fmaxf(0.5f * M_PIf - angle_b, 0.0f);
-
-    const float tan_a = tanf(angle_a);
-    const float tan_void = tanf(angle_v);
-    return fmaxf((1.0f - tan_void * tan_a) * spreadNormalize, 0.0f);
+    // Near the beam axis the dot product can round to 1 while the cross product still resolves sin(theta).
+    const float sinTheta = length(cross(lsr.n, lsr.dir));
+    const float coneRadius = fabsf(lsr.NoL) * planarSpreadTangent(0.5f * M_PIf * light.spreadMajor);
+    if (sinTheta >= coneRadius) return 0.0f;
+    return (1.0f - sinTheta / coneRadius) * light.spreadNormalize;
 }
 
 //tacken from sjb
@@ -744,6 +737,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
 
                     const auto frame=light.planar.frame(light.N);
                     RectShape{frame}.SampleWithSpread(&lsr,uu,shadingP,light.spreadMajor);
+                    if (!(lsr.PDF > 0.0f)) return;
                     break;
                 }
                 case zeno::LightShape::Ellipse: { 
@@ -771,11 +765,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
 
             if (light.spreadMajor < 1.0f && light.spreadNormalize != 0.0f) {
 
-                auto atten = light_spread_attenuation(
-                                        lsr.NoL,
-                                        light.spreadMajor,
-                                        light.spreadNormalize);
-                lsr.intensity *= atten;
+                lsr.intensity *= light_spread_attenuation(lsr, light);
             }
         }
 

@@ -1420,8 +1420,11 @@ void buildLightTree() {
         light.shape = magic_enum::enum_cast<zeno::LightShape>(dat.shape).value_or(zeno::LightShape::Plane);
 
         if (light.shape == zeno::LightShape::Plane || light.shape == zeno::LightShape::Ellipse) {
-            auto void_angle = 0.5f * (1.0f - light.spreadMajor) * M_PIf;
-            light.spreadNormalize = 2.f / (2.f + (2.f * void_angle - M_PIf) * tanf(void_angle));
+            // The cosine-weighted integral of 1 - tan(theta)/tan(beta) is pi*(1 - beta/tan(beta)).
+            // The factor in parentheses approaches beta^2/3. Compute it once in double for narrow beams.
+            const double beta = 0.5 * M_PI * light.spreadMajor;
+            const double integral = beta > 0.0 ? 1.0 - beta / std::tan(beta) : 0.0;
+            light.spreadNormalize = integral > 0.0 ? float(1.0 / integral) : 0.0f;
         } else {
             light.spreadNormalize = 0.0f;
         }

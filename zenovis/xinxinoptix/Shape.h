@@ -713,6 +713,10 @@ static inline float2 SphericalRectSample(SphericalRect& srect, float u, float v)
              (yv-srect.y0) / (srect.y1 - srect.y0) };
 }
 
+// Below this spread even the full crop subtends at most 4*tan(pi*spread/2)^2
+// steradians, less than MinSphericalSampleArea. Sample it in the receiver's frame.
+static constexpr float SmallRectSpread = 0.005f;
+
 __device__ inline bool SpreadClampRect(float3& v,
                     const float3& axisX, float& lenX, 
                     const float3& axisY, float& lenY,
@@ -729,15 +733,24 @@ __device__ inline bool SpreadClampRect(float3& v,
     
     auto vDistance = fabsf(dot(diff, normal));
     auto spread_angle = 0.5f * spread * M_PIf;
-    auto spread_radius = tanf(spread_angle) * vDistance;
+    auto spread_radius = planarSpreadTangent(spread_angle) * vDistance;
 
     auto posU = dot(diff, axisX);
     auto posV = dot(diff, axisY);
 
-    // if (posU > lenU + spread_radius || posU < -spread_radius)
-    //     return false;
-    // if (posV > lenV + spread_radius || posV < -spread_radius)
-    //     return false;
+    if (spread <= SmallRectSpread) {
+        // Near the emitter, posU +/- radius can round to the same float.
+        // Clip relative to the projected receiver and keep v relative to shadingP.
+        const float2 lo = make_float2(fmaxf(-posU,-spread_radius), fmaxf(-posV,-spread_radius));
+        const float2 hi = make_float2(fminf(lenX-posU,spread_radius), fminf(lenY-posV,spread_radius));
+        if (lo.x >= hi.x || lo.y >= hi.y) return false;
+        uvOffset = {(posU+lo.x)/lenX, (posV+lo.y)/lenY};
+        uvScale = {(hi.x-lo.x)/lenX, (hi.y-lo.y)/lenY};
+        v = lo.x*axisX + lo.y*axisY - dot(diff,normal)*normal;
+        lenX = hi.x-lo.x;
+        lenY = hi.y-lo.y;
+        return true;
+    }
 
     auto minU = fmaxf(posU-spread_radius, 0.0f);
     auto maxU = fminf(posU+spread_radius, lenX);
@@ -771,6 +784,12 @@ struct RectShape {
     float PDF() const { return 1.0f/Area(); }
     float3 center() const { return frame.center(); }
 
+    // A clipped beam can subtend much less than FLT_EPSILON steradians.
+    // Keep the reciprocal finite even with CUDA flush-to-zero enabled.
+    static float SolidAnglePdf(float solidAngle) {
+        return solidAngle >= __FLT_MIN__ ? 1.0f / solidAngle : 0.0f;
+    }
+
     float SpreadPdfAsLight(const float3& shadingP, const float2& uv, float dist, float spread) const {
         if (!(dist>0 && frame.lenX>0 && frame.lenY>0 && spread>0) ||
             !(fabsf(dot(frame.geometry.corner-shadingP,frame.normal))>0)) return 0;
@@ -779,15 +798,19 @@ struct RectShape {
         float2 scale, offset;
         if (!SpreadClampRect(v,frame.axisX,lenX,frame.axisY,lenY,frame.normal,shadingP,spread,scale,offset)) return 0;
         if (!(scale.x>0 && scale.y>0)) return 0;
-        const float2 local=(uv-offset)/scale;
-        if (local.x<0 || local.y<0 || local.x>1 || local.y>1) return 0;
+        const float2 upper=offset+scale;
+        if (uv.x<offset.x || uv.y<offset.y || uv.x>upper.x || uv.y>upper.y) return 0;
+        if (spread <= SmallRectSpread) {
+            const float cosine=fabsf(dot(frame.normal,frame.geometry.corner-shadingP))/dist;
+            return SolidAnglePdf(cosine*(lenX*lenY)/(dist*dist));
+        }
         const float cosine=fabsf(dot(frame.normal,(frame.geometry.point(uv)-shadingP)/dist));
         if (!(cosine>__FLT_EPSILON__)) return 0;
         SphericalRect squad;
         SphericalRectInit(squad,shadingP,v,frame.axisX,lenX,frame.axisY,lenY);
         if (isfinite(squad.S) && squad.S>MinSphericalSampleArea) return 1.0f/squad.S;
         const float solidAngle=cosine*(lenX*lenY)/(dist*dist);
-        return solidAngle>__FLT_EPSILON__ ? 1.0f/solidAngle : 0;
+        return SolidAnglePdf(solidAngle);
     }
 
     bool EvalAfterHit(LightSampleRecord* lsr, const float3& dir, const float& dist, const float3& shadingP) const {
@@ -810,20 +833,21 @@ struct RectShape {
         if (!SpreadClampRect(v,frame.axisX,lenX,frame.axisY,lenY,frame.normal,shadingP,spread,scale,offset) ||
             !(lenX>0 && lenY>0)) return;
         SphericalRect squad;
-        SphericalRectInit(squad,shadingP,v,frame.axisX,lenX,frame.axisY,lenY);
-        const bool spherical=isfinite(squad.S) && squad.S>MinSphericalSampleArea;
+        const bool small=spread <= SmallRectSpread;
+        if (!small) SphericalRectInit(squad,shadingP,v,frame.axisX,lenX,frame.axisY,lenY);
+        const bool spherical=!small && isfinite(squad.S) && squad.S>MinSphericalSampleArea;
         const float2 local=spherical ? SphericalRectSample(squad,u.x,u.y) : u;
         lsr->uv=offset+local*scale;
         lsr->p=frame.geometry.point(lsr->uv);
         lsr->n=normalize(frame.normal);
-        lsr->dir=lsr->p-shadingP;
+        lsr->dir=small ? v+(u.x*lenX)*frame.axisX+(u.y*lenY)*frame.axisY : lsr->p-shadingP;
         const float dist2=dot(lsr->dir,lsr->dir);
         lsr->dist=sqrtf(dist2);
         if (!(lsr->dist>0)) return;
         lsr->dir/=lsr->dist;
         lsr->NoL=dot(-lsr->dir,lsr->n);
         const float solidAngle=spherical ? squad.S : fabsf(lsr->NoL)*(lenX*lenY)/dist2;
-        if (solidAngle>__FLT_EPSILON__ && fabsf(lsr->NoL)>__FLT_EPSILON__) lsr->PDF=1.0f/solidAngle;
+        if (fabsf(lsr->NoL)>__FLT_EPSILON__) lsr->PDF=SolidAnglePdf(solidAngle);
     }
 
     void SampleAsLight(LightSampleRecord* lsr, const float2& u, const float3& shadingP) const {
@@ -1179,13 +1203,13 @@ static Interval intersectFrustum(
 
     // Direct plane equations avoid far-away apex cancellation at narrow spread.
     if (theta_x < 0.5f * M_PIf) {
-        float tanx = tanf(fmaxf(theta_x, 0.0f));
+        float tanx = planarSpreadTangent(fmaxf(theta_x, 0.0f));
         if (!clip( ox - DX - oz * tanx,  dx - dz * tanx)) return {};
         if (!clip(-ox - DX - oz * tanx, -dx - dz * tanx)) return {};
     }
 
     if (theta_y < 0.5f * M_PIf) {
-        float tany = tanf(fmaxf(theta_y, 0.0f));
+        float tany = planarSpreadTangent(fmaxf(theta_y, 0.0f));
         if (!clip( oy - DY - oz * tany,  dy - dz * tany)) return {};
         if (!clip(-oy - DY - oz * tany, -dy - dz * tany)) return {};
     }

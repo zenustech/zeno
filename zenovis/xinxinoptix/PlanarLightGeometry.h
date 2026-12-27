@@ -5,6 +5,12 @@
 
 struct PlanarLightFrame;
 
+// CUDA fast tanf loses about 1% of the radius at spread 1e-5.
+// For half-angles up to 0.01 radians the cubic's relative error is below 2e-9.
+inline float planarSpreadTangent(float angle) {
+    return angle < 0.01f ? angle * (1.0f + angle * angle / 3.0f) : tanf(angle);
+}
+
 // Canonical FP32 geometry used by both the GAS and planar-light algorithms.
 // Rectangle/ellipse identity belongs to GenericLight::shape.
 struct PlanarLightGeometry {

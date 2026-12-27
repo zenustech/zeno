@@ -211,12 +211,7 @@ extern "C" __global__ void __closesthit__radiance()
     }
 
     if (light.spreadNormalize!=0.0f && light.spreadMajor < 1.0f && prd->depth > 0) {
-        
-        auto atten = light_spread_attenuation(
-                                lsr.NoL,
-                                light.spreadMajor,
-                                light.spreadNormalize);
-        lsr.intensity *= atten;
+        lsr.intensity *= light_spread_attenuation(lsr, light);
     }
 
     if (!cihouMaxDistanceContinue(lsr, light)) { return; }

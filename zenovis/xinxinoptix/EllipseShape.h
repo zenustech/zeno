@@ -62,7 +62,7 @@ struct EllipseShape {
         // Enlarge only the proposal, never the emitter or physical attenuation.
         const float anglePad = 8.0f*__FLT_EPSILON__*fmaxf(1.0f,length(center()-shadingP)/p.planeDistance);
         const float angle = fminf(1.5707962513f,.5f*M_PIf*spread+anglePad);
-        const float radius = p.planeDistance * tanf(angle);
+        const float radius = p.planeDistance * planarSpreadTangent(angle);
         p.spreadRadius=radius;
         p.bounds = make_float4(fmaxf(0.0f, p.receiver.x-radius), fminf(frame.lenX, p.receiver.x+radius),
                                fmaxf(0.0f, p.receiver.y-radius), fminf(frame.lenY, p.receiver.y+radius));
@@ -74,7 +74,8 @@ struct EllipseShape {
         if (closestX*closestX+closestY*closestY >= .25f) { p.mode=Proposal::Empty; return p; }
 
         // 1-cos(angle), evaluated without cancellation for very small spreads.
-        const float sine = sinf(.5f*angle);
+        const float halfAngle = .5f*angle;
+        const float sine = angle < .01f ? halfAngle*(1.0f-halfAngle*halfAngle/6.0f) : sinf(halfAngle);
         p.coneHeight = 2.0f*sine*sine;
         p.solidAngle = 2.0f*M_PIf*p.coneHeight;
         if (!(p.solidAngle > 0.0f)) { p.mode=Proposal::Empty; return p; }

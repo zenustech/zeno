@@ -116,6 +116,10 @@ struct CompactLightBounds {
     float CosTheta_o() const { return 2 * (meta.qCosTheta_o / 32767.f) - 1; }
     float CosTheta_e() const { return 2 * (meta.qCosTheta_e / 32767.f) - 1; }
 
+    // A narrow beam can round to cosine 1. Keep the last 15-bit interval
+    // eligible at full angular weight. The light still tests its actual spread.
+    static constexpr float lastCosineStep = 2.0f / 32767.0f;
+
     inline float lerp(float t, const float a, const float b) const {
         return a + t*(b-a);
     }
@@ -243,6 +247,7 @@ struct CompactLightBounds {
             cosine = clamp(cosine, -1.0f, 1.0f);
             if (cosine >= cosPadding) return 1.0f;
             const float term = cosine*cosPadding + SafeSqrt(1 - cosine*cosine)*sinPadding;
+            if (cosTheta_e == 1.0f) return term >= 1.0f - lastCosineStep ? 1.0f : 0.0f;
             return term < cosTheta_e ? 0.0f : fmaxf(term, 0.0f);
         };
         float cosTerm = orientation(cosThetaMin);
@@ -252,7 +257,7 @@ struct CompactLightBounds {
 #endif
         if (isLeaf() && radius == 0 && cosTheta_o > 0 && cosTheta_e > 0) { // spot light
             const float cosSupport = cosTheta_o*cosTheta_e - sinO*SafeSqrt(1 - cosTheta_e*cosTheta_e);
-            if (cosSupport > 0)
+            if (cosSupport > 0 && cosSupport < cosTheta_o)
                 cosTerm = smoothstep(cosSupport, cosTheta_o, cosThetaMin);
         }
         // --- Final importance ---
@@ -312,11 +317,13 @@ struct CompactLightBounds {
         float cosTheta_x = cosSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
         float sinTheta_x = sinSubClamped(sinTheta_w, cosTheta_w, sinTheta_o, cosTheta_o);
         float cosThetap  = cosSubClamped(sinTheta_x, cosTheta_x, sinTheta_b, cosTheta_b);
-        if (cosThetap <= cosTheta_e)
+        if (cosThetap < (cosTheta_e == 1.0f ? 1.0f - lastCosineStep : cosTheta_e))
             return 0;
 
         float cosTerm = cosThetap;
-        if(cosTheta_e > 0) {
+        if (cosTheta_e == 1.0f) {
+            cosTerm = 1.0f;
+        } else if (cosTheta_e > 0) {
             cosTerm = smoothstep(cosTheta_e, 1.0f, cosThetap);
             // if (isThin && cosTheta_w<0) // area light back
             //     cosTerm = 0.f;
