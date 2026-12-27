@@ -140,7 +140,7 @@ function(zeno_precipitation_ptx name symbol)
             -DNOMINMAX -o "${ptx}" "${CMAKE_CURRENT_SOURCE_DIR}/${name}Trace.cu"
     COMMAND "${CMAKE_COMMAND}" "-DBIN2C=${ZENO_BIN2C}" "-DPTX=${ptx}" "-DEMBEDDED=${header}" "-DSYMBOL=${symbol}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/EmbedSnow.cmake"
-    DEPENDS ${name}Trace.cu ${ARGN} SnowIce.cuh WaterScene.h WaterDevice.h WaterRain.h WaterWake.h
+    DEPENDS ${name}Trace.cu ${ARGN} SnowIce.cuh WaterScene.h WaterDevice.h Waterfall.h WaterRain.h WaterWake.h
             WaterSettings.h WaterSurface.h EmbedSnow.cmake "${ZENO_CLUSTER_ROOT}/zenovis/xinxinoptix/RenderCamera.h"
     BYPRODUCTS "${ptx}" VERBATIM)
   set(${name}_header "${header}" PARENT_SCOPE)

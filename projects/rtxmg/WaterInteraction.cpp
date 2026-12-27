@@ -477,6 +477,74 @@ struct TerrainBinding : IObjectClone<TerrainBinding,WaterTerrainObject> {
 };
 }
 
+// Crest order defines the discharge normal (dz,-dx). Sample by arc length
+// so the renderer can evaluate a point on the curtain in constant time.
+struct FallBinding : IObjectClone<FallBinding,WaterTerrainObject> {
+    Json profile;
+    void bind(Json& j) const override {
+        if(j.value("infinite",false))throw std::runtime_error("Waterfalls require a finite surface");
+        j["fall"]=profile;
+        j["center"][1]=profile.at("level");
+        j["ellipse"]=0;
+        if(!profile.at("pool").get<bool>()) {
+            j["center"]=profile.at("center");
+            j["size"]=profile.at("size");
+            j["boundaryWidth"]=0;
+            // The ballistic branch evaluates all geometry from travel time.
+            // Keep only the minimum flat field for generic water queries.
+            j["amplitude"]=0.f;
+            j["swellHeight"]=0.f;
+            j["choppiness"]=0.f;
+            j["resolution"]=32;
+            j["cascades"]=1;
+        }
+        water::readSettings(j);
+    }
+};
+static Json waterfallProfile(const PrimitiveObject& path,float level,float speed,float thickness,
+        float approach,float turbulence,float breakup,float aeration,float mist,float spray,float foam) {
+    const auto& v=path.verts;
+    if(v.size()<2)throw std::runtime_error("Waterfall requires an ordered crest with at least two vertices");
+    const float top=v[0][1];
+    const float height=top-level;
+    if(!(height>.05f && height<=5000.f))throw std::runtime_error("Waterfall crest must be above the pool");
+    std::vector<double> arc(v.size());
+    float xmin=v[0][0],xmax=xmin,zmin=v[0][2],zmax=zmin;
+    for(size_t i=0;i<v.size();++i) {
+        if(!std::isfinite(v[i][0]+v[i][1]+v[i][2]) || std::abs(v[i][1]-top)>.01f)
+            throw std::runtime_error("Waterfall needs a level, finite crest");
+        xmin=std::min(xmin,v[i][0]);xmax=std::max(xmax,v[i][0]);
+        zmin=std::min(zmin,v[i][2]);zmax=std::max(zmax,v[i][2]);
+        if(!i)continue;
+        double ds=std::hypot(v[i][0]-v[i-1][0],v[i][2]-v[i-1][2]);
+        if(!(ds>1.e-5))throw std::runtime_error("Repeated vertex on waterfall crest");
+        arc[i]=arc[i-1]+ds;
+    }
+    const double length=arc.back();
+    if(!(length<=100000.))throw std::runtime_error("Waterfall crest too long");
+    const unsigned count=std::clamp(unsigned(std::ceil(length*2.)),32u,512u);
+    auto point=[&](double u) {
+        double s=std::clamp(u,0.,length);
+        size_t i=std::min<size_t>(std::upper_bound(arc.begin(),arc.end(),s)-arc.begin(),arc.size()-1);
+        return v[i-1]+(v[i]-v[i-1])*float((s-arc[i-1])/(arc[i]-arc[i-1]));
+    };
+    std::vector<std::array<float,4>> stations;
+    const double radius=std::min(.1*length,std::max(length/count,.18*height));
+    for(unsigned i=0;i<=count;++i) {
+        const double s=i*length/count;
+        const auto q=point(s),t=point(s+radius)-point(s-radius);
+        const float len=std::hypot(t[0],t[2]);
+        if(!(len>1.e-5f))throw std::runtime_error("Crest reverses direction");
+        stations.push_back({q[0],q[2],t[2]/len,-t[0]/len});
+    }
+    const float pad=std::max(approach,speed*std::sqrt(2.f*height/9.81f))+thickness+height*.3f;
+    return {{"pool",false},{"stations",stations},{"length",length},{"level",level},{"height",height},
+        {"speed",speed},{"thickness",thickness},{"approach",approach},{"turbulence",turbulence},
+        {"breakup",breakup},{"aeration",aeration},{"mist",mist},{"spray",spray},{"foam",foam},
+        {"center",{.5f*(xmin+xmax),.5f*(top+level),.5f*(zmin+zmax)}},
+        {"size",{xmax-xmin+2.f*pad,zmax-zmin+2.f*pad}}};
+}
+
 struct WaterTerrain : INode {
     std::shared_ptr<const Bed> cached;
 
@@ -552,6 +620,20 @@ struct WaterTerrain : INode {
         out->height=get_input2<float>("shoreHeight");
         out->period=get_input2<float>("shorePeriod");
         out->foam=get_input2<float>("foam");
+        if(mode=="Waterfall") {
+            cached.reset();
+            if(!has_input("guide"))throw std::runtime_error("Connect a level crest to WaterTerrain.guide for Waterfall mode");
+            auto lip=std::make_shared<FallBinding>();
+            lip->profile=waterfallProfile(*get_input<PrimitiveObject>("guide"),get_input2<float>("waterLevel"),
+                get_input2<float>("currentSpeed"),get_input2<float>("flowThickness"),get_input2<float>("approach"),
+                get_input2<float>("turbulence"),get_input2<float>("breakup"),get_input2<float>("aeration"),
+                get_input2<float>("mist"),get_input2<float>("spray"),out->foam);
+            auto pool=std::make_shared<FallBinding>();
+            pool->profile=lip->profile;pool->profile["pool"]=true;
+            set_output("terrain",std::move(lip));
+            set_output("basin",std::move(pool));
+            return;
+        }
         if(mode=="River") {
             river();
             out->current=get_input2<float>("currentSpeed");
@@ -569,18 +651,26 @@ struct WaterTerrain : INode {
 };
 
 ZENDEFNODE(WaterTerrain,{
-    {{"enum Lake River Bathymetry","mode","Lake"},
+    {{"enum Lake River Bathymetry Waterfall","mode","Lake"},
      {"prim","terrain","","Local +Y mesh. Required for lakes and river outlets, optional for channels. Add it to the scene separately."},
      {"int","resolution","256","Depth cells. Power of two from 32 to 1024."},
      {"group-line","Lake"},
-     {"float","waterLevel","0","Local still surface elevation, in metres."},
+     {"float","waterLevel","0","Local still surface or waterfall receiving pool elevation, in metres."},
      {"vec2f","seedXZ","0,0","A submerged point in the desired basin."},
      {"group-line","River"},
-     {"prim","guide","","Ordered downstream centre points or left and right bank pairs."},
+     {"prim","guide","","River stations or level waterfall crest vertices. Water falls toward (dz, -dx) in XZ. Reverse crest order to switch sides."},
      {"enum Centerline BankPairs","guideType","Centerline","One point per station or consecutive left/right pairs. Pairs use their mean elevation."},
      {"enum None Lake Ocean","outlet","None","Extend into a lake or open ocean on the same terrain. End the guide in open water at the receiving water level. The last channel width sets the mixing length."},
      {"float","width","6","Full channel width in metres. A float width vertex attribute overrides this on centerlines."},
-     {"float","currentSpeed","1.5","Reference downstream speed in m/s. Depth, channel width and obstacles change the local flow. Zero disables the current."},
+     {"float","currentSpeed","1.5","Discharge speed in m/s at a waterfall crest (positive), or reference speed in a river (zero disables the current)."},
+     {"group-line","Waterfall"},
+     {"float","flowThickness","1","Incoming water thickness in metres. The falling sheet thins as it accelerates."},
+     {"float","approach","16","Metres of incoming water extending upstream from the crest."},
+     {"float","turbulence","0.65","Strength of moving surface ribs, 0 to 2."},
+     {"float","breakup","0.75","Fragmentation toward the toe of the fall, 0 to 1."},
+     {"float","aeration","1","Entrained air whitening the curtain, 0 to 2."},
+     {"float","mist","0.6","Volume density above the plunge pool, 0 to 2."},
+     {"float","spray","0.7","Fine water ejected from the impact line, 0 to 2."},
      {"group-line","Bathymetry"},
      {"readpath","bathymetry","","Square grayscale PFM. Depth below still water in metres, negative on land. First row is minimum Z."},
      {"vec2f","center","0,0","Map centre in water X,Z."},
@@ -590,7 +680,8 @@ ZENDEFNODE(WaterTerrain,{
      {"float","shoreHeight","-1","Incident height in metres. -1 follows the spectrum. Use a positive height for depth maps."},
      {"float","shorePeriod","3","Seconds between breakers, from 1 to 60."},
      {"float","foam","1","Bank, rapid or breaking foam strength from 0 to 2."}},
-    {{"WaterTerrain","terrain","","Connect to the terrain input of MakeWaterSurface."}},{},{"water"}});
+    {{"WaterTerrain","terrain","","Connect to MakeWaterSurface. Waterfall produces the falling sheet."},
+     {"WaterTerrain","basin","","Waterfall only. Connect to a second MakeWaterSurface covering the pool in the same coordinates."}},{},{"water"}});
 
 // Both a hand placed impulse and a falling rigid object feed the same
 // transient gravity packet. No history dependency when scrubbing the shot.

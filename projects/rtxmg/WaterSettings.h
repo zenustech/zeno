@@ -187,7 +187,21 @@ Precipitation readPrecipitation(const Json& j) {
     return p;
 }
 
+struct FallSettings {
+    std::vector<std::array<float,4>> stations;
+    float length=0,level=0,height=0,speed=0,thickness=0,approach=0;
+    float turbulence=0,breakup=0,aeration=0,mist=0,spray=0,foam=0;
+    bool pool=false;
+    bool active() const { return !stations.empty(); }
+    bool operator==(const FallSettings& b) const {
+        return pool==b.pool && length==b.length && level==b.level && height==b.height &&
+            speed==b.speed && thickness==b.thickness && approach==b.approach &&
+            turbulence==b.turbulence && breakup==b.breakup && aeration==b.aeration &&
+            mist==b.mist && spray==b.spray && foam==b.foam && stations==b.stations;
+    }
+};
 struct Settings {
+    FallSettings fall;
     std::array<float,3> center{0,0,0};
     std::array<float,2> size{10,10}, wind{1,0};
     float amplitude=.008f, period=12.f, windSpeed=3.f, depth=1.f;
@@ -280,6 +294,25 @@ Settings readSettings(const Json& json) {
     s.ellipse=json.at("ellipse");
     if(s.infinite)s.planetRadius=json.value("planetRadius",0.f);
     s.stabilizeRR=json.value("stabilizeRR",false);
+    if(json.contains("fall")) {
+        auto& f=s.fall;
+        const auto& a=json.at("fall");
+        f.stations=a.at("stations").template get<std::vector<std::array<float,4>>>();
+        f.pool=a.at("pool");f.length=a.at("length");f.level=a.at("level");f.height=a.at("height");
+        f.speed=a.at("speed");f.thickness=a.at("thickness");f.approach=a.at("approach");
+        f.turbulence=a.at("turbulence");f.breakup=a.at("breakup");f.aeration=a.at("aeration");
+        f.mist=a.at("mist");f.spray=a.at("spray");f.foam=a.at("foam");
+        if(s.infinite || json.contains("shore") || f.stations.size()<2 || f.stations.size()>513 ||
+           !(f.length>0 && f.length<=100000 && f.height>.05f && f.height<=5000 && std::isfinite(f.level) &&
+             f.speed>.01f && f.speed<=100 && f.thickness>0 && f.thickness<=100 &&
+             f.approach>=0 && f.approach<=10000 && f.turbulence>=0 && f.turbulence<=2 &&
+             f.breakup>=0 && f.breakup<=1 && f.aeration>=0 && f.aeration<=2 && f.mist>=0 && f.mist<=2 &&
+             f.spray>=0 && f.spray<=2 && f.foam>=0 && f.foam<=10))
+            throw std::runtime_error("Invalid Waterfall profile or parameter outside supported range");
+        for(const auto& p:f.stations)
+            if(!std::isfinite(p[0]+p[1]) || !(std::abs(std::hypot(p[2],p[3])-1.f)<.01f))
+                throw std::runtime_error("Invalid Waterfall station");
+    }
     if(json.contains("shore")) {
         const auto& a=json.at("shore");
         auto& b=s.shore;

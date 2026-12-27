@@ -60,8 +60,17 @@ bool filterWaterSockets(const QString& type, const QVector<ZSocketLayout*>& inpu
     }
     auto visible = [&](const QString& name, bool output) {
         if (mode.isEmpty() || name == "SRC" || name == "DST") return true;
+        if (terrain && output) return name != "basin" || mode == "Waterfall";
         if (output) return !interaction || (mode == "Spray" ? name == "xforms" : name == "source");
         if (terrain) {
+            if (mode == "Waterfall")
+                return name == "mode" || name == "guide" || name == "waterLevel" || name == "currentSpeed" ||
+                       name == "Waterfall" || name == "flowThickness" || name == "approach" ||
+                       name == "turbulence" || name == "breakup" || name == "aeration" ||
+                       name == "mist" || name == "spray" || name == "foam";
+            if (name == "Waterfall" || name == "flowThickness" || name == "approach" ||
+                name == "turbulence" || name == "breakup" || name == "aeration" ||
+                name == "mist" || name == "spray") return false;
             if (name == "terrain" || name == "resolution") return mode != "Bathymetry";
             if (name == "Lake" || name == "waterLevel" || name == "seedXZ") return mode == "Lake";
             if (name == "River" || name == "guide" || name == "guideType" || name == "outlet" ||
@@ -100,7 +109,7 @@ bool filterWaterSockets(const QString& type, const QVector<ZSocketLayout*>& inpu
         }
     };
     for (auto row : inputs) filter(row, false);
-    if (interaction) for (auto row : outputs) filter(row, true);
+    if (terrain || interaction) for (auto row : outputs) filter(row, true);
     return true;
 }
 }

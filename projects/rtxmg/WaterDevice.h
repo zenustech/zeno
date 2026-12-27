@@ -1,6 +1,7 @@
 #pragma once
 #include "WaterWake.h"
 #include "WaterRain.h"
+#include "Waterfall.h"
 
 namespace zeno_water_device {
 constexpr unsigned GridSegments = 8;
@@ -103,6 +104,7 @@ struct FlowField {
     const unsigned* bubbleLayers; // Two planes of four packed extinction samples. Render banks only.
 };
 struct Surface {
+    FallField fall;
     const float4* field;
     float center[3], size[2];
     OceanDomain ocean;
@@ -179,6 +181,7 @@ struct SceneLaunch {
     // Positive half depth, kind, 32 bits of shading data, shutter coverage.
     // The projection kernels atomically publish the nearest complete record.
     unsigned long long* precipitation;
+    unsigned long long mistMask;
 };
 enum WeatherKind : unsigned { Glint, WaterLens, Snowflake, LitDrop };
 // Projected crystals are shared between CUDA and the scene visibility pass.

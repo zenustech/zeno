@@ -1080,6 +1080,15 @@ __device__ __forceinline__ void addInteraction(const Surface& s,float x,float z,
     }
     if(s.flow.cells)addFlow(s,x,z,wave,d,foam,guide,bubbles?&air:nullptr,velocity);
 #endif
+    if(s.fall.impact) {
+        const float h=plunge(s.fall,x,z,foam,&air);
+        wave.height+=h;
+        if(foam && h!=0.f) {
+            const float e=.078f*s.fall.scale;
+            wave.dx+=(plunge(s.fall,x+e,z)-h)/e;
+            wave.dz+=(plunge(s.fall,x,z+e)-h)/e;
+        }
+    }
     if(bubbles)*bubbles=(foam?1.f-*foam:1.f)*air;
 }
 // Rotate the tangent plane onto the sphere without changing azimuth at
@@ -1163,6 +1172,12 @@ __device__ __forceinline__ float2 restPosition(const Surface& s,const Patch& p,u
     return make_float2(x,z);
 }
 __device__ __forceinline__ float3 position(const Surface& s,const Patch& p,unsigned int i,unsigned int j) {
+    if(s.fall.stations && !s.fall.impact) {
+        if(s.flipWinding){const auto swap=i;i=j;j=swap;}
+        const auto uv=domain(p,i,j);
+        const auto point=fallTrailUV(uv.x)?fallTrailPoint(s.fall,uv.x,uv.y):fallPoint(s.fall,uv.x,uv.y);
+        return s.transformed?transformPoint(s.objectToGeometry,point):point;
+    }
     float3 up{};
     const auto uv=restPosition(s,p,i,j,&up);
     const auto point=surfacePoint(s,uv,up);

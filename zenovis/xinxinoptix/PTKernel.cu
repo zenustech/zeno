@@ -245,6 +245,62 @@ static __forceinline__ __device__ void rrWritePrimaryMaterial(const RadiancePRD&
 #include "RainScene.h"
 #endif
 
+// Integrate camera-path spray up to the first visible hit. The plume is
+// local to the pool and rises from the same impact curve as the whitewater.
+__device__ __noinline__ float waterfallTransmittance(float3 eye,float3 ray,float distance) {
+    using namespace zeno_water_device;
+    float opticalDepth=0.f;
+    auto mask=params.water.mistMask;
+    while(mask) {
+        const unsigned slot=__ffsll(mask)-1;mask&=mask-1;
+        const auto& o=params.water.objects[slot];
+        if(!o.surfaceCount)continue;
+        const auto& f=o.surfaces->fall;
+        if(!f.impact)continue;
+        const auto* m=f.worldToLocal;
+        const auto project=[&](float3 p,float w) {
+            return make_float3(dot(make_float3(m[0],m[1],m[2]),p)+m[3]*w,
+                dot(make_float3(m[4],m[5],m[6]),p)+m[7]*w,
+                dot(make_float3(m[8],m[9],m[10]),p)+m[11]*w);
+        };
+        const float3 origin=project(eye,1.f)-make_float3(0,f.level,0),dir=project(ray,0.f);
+        float lo=0.f,hi=distance;
+        const float extent=(FallMapSize-1)/f.mapScale;
+        auto clip=[&](float p,float v,float a,float b) {
+            if(fabsf(v)<1.e-9f){if(p<a || p>b)hi=-1.f;return;}
+            const float l=(a-p)/v,h=(b-p)/v;
+            lo=fmaxf(lo,fminf(l,h));hi=fminf(hi,fmaxf(l,h));
+        };
+        clip(origin.x,dir.x,f.mapX,f.mapX+extent);
+        clip(origin.y,dir.y,0.f,f.height*1.75f);
+        clip(origin.z,dir.z,f.mapZ,f.mapZ+extent);
+        if(hi<=lo)continue;
+        const float inv=1.f/f.height,t=f.time;
+        const float span=(hi-lo)*length(dir)*inv;
+        const int steps=32;
+        const float dt=(hi-lo)/steps;
+        float fog=0.f;
+        for(int i=0;i<steps;++i) {
+            const float3 p=origin+dir*(hi-(i+.5f)*dt);
+            const float h=p.y*inv;
+            const float dist=fallDistance(f,p.x-h*h*f.height*.24f,p.z+h*f.height*.28f)*inv;
+            if(dist>2.4f)continue;
+            const float x=p.x*inv,z=p.z*inv;
+            const float cloud=fallNoise(2.7f*x+z-.13f*t,3.1f*h-2.3f*z-.21f*t);
+            const float billow=fallNoise(9.f*x+cloud,8.f*(z+h)-.55f*t);
+            const float fume=fallSat(.73f+.46f*cloud+.32f*billow);
+            const float w=dist/(.36f+.54f*h);
+            fog+=f.mist*fume*fallRamp(1.f-h/1.75f)*expf(-1.8f*w*w-.95f*h)*2.f;
+            if(h<.48f && dist<.65f) {
+                const float jet=fallNoise(33.f*x+billow,39.f*h-19.f*z-4.f*t);
+                fog+=f.spray*fallSat(1.f+jet+billow)*expf(-14.f*dist*dist-8.f*h)*fallRamp(1.f-h/.48f)*3.f;
+            }
+        }
+        opticalDepth+=fog*(span/steps);
+    }
+    return expf(-opticalDepth);
+}
+
 extern "C" __global__ void __raygen__rg()
 {
 #if !SHARC_UPDATE_PASS && ZENO_SCENE_MESH_WEATHER
@@ -652,6 +708,26 @@ extern "C" __global__ void __raygen__rg()
             params.normal_buffer[image_index]=packed;
             prd.denoise=dlssSpecularDistancePending;
             if(!dlssSpecularDistancePending)reinterpret_cast<ushort2*>(params.dlss.specularHitDistance)[dlss_index]={0,0};
+        }
+#endif
+#if !SHARC_UPDATE_PASS
+        if(params.water.mistMask) {
+            const float tr=waterfallTransmittance(ray_origin+params.cam.eye,ray_direction,prd._tmax_);
+            const auto key=params.waveLight;
+            float3 light=make_float3(key.x,key.y,key.z);
+            if(params.lightSelection.pmf(LightSelection::Group::Distant)==0.f) {
+                const auto& rot=params.sky_onitator;
+                light=optix_impl::optixTransformVector(rot[0],rot[1],rot[2],light);
+            }
+            const float cosine=fmaxf(0.f,dot(ray_direction,light));
+            // Approximate multiple scattering with the available environment
+            // mean. Preserve the key's actual color and forward lobe.
+            const float ambient=params.usingHdrSky?fmaxf(0.f,params.envavg*params.sky_strength)*.07957747f:0.f;
+            const float phase=.105f+.31f*cosine*cosine*cosine;
+            const auto scatter=make_float3(.91f,.966f,1.f)*ambient+
+                params.waveIrradiance*(key.w*phase*fmaxf(0.f,light.y));
+            result+=_attenuation*scatter*(1.f-tr);
+            _attenuation*=tr;prd.attenuation*=tr;
         }
 #endif
         for(;;)

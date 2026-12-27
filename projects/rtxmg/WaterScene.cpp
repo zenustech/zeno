@@ -42,6 +42,7 @@ void nearbyWaterPlacements(const Settings& s,const std::array<float,3>& eye,Visi
 }
 ReflectionField reflectionField(const SceneSurface& input,const View& view) {
     const auto& s=input.settings;
+    if(s.fall.active() && !s.fall.pool)return {};
     const auto& o=input.caustics;
     if(!input.visible || !s.instanceTransforms.empty() || o.reflectStrength<=0.f ||
        o.reflectDistance<=0.f || o.reflectSpacing<=0.f || o.ior<=1.f || o.roughness>=.5f ||
@@ -134,6 +135,7 @@ bool equal(const zeno_water_device::Launch& a,const zeno_water_device::Launch& b
 
 zeno_water_device::SunInterface sunInterface(const SceneSurface& input) {
     const auto& s=input.settings;
+    if(s.fall.active() && !s.fall.pool)return {};
     const auto& o=input.caustics;
     if(!input.visible || o.fadeDepth<=0.f || o.ior<=1.f || !s.instanceTransforms.empty())return {};
     const auto inv=mega::inverse(mega::compose(s.poolToWorld,s.objectToGeometry));
@@ -152,6 +154,7 @@ zeno_water_device::SunInterface sunInterface(const SceneSurface& input) {
 CausticMap projection(const SceneSurface& input,const View& view) {
     const auto& optics=input.caustics;
     const auto& s=input.settings;
+    if(s.fall.active() && !s.fall.pool)return {};
     if(!input.visible || optics.fadeDepth<=0.f || optics.ior<=1.f || !s.instanceTransforms.empty() ||
        (s.amplitude==0.f && s.rainRate==0.f && s.shore.file.empty() && s.wakes.empty()))return {};
     const auto inv=mega::inverse(mega::compose(s.poolToWorld,s.objectToGeometry));
@@ -182,6 +185,7 @@ CausticMap projection(const SceneSurface& input,const View& view) {
 }
 struct SceneRuntime::Impl {
     struct Source {
+        bool mist=false;
         Precipitation weather;
         std::unique_ptr<Runtime> runtime;
         unsigned slot=0;
@@ -215,7 +219,7 @@ struct SceneRuntime::Impl {
     HitMask *deviceHits=nullptr,*hostHits=nullptr;
     cudaEvent_t hitsReady{};
     bool collecting=false,reading=false;
-    uint64_t slots=0,nextVersion=0,nextContentVersion=0,sunMask=0,reflectionMask=0;
+    uint64_t slots=0,nextVersion=0,nextContentVersion=0,sunMask=0,reflectionMask=0,mistMask=0;
     Statistics stats;
     uint64_t stabilizedOceans=0,choppyOceans=0;
     WaterReconstruction reconstruction;
@@ -299,6 +303,8 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
         auto inserted=p.sources.try_emplace(input.key);auto& source=inserted.first->second;
         if(inserted.second){source.slot=p.allocateSlot();source.version=++p.nextVersion;changed=true;}
         source.weather=input.settings.weather;
+        const auto& fall=input.settings.fall;
+        source.mist=fall.pool && (fall.mist>0.f || fall.spray>0.f);
         bool sourceChanged=source.visible!=input.visible,contentChanged=sourceChanged;source.visible=input.visible;
         if(input.visible) {
             if(!source.runtime)source.runtime=std::make_unique<Runtime>();
@@ -307,6 +313,8 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
             if(settings.infinite && settings.stabilizeRR)p.stabilizedOceans|=1ull<<source.slot;
             settings.stabilizeRR=false; // Changing this setting never invalidates geometry.
             auto demand=sourceChanged?Demand::Detail:hits.demand(source.slot);
+            if(settings.fall.pool && (settings.fall.mist>0.f || settings.fall.spray>0.f) && demand==Demand::None)
+                demand=Demand::Waves;
             // A horizon shot may see falling rain without hitting its pool.
             if(demand==Demand::None && settings.rainRate>0.f && settings.weather.visibility>0.f)
                 nearbyWaterPlacements(settings,view.eye,[&](const auto&){demand=Demand::Waves;});
@@ -391,7 +399,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
     if(!p.stabilizedOceans)p.reconstruction.clearGrid();
     if(!p.choppyOceans)p.reconstruction.clearHistory();
     std::vector<zeno_water_device::Launch> directory;
-    p.sunMask=p.reflectionMask=0;
+    p.sunMask=p.reflectionMask=p.mistMask=0;
     p.published.clear();p.published.reserve(p.sources.size());
     for(const auto& [key,source]:p.sources) {
         if(directory.size()<=source.slot)directory.resize(source.slot+1);
@@ -401,6 +409,7 @@ bool SceneRuntime::update(OptixDeviceContext context,uint32_t maxSbt,const std::
             directory[source.slot].caustics=source.map;
             directory[source.slot].interfaceSun=source.interfaceSun;
             directory[source.slot].reflection=source.reflection;
+            if(source.mist)p.mistMask|=1ull<<source.slot;
             if(source.reflection.rays)p.reflectionMask|=1ull<<source.slot;
             if(source.interfaceSun.eta>0.f)p.sunMask|=1ull<<source.slot;
         }
@@ -537,7 +546,7 @@ void SceneRuntime::rendered(cudaStream_t stream,bool auxiliary) {
     for(auto& [_,source]:impl->sources)if(source.visible && source.runtime)source.runtime->rendered(stream,auxiliary);
 }
 zeno_water_device::SceneLaunch SceneRuntime::launch() const {
-    return {impl->deviceDirectory,unsigned(impl->directory.size()),impl->collecting?impl->deviceHits:nullptr,impl->sunMask,impl->reflectionMask,nullptr,nullptr};
+    return {impl->deviceDirectory,unsigned(impl->directory.size()),impl->collecting?impl->deviceHits:nullptr,impl->sunMask,impl->reflectionMask,nullptr,nullptr,impl->mistMask};
 }
 void SceneRuntime::resolveMotion(const SurfaceMotionInput& input) {
     std::array<Runtime*, zeno_water_device::MaxSceneSurfaces> sources;

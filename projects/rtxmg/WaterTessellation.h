@@ -20,6 +20,7 @@ struct TessellationInput {
     const zeno_water_device::Patch* lakeRoots;
     unsigned lakeCount;
     zeno_water_device::RiverGuide river;
+    zeno_water_device::FallField fall;
     float riverAcross,riverAlong;
 };
 struct TessellationStats {
@@ -39,7 +40,7 @@ __device__ unsigned int hash(Key k,unsigned int mask) {
     k^=k>>33;k*=0xff51afd7ed558ccdULL;k^=k>>33;
     return unsigned(k)&mask;
 }
-__device__ unsigned int neighbor(Patch p,int direction,const Key* keys,const unsigned int* values,unsigned int mask,int minGap,bool planet) {
+__device__ unsigned int neighbor(Patch p,int direction,const Key* keys,const unsigned int* values,unsigned int mask,int minGap,bool planet,bool sheet) {
     constexpr int bits=zeno_water_device::PlanetMaxDepth;
     const int lattice=1<<bits,span=lattice>>p.depth,x=int(p.x)*span,y=int(p.y)*span;
     int qx=x+span/2,qy=y+span/2;
@@ -47,8 +48,9 @@ __device__ unsigned int neighbor(Patch p,int direction,const Key* keys,const uns
     else if(direction==2)qy=y+span;else qx=x-1;
     const bool seam=qx<0 || qy<0 || qx>=lattice || qy>=lattice;
     if(seam) {
-        if(!planet)return ~0u;
-        // Each boundary is glued to itself with reversed parameter.
+        // The folded waterfall joins the two U edges to themselves in
+        // reverse V order. Balance both halves together to avoid T-junctions.
+        if(!planet && !(sheet && (direction&1)))return ~0u;
         if(direction&1) {qx=direction==1?lattice-1:0;qy=lattice-1-qy;}
         else {qy=direction==2?lattice-1:0;qx=lattice-1-qx;}
     }
@@ -306,8 +308,10 @@ __device__ float planetRate(const TessellationInput& s,Patch p,const float* worl
 // curved patch by the maximum cross-section and bank derivatives.
 __device__ float riverRate(const TessellationInput& s,Patch p,const float* world) {
     const float span=ldexpf(1.f,-int(p.depth));
-    auto q=zeno_water_device::riverPosition(s.river,(float(p.x)+.5f)*span*s.river.blocks,(float(p.y)+.5f)*span);
-    q.y+=s.center[1];
+    const float u=(float(p.x)+.5f)*span,v=(float(p.y)+.5f)*span;
+    auto q=s.fall.stations?zeno_water_device::fallPoint(s.fall,u,v,false)
+                          :zeno_water_device::riverPosition(s.river,u*s.river.blocks,v);
+    if(!s.fall.stations)q.y+=s.center[1];
     float scale=1.f;
     if(world) {
         auto axis=[&](int i){return world[i]*q.x+world[i+1]*q.y+world[i+2]*q.z+world[i+3];};
@@ -317,7 +321,24 @@ __device__ float riverRate(const TessellationInput& s,Patch p,const float* world
         scale=sqrtf(norm);
     }
     const float x=q.x-s.eye[0],y=q.y-s.eye[1],z=q.z-s.eye[2];
-    const float support=.5f*(s.riverAcross+s.riverAlong)*span*scale;
+    float along=s.riverAlong,across=s.riverAcross;
+    if(s.fall.stations) {
+        // Use the fastest point in this patch. Shallow approach water needs
+        // far fewer rows than the accelerating lower half of the curtain.
+        const auto& f=s.fall;
+        const float h=fabsf(v-.5f);
+        const float age=zeno_water_device::fallAge(f,.5f-fmaxf(0.f,h-.5f*span));
+        const float vy=9.81f*fmaxf(0.f,age);
+        along=fminf(along,2.f*f.travel*sqrtf(f.speed*f.speed+vy*vy));
+        const float reach=zeno_water_device::fallReach(f);
+        if(f.approach>reach) {
+            const float end=fmaxf(0.f,.5f-h-.5f*span);
+            const float t=fmaxf(0.f,1.f-2.f*f.travel*end*f.speed/(64.f*f.scale));
+            along=fmaxf(along,2.f*f.travel*f.speed*(1.f+2.f*(f.approach-reach)*t/(64.f*f.scale)));
+            across+=fabsf(f.inletTurn)*fmaxf(0.f,-zeno_water_device::fallAge(f,end)*f.speed);
+        }
+    }
+    const float support=.5f*(across+along)*span*scale;
     const float pad=8.f*s.amplitude*(1.f+s.choppiness)*scale;
     const float distance=fmaxf(.01f,sqrtf(x*x+y*y+z*z)-support);
     auto dot=[&](const float* v){return x*v[0]+y*v[1]+z*v[2];};
@@ -325,11 +346,11 @@ __device__ float riverRate(const TessellationInput& s,Patch p,const float* world
     const bool visible=s.tanX<=0.f || s.tanY<=0.f || (d>=-r &&
         fabsf(dot(s.right))<=s.tanX*d+r*sqrtf(1.f+s.tanX*s.tanX) &&
         fabsf(dot(s.up))<=s.tanY*d+r*sqrtf(1.f+s.tanY*s.tanY));
-    const float edge=fmaxf(s.riverAcross,s.riverAlong)*span*scale/zeno_water_device::GridSegments;
+    const float edge=fmaxf(across,along)*span*scale/zeno_water_device::GridSegments;
     return edge*s.projection/(distance*(visible?1.f:16.f));
 }
 __device__ float projected(const TessellationInput& s,Patch p) {
-    if(s.river.banks) {
+    if(s.river.banks || s.fall.stations) {
         if(!s.instanceCount)return riverRate(s,p,s.transformed?s.objectToWorld:nullptr);
         float rate=0.f;
         for(unsigned i=0;i<s.instanceCount;++i)
@@ -391,6 +412,8 @@ __device__ void selectSurface(Group group,unsigned surface,const TessellationInp
     const auto mask=s.hashSize-1;
     float pixels=s.edgePixels;
     const bool planet=s.planetRadius>0.f;
+    const unsigned trails=zeno_water_device::fallTrailCount(s.fall,s.capacity)*zeno_water_device::FallTrailPatches;
+    const unsigned budget=s.capacity-trails;
     const unsigned depthLimit=planet?zeno_water_device::PlanetMaxDepth:s.oceanFadeEnd>0.f?OceanMaxDepth:MaxDepth;
     for(unsigned retry=0;retry<64;++retry,pixels*=1.5f) {
         if(retry)group.sync();
@@ -407,16 +430,16 @@ __device__ void selectSurface(Group group,unsigned surface,const TessellationInp
                 // Accepted leaves are final until balancing or a budget retry.
                 if(p.coarseEdges)continue;
                 if(p.depth<depthLimit && !(s.lakeCount && retry==63) && projected(s,p)>pixels)
-                    subdivide(a,i,p,s.capacity,state);
+                    subdivide(a,i,p,budget,state);
                 else a[i].coarseEdges=1;
             }
             group.sync();
             const unsigned next=state.end;
             if(next==count)break;
             count=next;
-            if(count>s.capacity)break;
+            if(count>budget)break;
         }
-        if(count>s.capacity)continue;
+        if(count>budget)continue;
         bool balanced=false;
         for(unsigned pass=0;pass<=depthLimit;++pass) {
             for(unsigned i=rank;i<s.hashSize;i+=stride)keys[i]=0;
@@ -429,30 +452,38 @@ __device__ void selectSurface(Group group,unsigned surface,const TessellationInp
             }
             group.sync();
             for(unsigned i=rank;i<count;i+=stride)for(int edge=0;edge<4;++edge) {
-                const auto n=neighbor(a[i],edge,keys,values,mask,2,planet);
+                const auto n=neighbor(a[i],edge,keys,values,mask,2,planet,s.fall.stations!=nullptr);
                 if(n!=~0u)atomicExch(split+n,1u);
             }
             group.sync();
             for(unsigned i=rank;i<count;i+=stride)
-                if(split[i])subdivide(a,i,a[i],s.capacity,state);
+                if(split[i])subdivide(a,i,a[i],budget,state);
             group.sync();
             const unsigned next=state.end;
             if(next==count){balanced=true;break;}
             count=next;
-            if(count>s.capacity)break;
+            if(count>budget)break;
         }
         if(!balanced)continue;
         unsigned lo=depthLimit,hi=0;
         for(unsigned i=rank;i<count;i+=stride) {
             auto p=a[i];unsigned edges=0;
             for(int edge=0;edge<4;++edge)
-                if(neighbor(p,edge,keys,values,mask,1,planet)!=~0u)edges|=1u<<edge;
+                if(neighbor(p,edge,keys,values,mask,1,planet,s.fall.stations!=nullptr)!=~0u)edges|=1u<<edge;
             a[i].coarseEdges=edges;
             lo=min(lo,p.depth);hi=max(hi,p.depth);
         }
         if(rank<count){atomicMin(&state.minDepth,lo);atomicMax(&state.maxDepth,hi);}
         group.sync();
-        if(!rank)statistics[surface]={count,state.minDepth,state.maxDepth,retry!=0,pixels};
+        // Deterministic extra patches share the same CLAS allocation and
+        // material. They are disconnected from the balanced surface grid.
+        for(unsigned i=rank;i<trails;i+=stride) {
+            constexpr unsigned tube=zeno_water_device::FallTubePatches;
+            constexpr unsigned per=zeno_water_device::FallTrailPatches;
+            const unsigned row=i%per;
+            a[count+i]={2+2*(i/per),row<tube?row:tube+1+2*(row-tube),0,0,surface};
+        }
+        if(!rank)statistics[surface]={count+trails,state.minDepth,state.maxDepth,retry!=0,pixels};
         return;
     }
     // A lake always fits the final retry using its pre-balanced starting cut.
@@ -477,6 +508,9 @@ __global__ void compare(const TessellationInput* inputs,const TessellationStats*
     if(previousCount!=total->clusters){if(!i)total->cutChanged=1;return;}
     if(i>=previousCount)return;
     const auto p=previous[i];const auto& s=inputs[p.surface];
+    // Equal settings guarantee the same trailing grids. Only the main
+    // adaptive patches are present in the selector's hash table.
+    if(s.fall.stations && !p.depth && p.x>=2)return;
     const auto* keys=hashKeys+s.hashOffset;const auto* values=hashValues+s.hashOffset;
     const auto k=key(p.x,p.y,p.depth);const auto mask=s.hashSize-1;
     // The extreme-budget fallback can emit a root without a hash table.

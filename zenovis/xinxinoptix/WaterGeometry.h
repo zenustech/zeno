@@ -111,8 +111,129 @@ __forceinline__ __device__ zeno_water_device::Sample waves(const zeno_water_devi
         zeno_water_device::addInteraction(s,fmaf(dir.x,t,origin.x)+offset.x,fmaf(dir.z,t,origin.z)+offset.y,wave,d,foam,guide,nullptr,bubbles);
     return wave;
 }
+// Invert the structured triangle in parameter space. XZ alone cannot
+// distinguish the two faces of the sheet, particularly at the crest.
+__device__ inline float2 sheetUV(const zeno_water_device::Surface& s,float2* uv,int vertex=-1) {
+    using namespace zeno_water_device;
+    auto id=optixGetClusterId();const auto* o=object(id);
+    const auto p=o->patches[id];
+    const auto tri=structuredGeometry::triangle(optixGetPrimitiveIndex(),GridSegments);
+    #pragma unroll
+    for(int i=0;i<3;++i) {
+        const unsigned v=i==0?tri.x:i==1?tri.y:tri.z;
+        const unsigned x=v%(GridSegments+1),y=v/(GridSegments+1);
+        uv[i]=s.flipWinding?domain(p,y,x):domain(p,x,y);
+    }
+    if(vertex>=0)return uv[vertex];
+    const auto b=optixGetTriangleBarycentrics();
+    return uv[0]*(1.f-b.x-b.y)+uv[1]*b.x+uv[2]*b.y;
+}
+// At impact the streaks turn into boiling water. Evaluate the same rolling
+// normal and entrained foam on either side in local metres, independent
+// of the sheet UVs and the horizontal displacement of the receiving pool.
+__forceinline__ __device__ float3 impactNormal(const zeno_water_device::Surface& s,float3 position,
+                                               float3 n,float* foam=nullptr,float* air=nullptr) {
+    using namespace zeno_water_device;
+    const auto& f=s.fall;
+    if(!(f.breakup>0.f))return n;
+    const auto q=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,position):position;
+    const float radius=fallToeRadius(f);
+    const float d=f.impact?fallDistance(f,q.x,q.z):fabsf(q.y-f.level);
+    if(d>=1.6f*radius)return n;
+    const float x=q.x/f.scale,z=q.z/f.scale;
+    const float roll=fallNoise(.81f*x+.53f*f.time,.72f*z-.81f*f.time);
+    const float crossFlow=fallNoise(1.25f*z+.98f*f.time,1.6f*x+roll);
+    const float weight=fallRamp(1.77f+.36f*roll+.24f*crossFlow-1.5f*d/radius)*fallRamp(f.breakup*1.6f);
+    const float chop=fallNoise(5.1f*x+roll,6.4f*z+crossFlow+1.9f*f.time);
+    const auto bed=normalize(make_float3(.48f*roll+.26f*chop,1.f,.49f*crossFlow-.22f*chop));
+    if(foam && air) {
+        const float coverage=fallSat(f.foam*(.87f+.18f*roll+.16f*chop));
+        *foam=fallMix(*foam,coverage,weight);
+        *air=fminf(1.f-*foam,fallMix(*air,(1.f-coverage)*fallSat(f.aeration),weight));
+    }
+    return normalize(n*(1.f-weight)+bed*weight);
+}
+__device__ inline float3 sheetNormal(const zeno_water_device::Surface& s,float2 st,float3 position,
+                                    float3* tangent=nullptr,float* foam=nullptr,float* air=nullptr,
+                                    float3 ray={}) {
+    using namespace zeno_water_device;
+    const auto& f=s.fall;
+    if(fallTrailUV(st.x)) {
+        const unsigned id=fallSource(st.x);
+        const auto p=fallStation(f,fallLaunch(f,id));
+        const auto ring=fallRing(st.x,id);
+        const bool packet=st.y>FallTubePatches;
+        const float t=packet?packetAge(f,id,st.y,f.time):st.y*fallTubeTime(f,id)/FallTubePatches;
+        const float3 side=make_float3(-p.w,0.f,p.z);
+        const float vy=9.81f*(t+fallReleaseTime(f,id));
+        const float3 face=normalize(make_float3(p.z*vy,fallJetSpeed(f,id),p.w*vy));
+        const float3 n=side*ring.x-face*ring.y;
+        if(tangent)*tangent=-side*ring.y-face*ring.x;
+        if(foam) {
+            *foam=fallSat(f.aeration*(packet?.06f:.085f+.55f*t/f.flight));
+            *air=(1.f-*foam)*fallSat(f.aeration*(packet?.17f:.36f));
+        }
+        return normalize(s.transformed?zeno_water_device::transformNormal(s.geometryToObject,n):n);
+    }
+    const float age=fallAge(f,st.y),vy=fmaxf(0.f,9.81f*age);
+    const auto section=fallSection(f,st.x,rsqrtf(f.speed*f.speed+vy*vy));
+    const auto p=fallStation(f,section.u);
+    const float r=fallSat(age/f.flight);
+    const float3 face=normalize(make_float3(p.z*vy,f.speed,p.w*vy));
+    const float3 side=make_float3(-p.w,0.f,p.z);
+    const float3 along=cross(face,side);
+    const float a=section.u*f.length/f.scale,b=(age-f.time)*f.speed/f.scale;
+    const float rib=fallNoise(.145f*a,.09f*b);
+    const float curl=fallNoise(.57f*a+rib*.37f,.32f*b);
+    const float chop=fallNoise(1.85f*a+.4f*curl,1.2f*b);
+    const float w=a+1.25f*rib+.37f*curl+.09f*chop;
+    const float streak=fallNoise(5.5f*w,b*1.35f);
+    const float fleck=fallNoise(w*17.f+streak,b*5.1f+r);
+    const float envelope=fallApproach(f,age);
+    const float inlet=fallInlet(f)*fallRamp(-age*f.speed/(32.f*f.scale));
+    const float strength=f.turbulence*fallMix(.25f,1.f,envelope);
+    const float half=section.half*fallThicknessRatio(rib,curl,chop,fallBreakup(f,r));
+    const float faceSign=st.y>.5f?-1.f:1.f;
+    const float rimSign=st.x<.5f?-1.f:1.f;
+    // Fold the two normals onto a common, outward-facing edge normal.
+    const float3 normal=normalize(face*(faceSign*section.width)+
+        side*(rimSign*section.round*half/section.radius));
+    const float3 across=cross(along,normal)*faceSign;
+    const float filament=fallNoise(2.8f*w+.18f*fleck,.48f*b);
+    float3 n=normalize(normal+(across*(.18f*curl+.18f*streak+.12f*fleck+.1f*filament)+
+        along*(.1f*chop+.087f*fleck))*strength*(faceSign*section.width)+
+        along*(.22f*strength*section.round*streak));
+    if(foam) {
+        const float broken=fallRamp(r*1.55f)*f.breakup;
+        const float onset=fallRamp(1.f+age*f.speed/(20.f*f.scale));
+        // Advect fine strands along the flow. Convert optical depth to
+        // coverage smoothly so a crest never jumps to an opaque material.
+        const float thread=fallNoise(w*41.f+fleck,b*6.2f);
+        const float white=.025f*onset+.24f*r+.51f*broken+.13f*curl+.11f*chop+
+                          .21f*streak+.14f*fleck+.12f*thread-.21f*rib+.22f*filament;
+        const float density=f.aeration*(envelope+.07f*inlet);
+        const float froth=fmaxf(0.f,white);
+        *foam=1.f-exp2f(-density*3.2f*froth*froth);
+        // Estimate the refracted chord of this elliptical cross section.
+        // The short axis limits path length even for a grazing air ray.
+        const float3 dir=s.transformed?normalize(zeno_water_device::transformVector(s.geometryToObject,ray)):normalize(ray);
+        const float cosine=fabsf(dot(dir,normal));
+        const float chord=2.f*fallMix(half,section.radius,section.round)*rsqrtf(.44f+.56f*cosine*cosine);
+        const float depth=(.022f*onset+.38f*r+1.34f*broken+.11f*froth)*chord/f.scale;
+        const float entrained=fallSat(.72f+.32f*filament+.28f*streak-.25f*rib);
+        *air=(1.f-*foam)*(1.f-exp2f(-density*1.65f*depth*entrained));
+    }
+    n=impactNormal(s,position,n,foam,air);
+    if(tangent)*tangent=across-n*dot(across,n);
+    return normalize(s.transformed?zeno_water_device::transformNormal(s.geometryToObject,n):n);
+}
+
 __forceinline__ __device__ float3 normal(float3 position,const float4* worldToObject=nullptr,int vertex=-1) {
     const auto* s=surface();if(!s)return make_float3(0,1,0);
+    if(s->fall.stations && !s->fall.impact) {
+        float2 uv[3];
+        return sheetNormal(*s,sheetUV(*s,uv,vertex),position);
+    }
     float2 offset=make_float2(0.f);
     zeno_water_device::Horizontal d{};
     if(horizontal(*s)) {
@@ -125,6 +246,7 @@ __forceinline__ __device__ float3 normal(float3 position,const float4* worldToOb
     auto wave=waves(*s,position,worldToObject,offset,horizontal(*s)?&d:nullptr);
     if(horizontal(*s))d.slopes(wave.dx,wave.dz);
     auto n=make_float3(-wave.dx,1.f,-wave.dz);
+    if(s->fall.impact)n=impactNormal(*s,position,normalize(n));
     if(s->ocean.radius>0.f) {
         const auto q=s->transformed?zeno_water_device::transformPoint(s->geometryToObject,position):position;
         n=zeno_water_device::planetFrame(zeno_water_device::radial(*s,q),n);
@@ -194,6 +316,10 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float3
         d.slopes(wave.dx,wave.dz);
     }
     auto localNormal=make_float3(-wave.dx,1.f,-wave.dz);
+    if(s && s->fall.impact) {
+        localNormal=impactNormal(*s,attrs.objPos,normalize(localNormal),&attrs.waterFoam,&attrs.waterBubbles);
+        localTangent-=dot(localTangent,localNormal)*localNormal;
+    }
     if(s && s->ocean.radius>0.f) {
         const auto q=s->transformed?zeno_water_device::transformPoint(s->geometryToObject,attrs.objPos):float3(attrs.objPos);
         const auto up=zeno_water_device::radial(*s,q);
@@ -214,6 +340,17 @@ __forceinline__ __device__ void waveAttributes(MatInput& attrs,float2* uv,float3
 }
 __forceinline__ __device__ void attributes(MatInput& attrs,float2* uv,float3* variance=nullptr,float footprint=0.f,float2* foamSlope=nullptr,float* crestLight=nullptr) {
     const auto* s=surface();
+    if(s && s->fall.stations && !s->fall.impact) {
+        float3 tangent;
+        const auto incident=transformVector(optixGetWorldRayDirection(),attrs.worldToObject);
+        const auto n=sheetNormal(*s,sheetUV(*s,uv),attrs.objPos,&tangent,&attrs.waterFoam,&attrs.waterBubbles,incident);
+        attrs.N=normalize(transformNormal(n,attrs.worldToObject));
+        if(s->transformed)tangent=zeno_water_device::transformVector(s->objectToGeometry,tangent);
+        attrs.T=normalize(transformVector(tangent,attrs.objectToWorld));
+        attrs.B=cross(attrs.T,attrs.N);
+        attrs.proceduralTriangle=true;attrs.triangleUVs=uv;attrs.vertex_idx=make_uint3(0,1,2);
+        return;
+    }
     if(s && horizontal(*s)) return waveAttributes<true>(attrs,uv,variance,footprint,foamSlope,crestLight);
     waveAttributes<false>(attrs,uv,variance,footprint,foamSlope,crestLight);
 }
@@ -280,7 +417,7 @@ __device__ inline void motionHit(SurfaceMotionHit& hit,float3 point,unsigned tra
     const auto& s=o->surfaces[hit.face];
     const auto local=s.transformed?zeno_water_device::transformPoint(s.geometryToObject,point):point;
     hit.object=SurfaceMotionWater|slot;hit.point=point;hit.transform=transform;hit.instance=0;
-    if(horizontal(s)) {
+    if(horizontal(s) || (s.fall.stations && !s.fall.impact)) {
         const auto b=optixGetTriangleBarycentrics();
         hit.uv=uv[0]*(1.f-b.x-b.y)+uv[1]*b.x+uv[2]*b.y-make_float2(.5f);
         return;

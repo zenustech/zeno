@@ -31,7 +31,7 @@ bool Settings::operator==(const Settings& b) const {
     if(planetRadius!=b.planetRadius || rainRate!=b.rainRate || rainDropSize!=b.rainDropSize || (rainRate>0.f &&
        (weather.time!=b.weather.time || weather.seed!=b.weather.seed || weather.loopDuration!=b.weather.loopDuration)) ||
        wakeChop!=b.wakeChop || crestDepth!=b.crestDepth ||
-       !(shore==b.shore) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
+       !(fall==b.fall) || !(shore==b.shore) || splashScale!=b.splashScale || localFlip!=b.localFlip ||
        bubbleScattering!=b.bubbleScattering || bubbleFeedback!=b.bubbleFeedback ||
        (!wakes.empty() && !(conditions==b.conditions)) ||
        waterlines!=b.waterlines || profiles!=b.profiles || foamSources!=b.foamSources)return false;
@@ -113,7 +113,7 @@ std::array<float,4> wakeBounds(const Settings& s,const zeno_water_device::Wake& 
     return {x.first,z.first,x.second,z.second};
 }
 bool sameTopology(const Settings& a,const Settings& b) {
-    if(a.planetRadius!=b.planetRadius || !(a.shore==b.shore) || a.rainExtent()!=b.rainExtent() || a.rainRate!=b.rainRate)return false;
+    if(a.planetRadius!=b.planetRadius || !(a.fall==b.fall) || !(a.shore==b.shore) || a.rainExtent()!=b.rainExtent() || a.rainRate!=b.rainRate)return false;
     // The ocean selector uses the spectrum's slope and curvature. Advancing
     // wave time alone still allows both kinds of water to reuse the cut.
     if(a.wakes.size()!=b.wakes.size())return false;
@@ -167,6 +167,26 @@ __global__ void fill(const Patch* patches,const Surface* surfaces,const Tessella
 __global__ void templateSizeArguments(const CUdeviceptr* handle,OptixClusterAccelBuildInputTemplatesArgs* arguments) {
     if(!threadIdx.x){OptixClusterAccelBuildInputTemplatesArgs a{};a.clusterTemplate=*handle;*arguments=a;}
 }
+// Rebuild only when the guide or discharge changes. All pool, spray and
+// haze queries share this bounded map, including secondary pool hits.
+__global__ void bakeLanding(FallField f,float* dst) {
+    const unsigned index=blockIdx.x*blockDim.x+threadIdx.x;
+    const float x=f.mapX+(index%FallMapSize)/f.mapScale,z=f.mapZ+(index/FallMapSize)/f.mapScale;
+    const float d=f.speed*f.flight;
+    float best=FLT_MAX;
+    float ax=f.stations[0].x+f.stations[0].z*d,az=f.stations[0].y+f.stations[0].w*d;
+    for(unsigned j=1;j<f.count;++j) {
+        const auto b=f.stations[j];
+        const float bx=b.x+d*b.z,bz=b.y+d*b.w;
+        const float dx=bx-ax,dz=bz-az;
+        const float t=fallSat(((x-ax)*dx+(z-az)*dz)/fmaxf(1.e-8f,dx*dx+dz*dz));
+        const float u=x-ax-t*dx,v=z-az-t*dz;
+        best=fminf(best,u*u+v*v);
+        ax=bx;az=bz;
+    }
+    dst[index]=sqrtf(best);
+}
+
 __global__ void gasArguments(const TessellationStats* stats,CUdeviceptr handles,OptixClusterAccelBuildInputClustersArgs* args) {
     if(!threadIdx.x)*args={stats->clusters,0,handles};
 }
@@ -233,6 +253,27 @@ __global__ void resolveWaterMotion(SurfaceMotionInput input,
     const auto& a = entry.current[hit.face];
     const auto& b = entry.previous[hit.face];
     const auto point=a.transformed?zeno_water_device::transformPoint(a.geometryToObject,hit.point):hit.point;
+    if(a.fall.stations && !a.fall.impact) {
+        if(!b.fall.stations || b.fall.impact)return;
+        const float u=hit.uv.x+.5f,v=hit.uv.y+.5f;
+        const float dt=a.fall.time-b.fall.time;
+        const bool trail=fallTrailUV(u);
+        const float oldV=previousFallV(b.fall,u,v,fabsf(dt)<.2f?dt:0.f);
+        if(trail && v>FallTubePatches) {
+            const unsigned id=fallSource(u);
+            const float elapsed=packetAge(a.fall,id,v,a.fall.time)-packetAge(b.fall,id,v,b.fall.time);
+            if(fabsf(elapsed-dt)>.01f) {
+                input.output[pixel]=make_float2(1.e9f,1.e9f);
+                return;
+            }
+        }
+        const auto p=trail?fallTrailPoint(a.fall,u,v):fallPoint(a.fall,u,v);
+        const auto q=trail?fallTrailPoint(b.fall,u,oldV):fallPoint(b.fall,u,oldV);
+        auto prev=make_float3(point.x+q.x-p.x,point.y+q.y-p.y,point.z+q.z-p.z);
+        if(b.transformed)prev=zeno_water_device::transformPoint(b.objectToGeometry,prev);
+        surfaceMotionWrite(input,pixel,hit,prev);
+        return;
+    }
     const float x=b.center[0]+hit.uv.x*b.size[0],z=b.center[2]+hit.uv.y*b.size[1];
     // Follow one material point in all three axes. Preserve the residual
     // between its sampled wave and the actual tessellated intersection.
@@ -261,6 +302,7 @@ struct Runtime::Impl {
         Buffer patches,surfaces,arguments,clas,clasHandles,gas,gasHandle,gasArgs,tessellationInputs,tessellationStats,tessellationTotal,instanceTransforms;
         std::vector<std::unique_ptr<Buffer>> fields;
         std::vector<std::unique_ptr<Buffer>> surf,flowFields;
+        std::vector<FallSettings> fallCache;
         std::vector<std::array<std::unique_ptr<ShipWave>,zeno_water_device::MaxWakes>> shipWaves;
         std::vector<float> fieldTimes,fieldLoopDurations,fieldFoamLifetimes;
         std::vector<float2> fieldFoamShapes;
@@ -589,7 +631,7 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
     while(b.fields.size()<settings.size()) {
         b.fields.push_back(std::make_unique<Buffer>());
         b.shipWaves.emplace_back();
-        b.surf.emplace_back();b.flowFields.emplace_back();
+        b.surf.emplace_back();b.flowFields.emplace_back();b.fallCache.emplace_back();
         b.fieldTimes.push_back(std::numeric_limits<float>::quiet_NaN());
         b.fieldLoopDurations.push_back(0);b.fieldFoamLifetimes.push_back(0);b.fieldGenerations.push_back(0);
         b.fieldFoamShapes.push_back({});
@@ -713,7 +755,8 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         const bool loft=s.infinite && horizontal && s.foamThreshold<1.f;
         const auto shape=loft?make_float2(strength,s.foamThreshold):float2{};
         b.fields[i]->reserve(total*sizeof(float4)*(lifetime>0.f?3:horizontal?2:1),p.stream);
-        if(b.fieldTimes[i]!=s.time || b.fieldLoopDurations[i]!=s.loopDuration ||
+        const bool sheet=s.fall.active() && !s.fall.pool;
+        if((!sheet && b.fieldTimes[i]!=s.time) || b.fieldLoopDurations[i]!=s.loopDuration ||
            shape.x!=b.fieldFoamShapes[i].x || shape.y!=b.fieldFoamShapes[i].y ||
            b.fieldFoamLifetimes[i]!=lifetime || b.fieldGenerations[i]!=p.generations[i]) {
             // When the fill count is already known, reserve the larger use
@@ -753,7 +796,64 @@ bool Runtime::update(OptixDeviceContext ctx,uint32_t maxSbt,const std::vector<Se
         }
         auto& map=p.shores[i];
         auto& surf=b.surf[i];
-        if(!s.shore.file.empty()) {
+        if(!s.fall.active())b.fallCache[i]={};
+        if(s.fall.active()) {
+            if(map){map->cells.release(p.stream);map.reset();}
+            const auto& in=b.settings[i].fall;
+            auto& f=d.fall;
+            f.count=unsigned(in.stations.size());f.length=in.length;f.level=in.level;f.height=in.height;
+            f.speed=in.speed;f.thickness=in.thickness;f.approach=in.approach;
+            f.turbulence=in.turbulence;f.breakup=in.breakup;f.aeration=in.aeration;
+            f.mist=in.mist;f.spray=in.spray;f.foam=in.foam;f.time=s.time;
+            f.flight=std::sqrt(2.f*f.height/9.81f);
+            const float drop=f.height+std::max({.2f,2.f*f.thickness,.06f*f.height});
+            f.scale=std::clamp(f.height*.02f,.05f,2.f);
+            f.travel=std::min(f.approach,96.f*f.scale)/f.speed+std::sqrt(2.f*drop/9.81f);
+            // Unwrap the crest's turn. Converging backwards rays become a
+            // parallel reach along the mean heading, diverging ones fan out.
+            if(!in.pool && f.approach>64.f*f.scale) {
+                const auto& first=in.stations.front();
+                float turn=0.f;
+                for(size_t k=1;k<in.stations.size();++k) {
+                    const auto& a=in.stations[k-1];
+                    const auto& b=in.stations[k];
+                    turn+=std::atan2(a[2]*b[3]-a[3]*b[2],a[2]*b[2]+a[3]*b[3]);
+                }
+                f.inletAngle=std::atan2(first[3],first[2])+.5f*std::max(0.f,turn);
+                f.inletTurn=std::min(0.f,turn);
+            }
+            const auto inverse=mega::inverse(mega::compose(s.poolToWorld,s.objectToGeometry));
+            std::copy(inverse.begin(),inverse.end(),f.worldToLocal);
+            if(!surf)surf=std::make_unique<Buffer>();
+            const size_t bytes=f.count*sizeof(float4);
+            surf->reserve(bytes+(in.pool?FallMapSize*FallMapSize*sizeof(float):0),p.stream);
+            f.stations=ptr<const float4>(surf->p);
+            if(in.pool) {
+                float x0=FLT_MAX,x1=-FLT_MAX,z0=FLT_MAX,z1=-FLT_MAX;
+                for(const auto& q:in.stations) {
+                    x0=std::min(x0,q[0]);x1=std::max(x1,q[0]);z0=std::min(z0,q[1]);z1=std::max(z1,q[1]);
+                }
+                const float margin=f.speed*f.flight+std::max(6.f,2.f*f.height+12.f*f.thickness);
+                f.mapX=x0-margin;f.mapZ=z0-margin;
+                f.mapScale=(FallMapSize-1)/(std::max(x1-x0,z1-z0)+2.f*margin);
+                f.impact=ptr<const float>(surf->p+bytes);
+            } else if(selectTopology) {
+                auto& input=b.uploadTessellation.data[i];
+                input.fall=f;input.riverAcross=f.length*1.3f;
+                input.riverAlong=2.f*f.travel*std::sqrt(f.speed*f.speed+19.62f*drop);
+                input.amplitude+=.45f*f.scale+.18f*f.thickness;
+            }
+            const auto& old=b.fallCache[i];
+            if(old.stations!=in.stations || old.pool!=in.pool || old.speed!=in.speed ||
+               old.thickness!=in.thickness || old.height!=in.height || old.length!=in.length) {
+                check(cudaMemcpyAsync(ptr<void>(surf->p),in.stations.data(),bytes,cudaMemcpyHostToDevice,p.stream));
+                if(in.pool) {
+                    bakeLanding<<<FallMapSize*FallMapSize/128,128,0,p.stream>>>(f,ptr<float>(surf->p+bytes));
+                    check(cudaGetLastError());
+                }
+                b.fallCache[i]=in;
+            }
+        } else if(!s.shore.file.empty()) {
             if(!map)map=std::make_unique<Impl::ShoreMap>();
             map->solver.prepare(s,[&](size_t count) {
                 map->cells.reserve(count*sizeof(float4),p.stream);
@@ -971,8 +1071,10 @@ void Runtime::commitMotion() {
         // Motion evaluates positions only. The first plane carries height and
         // both horizontal offsets; normal derivatives and foam stay in the render bank.
         const auto bytes=size_t(surface.resolution)*surface.resolution*surface.cascades*sizeof(float4);
+        const auto profileBytes=surface.fall.count*sizeof(float4);
+        const auto fallBytes=profileBytes+(surface.fall.impact?FallMapSize*FallMapSize*sizeof(float):0);
         if(!sameFields) {
-            size_t total=bytes+size_t(surface.shore.size)*surface.shore.size*sizeof(float4);
+            size_t total=bytes+fallBytes+size_t(surface.shore.size)*surface.shore.size*sizeof(float4);
             if(surface.flow.cells)total+=flow::outputBytes;
             for(unsigned j=0;j<surface.wakeCount;++j)
                 if(surface.wakes[j].grid.heights)total+=kelvin::gridBytes;
@@ -981,6 +1083,12 @@ void Runtime::commitMotion() {
         }
         // Own each moving source's history before either render bank can be reused.
         auto dst=p.motionFields[i]->p+bytes;
+        if(fallBytes) {
+            if(!sameFields)check(cudaMemcpyAsync(ptr<void>(dst),surface.fall.stations,fallBytes,cudaMemcpyDeviceToDevice,0));
+            surface.fall.stations=ptr<const float4>(dst);
+            if(surface.fall.impact)surface.fall.impact=ptr<const float>(dst+profileBytes);
+            dst+=fallBytes;
+        }
         if(surface.shore.cells) {
             const size_t size=size_t(surface.shore.size)*surface.shore.size*sizeof(float4);
             if(!sameFields)check(cudaMemcpyAsync(ptr<void>(dst),surface.shore.cells,size,cudaMemcpyDeviceToDevice,0));
