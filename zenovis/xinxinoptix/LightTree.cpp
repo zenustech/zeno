@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <stdexcept>
 
 #include <tbb/parallel_invoke.h>
@@ -24,9 +25,18 @@ LightTreeSampler::LightTreeSampler(std::vector<GenericLight> &lights) {
         auto& light = lights[i];
         LightBounds lightBounds = light.bounds();
 
-        if (lightBounds.phi > 0) {
+        // Keep invalid inputs out of the split buckets and compact bounds.
+        const auto& bounds = lightBounds.bounds;
+        const auto merged = Union(rootBounds, bounds);
+        bool valid = LightSelection::positiveFinite(lightBounds.phi) &&
+                     LightSelection::positiveFinite(lengthSquared(lightBounds.w)) &&
+                     fabsf(lightBounds.cosTheta_o) <= 1 && fabsf(lightBounds.cosTheta_e) <= 1;
+        // A zero span is valid for points and planes. Even finite endpoints can overflow the span.
+        for (int d = 0; d < 3; ++d)
+            valid &= bounds.pMin[d] <= bounds.pMax[d] && std::isfinite(merged.pMax[d] - merged.pMin[d]);
+        if (valid) {
             bvhLights.push_back(std::make_pair((int)i, lightBounds));
-            rootBounds = Union(rootBounds, lightBounds.bounds);
+            rootBounds = merged;
         }
     }
     if (!bvhLights.empty()) {

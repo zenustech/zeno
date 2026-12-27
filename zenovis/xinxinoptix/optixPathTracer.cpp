@@ -1391,9 +1391,9 @@ void buildLightTree() {
         config |= dat.doubleside? zeno::LightConfigDoubleside: zeno::LightConfigNull;
         light.config = config;
 
-        light.color.x = fmaxf(dat.color.at(0), FLT_EPSILON);
-        light.color.y = fmaxf(dat.color.at(1), FLT_EPSILON);
-        light.color.z = fmaxf(dat.color.at(2), FLT_EPSILON);
+        light.color.x = fmaxf(dat.color.at(0), 0.0f);
+        light.color.y = fmaxf(dat.color.at(1), 0.0f);
+        light.color.z = fmaxf(dat.color.at(2), 0.0f);
 
         light.spreadMajor = clamp(dat.spreadMajor, 0.0f, 1.0f);
         light.spreadMinor = clamp(dat.spreadMinor, 0.0f, 1.0f);

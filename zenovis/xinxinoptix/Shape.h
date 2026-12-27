@@ -896,11 +896,11 @@ struct ConeShape {
 
         auto Phi = M_PIf * 4 * phi;
 
+        if (!(cosFalloffEnd >= -1 && cosFalloffEnd <= cosFalloffStart && cosFalloffStart <= 1))
+            return {};
         float cosTheta_e = cosf(acosf(cosFalloffEnd) - acosf(cosFalloffStart));
         // Allow a little slop here to deal with fp round-off error in the computation of
         // cosTheta_p in the importance function.
-        assert(cosFalloffEnd <= cosFalloffStart);
-
         if (cosTheta_e == 1 && cosFalloffEnd != cosFalloffStart)
             cosTheta_e = 0.999f;
 
