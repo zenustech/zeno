@@ -1,5 +1,8 @@
 #pragma once
 #include "WaterSampling.h"
+#ifdef ZENO_WATER_ICE
+#include "WaterIceOptics.h"
+#endif
 #include "StructuredTriangle.h"
 
 // Geometry decoding for structured water clusters. Materials are evaluated by
@@ -7,22 +10,6 @@
 namespace waterGeometry {
 using zeno_water_device::IceSample;
 
-// Thin ice exchanges part of the transmitted lobe for diffuse ice and
-// slush. Keep custom material inputs and the water medium beneath it.
-__forceinline__ __device__ void iceMaterial(MatOutput& m,const IceSample& ice) {
-#ifdef ZENO_WATER_ICE
-    const float cover=ice.solid+(1.f-ice.solid)*ice.slush;
-    if(cover<=0.f)return;
-    const float frost=ice.frost;
-    const float loss=ice.solid*(.075f+.79f*frost);
-    const float scatter=loss+(1.f-loss)*ice.slush*.83f;
-    const float cloud=__saturatef(frost+.75f*ice.slush);
-    const vec3 color=vec3(.47f,.62f,.72f)+cloud*vec3(.36f,.26f,.20f);
-    m.basecolor=vec3(m.basecolor)*(1.f-cover)+color*cover;
-    m.roughness+=(.044f+.21f*frost+.38f*ice.slush-m.roughness)*cover;
-    m.specTrans*=1.f-scatter;
-#endif
-}
 // A mixed scene still needs the per-surface test. For height-only scenes
 // omit the extra triangle decoding and Jacobian from the hit program.
 __forceinline__ __device__ bool horizontal(const zeno_water_device::Surface& s) {
@@ -51,6 +38,37 @@ __forceinline__ __device__ const zeno_water_device::Surface* surface() {
     if(!o || !o->surfaces || id>=o->patchCount)return nullptr;
     const auto index=o->patches[id].surface;
     return index<o->surfaceCount?o->surfaces+index:nullptr;
+}
+
+template<bool shadow>
+__forceinline__ __device__ void iceMaterial(MatOutput& m,const IceSample& ice,const MatInput& attrs,float pixel) {
+#ifdef ZENO_WATER_ICE
+    const float cover=ice.solid+(1.f-ice.solid)*ice.slush;
+    if(cover<=0.f)return;
+    const auto* s=surface();
+    if(!s)return;
+    const float3 n=attrs.N;
+    const float3 t=normalize(float3(attrs.T)-dot(float3(attrs.T),n)*n);
+    const float3 b=cross(t,n);
+    const auto ray=optixGetWorldRayDirection();
+    const float3 dir=make_float3(dot(ray,t),dot(ray,n),dot(ray,b));
+    const auto layer=zeno_water_device::iceOptics<shadow>(s->ice,ice,dir,pixel/fmaxf(.2f,fabsf(dir.y)));
+    if(!shadow) {
+        // Exchange only transmitted energy for ice scattering. The
+        // material's original diffuse contribution stays intact.
+        const float diffuse=1.f-m.specTrans;
+        const float added=m.specTrans*layer.scatter;
+        const vec3 white=vec3(.42f,.51f,.59f)+layer.scatter*vec3(.37f,.33f,.28f);
+        if(added>0.f)m.basecolor=(diffuse*vec3(m.basecolor)+added*white)/(diffuse+added);
+        m.nrm=normalize(float3(m.nrm)-t*layer.slope.x-b*layer.slope.y);
+    }
+    m.roughness+=(layer.roughness-m.roughness)*cover;
+    m.specTrans*=1.f-layer.scatter;
+    const vec3 transmission=vec3(m.transColor);
+    const float film=layer.clearMargin;
+    const vec3 tint=transmission+(vec3(1.f)-transmission)*film;
+    m.transColor=tint*vec3(expf(-.53f*layer.absorption),expf(-.17f*layer.absorption),expf(-.085f*layer.absorption));
+#endif
 }
 // Rebuild the rest triangle from the same lattice and stitching rules as
 // the CLAS fill kernel. Interpolate only displacement, so the distant ocean

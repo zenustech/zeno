@@ -319,7 +319,7 @@ __forceinline__ __device__ void evaluateShadowCutout()
 
     attrs.isShadowRay = true;
     MatOutput mats = surfaceMaterial(rt_data, attrs, prd->textureConeWidth, prd->textureConeSpread);
-    waterGeometry::iceMaterial(mats,ice);
+    waterGeometry::iceMaterial<true>(mats,ice,attrs,prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread);
     shadingNorm = mats.nrm;
     shadingNorm = faceforward( shadingNorm, -ray_dir, shadingNorm );
 
@@ -1174,7 +1174,7 @@ extern "C" __global__ void __closesthit__radiance()
     // not the presence of the liquid interface or its refraction guide.
     bool clearWater=false, submergedBubbles=false;
 #if defined(ZENO_WATER_ONLY)
-    waterGeometry::iceMaterial(mats,ice);
+    waterGeometry::iceMaterial<false>(mats,ice,attrs,prd->textureConeWidth+optixGetRayTmax()*prd->textureConeSpread);
     if(mats.specTrans>0.f && mats.metallic<1.f) {
         // Redistribute transmitted energy through the material's diffuse
         // response, so visibility, exposure and indirect lighting still apply.

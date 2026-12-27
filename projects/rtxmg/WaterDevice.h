@@ -106,8 +106,9 @@ struct FlowField {
 struct IceField {
     float amount,thickness,patchSize,shore,flow,slush;
     unsigned seed,width,height;
-    const float2* bed; // Freeze bias and undisturbed river grade, per shoreline cell.
+    const float3* bed; // Freeze bias, undisturbed river grade and signed depth.
     const unsigned char* mask;
+    float clarity,bubbles,cracks;
 };
 struct Surface {
     FallField fall;

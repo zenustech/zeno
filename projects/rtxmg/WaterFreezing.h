@@ -5,6 +5,8 @@
 namespace zeno_water_device {
 struct IceSample {
     float solid,slush,frost;
+    float thickness,margin;
+    float2 point;
 };
 struct IceScalar { float value,dx,dz; };
 // Compact radial kernels on a triangular lattice. Differentiate the same
@@ -43,7 +45,7 @@ __device__ __forceinline__ float freezeWater(const Surface& s,float x,float z,Sa
     const auto& ice=s.ice;
     if(ice.amount<=0.f)return 1.f;
     const float X=x-s.center[0],Z=z-s.center[2];
-    IceScalar amount{ice.amount},bias{},grade{};
+    IceScalar amount{ice.amount},bias{},grade{},bed{4.f};
     if(ice.mask) {
         const float sx=(ice.width-1)/s.size[0],sz=(ice.height-1)/s.size[1];
         const float a=X/s.size[0]+.5f,b=Z/s.size[1]+.5f;
@@ -66,6 +68,7 @@ __device__ __forceinline__ float freezeWater(const Surface& s,float x,float z,Sa
             const auto a=p[0],b=p[1],c=p[g.size],e=p[g.size+1];
             bias=iceBilinear(a.x,b.x,c.x,e.x,u-i,v-j,g.scale,g.scale);
             grade=iceBilinear(a.y,b.y,c.y,e.y,u-i,v-j,g.scale,g.scale);
+            bed=iceBilinear(a.z,b.z,c.z,e.z,u-i,v-j,g.scale,g.scale);
         }
     } else if(!isOcean(s)) {
         const float u=2.f*X/s.size[0],v=2.f*Z/s.size[1];
@@ -92,12 +95,25 @@ __device__ __forceinline__ float freezeWater(const Surface& s,float x,float z,Sa
     const float tx=amount.dx+active*(bias.dx-scale*(.26f*(.8f*g.x+.6f*g.y)+.092f*(2.7f*h.x-1.3f*h.y)));
     const float tz=amount.dz+active*(bias.dz-scale*(.26f*(.8f*g.y-.6f*g.x)+.092f*(1.3f*h.x+2.7f*h.y)));
     const float change=-6.f*liquid*(1.f-liquid)/.215f;
-    // Only the emergent fraction of the thickness displaces the top surface.
+    // Ground the sheet where its submerged portion reaches the bed. A smooth
+    // minimum keeps the top, its gradient and motion continuous as it grows.
     const float depth=__saturatef((t+.05f)/.22f);
-    const float lift=.095f*ice.thickness;
-    const float rise=lift*depth*depth*(3.f-2.f*depth);
-    const float slope=change*(wave.height-grade.value)+lift*6.f*depth*(1.f-depth)/.22f;
-    const float dx=slope*tx+(1.f-gain)*grade.dx,dz=slope*tz+(1.f-gain)*grade.dz;
+    const float full=ice.thickness*depth*depth*(3.f-2.f*depth);
+    float thickness=full;
+    float rate=ice.thickness*6.f*depth*(1.f-depth)/.22f;
+    float2 bank{};
+    if(ice.bed && bed.value<1.81f*full) {
+        // The 90.5% draft never exceeds the available depth. At the
+        // crossover both height derivatives match the free sheet.
+        const float q=full>0.f?__saturatef(bed.value/(1.81f*full)):0.f;
+        thickness=full*q*(2.f-q);
+        rate*=q*q;
+        const float slope=bed.value>0.f?(.095f/.905f)*(1.f-q):0.f;
+        bank=make_float2(slope*bed.dx,slope*bed.dz);
+    }
+    const float rise=.095f*thickness;
+    const float slope=change*(wave.height-grade.value)+.095f*rate;
+    const float dx=slope*tx+(1.f-gain)*grade.dx+bank.x,dz=slope*tz+(1.f-gain)*grade.dz+bank.y;
     wave={grade.value+gain*(wave.height-grade.value)+rise,gain*wave.dx+dx,gain*wave.dz+dz};
     auto damp=[&](Horizontal& a) {
         a.xx=gain*a.xx+a.x*change*tx;a.xz=gain*a.xz+a.x*change*tz;
@@ -115,21 +131,18 @@ __device__ __forceinline__ float freezeWater(const Surface& s,float x,float z,Sa
     if(foam)*foam*=gain;
     if(bubbles)*bubbles*=gain;
     if(optical) {
-        // A narrow raft of slush breaks into grains on the liquid side.
-        // Keep it separate from both liquid foam and the consolidated sheet.
-        const float grain=iceNoise(8.f*u-4.f*v+fine,8.f*v+4.f*u+.4f*broad);
-        const float chip=iceNoise(31.f*u+19.f*v+.7f*grain,31.f*v-19.f*u+fine);
-        const float edge=t+.047f*grain+.022f*chip;
-        const float solid=wakeRamp((edge+.025f)/.055f);
-        const float rim=1.f-wakeRamp(fabsf(edge+.009f)*35.f);
-        const float pieces=wakeRamp((edge+.073f)/.065f)*wakeRamp((chip+.5f*grain+.06f)*2.5f);
-        const float slush=ice.slush*(rim+(1.f-rim)*pieces*(1.f-wakeRamp((edge+.01f)/.046f)));
-        // Thin patches keep a smooth, wet surface during breakup. Expose
-        // finer frost along the advancing boundary, away from open water.
-        const float streak=iceNoise(24.f*u+11.f*v+grain,51.f*v-12.f*u+2.f*chip);
-        const float frost=__saturatef(.12f+.46f*depth+.12f*fine+.12f*grain+.09f*chip+
-                                      .14f*streak+.18f*rim);
-        *optical={solid,slush,frost};
+        // Use undeformed, rotated octaves. Domain warping every octave
+        // by the last one produces broad swirling bands on flat ice.
+        const float grain=iceNoise(8.f*u-4.f*v,8.f*v+4.f*u);
+        const float chip=iceNoise(37.f*u+19.f*v,37.f*v-19.f*u);
+        const float edge=t+.055f*grain+.028f*chip;
+        const float solid=wakeRamp((edge+.016f)/.036f);
+        const float rim=1.f-wakeRamp(fabsf(edge+.006f)*24.f);
+        const float pieces=wakeRamp((edge+.082f)/.06f)*wakeRamp((chip+.44f*grain+.06f)*2.5f);
+        const float slush=ice.slush*(.48f*rim+(1.f-.48f*rim)*pieces*(1.f-wakeRamp((edge+.01f)/.046f)));
+        const float frost=__saturatef(.45f+.27f*fine+.46f*grain+.32f*chip+.19f*rim);
+        const float margin=ice.bed?1.f-wakeRamp(bed.value/(.10f+.75f*ice.thickness)):0.f;
+        *optical={solid,slush,frost,thickness,margin,make_float2(X,Z)};
     }
     return gain;
 }

@@ -1130,8 +1130,8 @@ void Runtime::commitMotion() {
         if(iceBytes) {
             if(!sameFields)check(cudaMemcpyAsync(ptr<void>(dst),ptr<void>(bank.iceFields[i]->p),
                                                 iceBytes,cudaMemcpyDeviceToDevice,0));
-            if(surface.ice.bed)surface.ice.bed=ptr<const float2>(dst);
-            if(surface.ice.mask)surface.ice.mask=ptr<const unsigned char>(dst+size_t(surface.shore.size)*surface.shore.size*sizeof(float2));
+            if(surface.ice.bed)surface.ice.bed=ptr<const float3>(dst);
+            if(surface.ice.mask)surface.ice.mask=ptr<const unsigned char>(dst+size_t(surface.shore.size)*surface.shore.size*sizeof(float3));
         }
         surface.foamLifetime=0.f; // Previous positions never sample whitecap history.
         surface.field=ptr<const float4>(p.motionFields[i]->p);p.motionUpload.data[i]=surface;

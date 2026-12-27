@@ -203,11 +203,13 @@ struct FallSettings {
 struct IceSettings {
     bool enabled=false;
     float amount=0.f,thickness=0.f,patchSize=0.f,shore=0.f,flow=0.f,slush=0.f;
+    float clarity=.68f,bubbles=.55f,cracks=.55f;
     unsigned seed=0,width=0,height=0;
     std::vector<unsigned char> mask;
     bool operator==(const IceSettings& b) const {
         return enabled==b.enabled && amount==b.amount && thickness==b.thickness && patchSize==b.patchSize &&
             shore==b.shore && flow==b.flow && slush==b.slush && seed==b.seed &&
+            clarity==b.clarity && bubbles==b.bubbles && cracks==b.cracks &&
             width==b.width && height==b.height && mask==b.mask;
     }
 };
@@ -450,10 +452,14 @@ Settings readSettings(const Json& json) {
         i.enabled=true;
         i.amount=j.at("freezeAmount");i.thickness=j.at("thickness");i.patchSize=j.at("patchSize");
         i.shore=j.at("shoreInfluence");i.flow=j.at("flowInfluence");i.slush=j.at("slushAmount");
+        i.clarity=j.value("clarity",i.clarity);
+        i.bubbles=j.value("bubbleDensity",i.bubbles);
+        i.cracks=j.value("crackDensity",i.cracks);
         i.seed=unsigned(j.at("seed").template get<int>());
         if(!(i.amount>=0 && i.amount<=1 && i.thickness>=.001f && i.thickness<=2 &&
              i.patchSize>=.25f && i.patchSize<=1000 && i.shore>=0 && i.shore<=1 &&
-             i.flow>=0 && i.flow<=1 && i.slush>=0 && i.slush<=1))
+             i.flow>=0 && i.flow<=1 && i.slush>=0 && i.slush<=1 &&
+             i.clarity>=0 && i.clarity<=1 && i.bubbles>=0 && i.bubbles<=1 && i.cracks>=0 && i.cracks<=1))
             throw std::runtime_error("Invalid WaterIce controls");
         if(j.contains("mask")) {
             i.width=j.at("maskWidth");i.height=j.at("maskHeight");

@@ -929,7 +929,8 @@ struct WaterIce : INode {
         parameter("freezeAmount",0.f,1.f);
         parameter("thickness",.001f,2.f);
         parameter("patchSize",.25f,1000.f);
-        for(auto name:{"shoreInfluence","flowInfluence","slushAmount"})parameter(name,0.f,1.f);
+        for(auto name:{"shoreInfluence","flowInfluence","slushAmount","clarity","bubbleDensity","crackDensity"})
+            parameter(name,0.f,1.f);
         j["seed"]=get_input2<int>("seed");
         if(has_input("freezeMask")) {
             // A coarse control map, independent of the procedural edge detail.
@@ -964,6 +965,9 @@ ZENDEFNODE(WaterIce,{
      {"float","flowInfluence","0.85","Delay freezing in fast river channels [0,1]."},
      {"float","slushAmount","0.7","Broken slush at the moving ice front [0,1]."},
      {"float","patchSize","6","Typical ice patch size in metres [0.25,1000]."},
+     {"float","clarity","0.68","Clear ice at 1, cloudy ice at 0. Thickness controls the optical path."},
+     {"float","bubbleDensity","0.55","Trapped air inside the ice [0,1]."},
+     {"float","crackDensity","0.55","Stress fractures in solid ice [0,1]."},
      {"int","seed","42"}},
     {{"WaterIce","ice"}},{},{"water"}
 });
