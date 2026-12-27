@@ -1511,10 +1511,11 @@ void buildLightTree() {
             //light.shape = zeno::LightShape::Point;
             light.setConeData(center, light.N, radius, val.coneAngle, val.coneAngle-FLT_EPSILON);
 
-            if (dat.fluxFixed > 0) {
-                auto scale = val.coneAngle / M_PIf;
-                light.intensity = dat.fluxFixed * scale * scale;
-            }
+            // A unit-mean IES table redistributes point-light power. A dark profile stays dark.
+            if (dat.fluxFixed >= 0)
+                light.intensity = val.averageIntensity > 0 ? LightEnergy::pointIntensity(dat.fluxFixed) : 0.0f;
+            else
+                light.intensity *= val.averageIntensity;
         }
 
         OptixUtil::TexKey tex_key {dat.textureKey, false};

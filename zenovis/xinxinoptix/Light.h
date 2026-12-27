@@ -637,8 +637,11 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             sampleSphereIES(lsr, {}, shadingP, light.cone.p, radius);
             if (lsr.PDF <= 0.0f) return; 
 
-            auto v_angle = acosf(dot(-lsr.dir, light.N));
-            auto h_angle = acosf(dot(-lsr.dir, light.T));
+            // IES azimuth runs from T toward B around the full circle. At a pole use plane 0.
+            const float x = dot(-lsr.dir, light.T), y = dot(-lsr.dir, light.B);
+            float h_angle = (x == 0.0f && y == 0.0f) ? 0.0f : atan2f(y, x);
+            if (h_angle < 0.0f) h_angle += 2.0f * M_PIf;
+            const float v_angle = atan2f(sqrtf(x*x + y*y), dot(-lsr.dir, light.N));
 
             auto intensity = sampleIES(iesProfile, h_angle, v_angle);
             if (intensity <= 0.0f) return;

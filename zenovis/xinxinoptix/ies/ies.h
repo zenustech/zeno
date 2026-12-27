@@ -18,6 +18,7 @@ class IESFile {
 
   int packed_size();
   void pack(float *data);
+  float normalizeIntensity();
 
   float coneAngle() {
 		if (v_angles.empty()) 

@@ -81,6 +81,10 @@ struct GenericLight
         bool doubleSided = config & zeno::LightConfigDoubleside;
 
         if (this->type == zeno::LightType::IES) {
+            // A profile extending past the equator can have a separate uplight lobe.
+            // Keep all directions eligible and let the measured table determine emission.
+            if (cone.cosFalloffEnd < cosf(0.5f * M_PIf))
+                return PointShape{cone.p, 0.0f}.BoundAsLight(Phi, false);
             return this->cone.BoundAsLight(Phi, false);
         }
 
