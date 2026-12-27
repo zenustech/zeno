@@ -14,6 +14,12 @@
 
 #define TRI_PER_MESH (1<<29) //2^29
 
+// Experimental secondary-ray filter for coincident, opposing planar lights.
+// Rebuild both the host and embedded shaders when toggling this switch.
+#if 0
+#define ZENO_PLANAR_RADIANCE_ANYHIT
+#endif
+
 enum RayType
 {
     RAY_TYPE_RADIANCE  = 0,

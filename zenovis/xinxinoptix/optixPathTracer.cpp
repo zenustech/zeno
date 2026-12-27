@@ -1768,6 +1768,21 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
             auto shader_string = sutil::lookupIncFile("Light.cu");
             auto shaderCore = std::make_shared<OptixUtil::OptixShaderCore>(shader_string, "__closesthit__radiance", "__anyhit__shadow_cutout");
             shaderCore->loadProgram(2);
+#ifdef ZENO_PLANAR_RADIANCE_ANYHIT
+            // Replace only the mesh-light radiance group. Keep its shadow group intact.
+            if (shaderCore->module) {
+                OptixProgramGroupOptions options = {};
+                OptixProgramGroupDesc desc = {};
+                desc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+                desc.hitgroup.moduleCH = desc.hitgroup.moduleAH = shaderCore->module;
+                desc.hitgroup.entryFunctionNameCH = shaderCore->_shadingEntry.c_str();
+                desc.hitgroup.entryFunctionNameAH = "__anyhit__planar_radiance";
+                char log[2048];
+                size_t sizeof_log = sizeof(log);
+                OPTIX_CHECK_LOG(optixProgramGroupCreate(OptixUtil::context, &desc, 1, &options,
+                    log, &sizeof_log, &shaderCore->m_radiance_hit_group.reset()));
+            }
+#endif
             storeShaderCore(ShaderCoreKey{"Light.cu", ShaderMark::Mesh}, shaderCore);
         });
     }

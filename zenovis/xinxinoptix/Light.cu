@@ -292,6 +292,21 @@ extern "C" __global__ void __closesthit__radiance()
     return;
 }
 
+#ifdef ZENO_PLANAR_RADIANCE_ANYHIT
+extern "C" __global__ void __anyhit__planar_radiance()
+{
+    if (!isPlaneLightGAS(optixGetInstanceId()) || params.firstRectLightIdx == UINT_MAX) return;
+    const uint index = params.firstRectLightIdx + optixGetPrimitiveIndex() / 2;
+    if (index >= params.num_lights) return;
+
+    // Reject the back face before closest-hit advances tmin past a coincident front face.
+    const auto& light = params.lights[index];
+    if (!(light.config & (zeno::LightConfigDoubleside | zeno::LightConfigVisible)) &&
+        light.type == zeno::LightType::Diffuse && dot(light.N, -optixGetWorldRayDirection()) <= 0.0f)
+        optixIgnoreIntersection();
+}
+#endif
+
 extern "C" __global__ void __anyhit__shadow_cutout()
 {
     const OptixTraversableHandle gas = optixGetGASTraversableHandle();
