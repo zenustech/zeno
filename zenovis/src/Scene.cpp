@@ -1,4 +1,5 @@
 #include <zenovis/Scene.h>
+#include <zenovis/RenderCapabilities.h>
 #include <zenovis/Camera.h>
 #include <zeno/core/Session.h>
 #include <zeno/extra/GlobalComm.h>
@@ -14,12 +15,21 @@
 #include <zenovis/opengl/scope.h>
 #ifdef ZENO_ENABLE_OPTIX
     #include "../xinxinoptix/xinxinoptixapi.h"
+    #include "../xinxinoptix/DlssDenoiser.h"
 #endif
 //#include <magic_enum.hpp>
 #include <cstdlib>
 #include <map>
 
 namespace zenovis {
+
+bool dlssAvailableInBuild() {
+#ifdef ZENO_ENABLE_OPTIX
+    return xinxinoptix::DlssDenoiser::compiled();
+#else
+    return false;
+#endif
+}
 
 void Scene::loadGLAPI(void *procaddr) {
     int res = gladLoadGLLoader((GLADloadproc)procaddr);
@@ -109,7 +119,12 @@ bool Scene::loadFrameObjects(int frameid) {
     ud.set2<int>("frameid", std::move(frameid));
 
     const auto& cbLoadObjs = [this](std::map<std::string, std::shared_ptr<zeno::IObject>> const& objs, std::string& runtype) -> bool {
-        return this->objectsMan->load_objects(objs, runtype);
+        if(runtype=="RunMaterial")drawOptions->updateMatlOnly=true;
+        else if(!runtype.empty())drawOptions->updateMatlOnly=false;
+        // Uncached runner packets use the viewport's requested run mode.
+        auto updateType=runtype;
+        if(updateType.empty() && drawOptions->updateMatlOnly)updateType="RunMaterial";
+        return this->objectsMan->load_objects(objs, updateType, renderMan && renderMan->getDefaultEngineName()=="optx");
     };
     auto cbUpdate = [this](int frameid, bool inserted, bool hasstamp) {
         if (renderMan->getDefaultEngineName() == "optx") {
@@ -129,7 +144,9 @@ bool Scene::loadFrameObjects(int frameid) {
                     }
                 });
                 if (assetNeedLoad) {
-                    renderMan->getEngine()->assetLoad();
+                    // A new cache connection can accompany a shader-only run.
+                    // Its payload must not reset the renderer's resident scene.
+                    if(!drawOptions->updateMatlOnly)renderMan->getEngine()->assetLoad();
                     assetNeedLoad = false;
                 }
                 if (needRun) {

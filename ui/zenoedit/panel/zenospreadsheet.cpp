@@ -217,6 +217,7 @@ ZenoSpreadsheet::ZenoSpreadsheet(QWidget *parent) : QWidget(parent) {
                 checkNodesInSubg(subgIdx);
             }
 			QList<SEARCH_RESULT> resLst = pGraphsModel->search("ShaderFinalize", SEARCH_NODECLS, SEARCH_MATCH_EXACTLY, {});
+			resLst += pGraphsModel->search("ShaderWater", SEARCH_NODECLS, SEARCH_MATCH_EXACTLY, {});
 			for (auto item : resLst)
 			{
 				INPUT_SOCKETS inputs = item.targetIdx.data(ROLE_INPUTS).value<INPUT_SOCKETS>();

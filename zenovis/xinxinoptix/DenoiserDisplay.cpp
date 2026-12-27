@@ -56,11 +56,13 @@ void DenoiserDisplay::init()
     module = loaded;
 }
 void DenoiserDisplay::display(const float3 *color, uchar4 *pixels, unsigned w, unsigned h, float exposure,
-                              bool aces, unsigned frameTime, unsigned sourceScale)
+                              bool aces, unsigned frameTime, unsigned sourceScale, const unsigned long long *rain,
+                              unsigned rainWidth, unsigned rainHeight)
 {
     init();
     int tone = aces ? 1 : 0;
-    void *args[] = {&color, &pixels, &w, &h, &exposure, &tone, &frameTime, &sourceScale};
+    void *args[] = {&color, &pixels, &w, &h, &exposure, &tone, &frameTime, &sourceScale,
+                    &rain, &rainWidth, &rainHeight};
     driverCheck(
         cuLaunchKernel(displayKernel, (w + 15) / 16, (h + 15) / 16, 1, 16, 16, 1, 0, 0, args, nullptr));
 }

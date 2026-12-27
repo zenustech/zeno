@@ -2,6 +2,7 @@
 #include "settings/zsettings.h"
 #include <rapidjson/document.h>
 #include <zenomodel/include/jsonhelper.h>
+#include <zenovis/RenderCapabilities.h>
 
 
 ZenoSettingsManager& ZenoSettingsManager::GetInstance()
@@ -69,6 +70,9 @@ QVariant ZenoSettingsManager::getValue(const QString& zsName) const
 
 QString ZenoSettingsManager::rayTracingDenoiser() const
 {
+    // A different build may have saved a DLSS preset. Leave it intact on disk.
+    if (!zenovis::dlssAvailableInBuild())
+        return "optix";
     const QString choice = getValue(zsRayTracingDenoiser).toString();
     if (QStringList{"optix", "dlss-d", "dlss-e", "dlss-f"}.contains(choice))
         return choice;

@@ -83,10 +83,16 @@ static const std::map<zeno::CurveType, ShaderMark> CURVE_SHADER_MARK {
     { zeno::CurveType::CATROM,    ShaderMark::CURVE_CATROM    },
 };
 
+// Host-side choice of decoder. Every variant still binds as a mesh and
+// uses the same SBT layout.
+enum class MegaGeometryKind { None, Indexed, Water, Surface };
+
 struct ShaderPrepared {
     bool dirty = true;
+    bool fromMaterial = false;
 
     ShaderMark mark;
+    MegaGeometryKind megaGeometry = MegaGeometryKind::None;
     std::string matid;
     std::string filename;
 
@@ -242,12 +248,14 @@ void optixCleanup();
 void optixDestroy();
 
 void optixrender(int fbo = 0, int samples = 1, bool denoise = false, bool simpleRender = false);
+void optixBeginFrame();
 void *optixgetimg(int &w, int &h);
 void optixinit(int argc, char* argv[]);
 void optixupdatebegin();
 
 void prepareScene();
 void resetDlssHistory();
+bool shaderFeaturesNeedUpdate();
 void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders, 
                     bool requireTriangObj, bool requireTriangLight, 
                     bool requireSphereObj, bool requireSphereLight, 

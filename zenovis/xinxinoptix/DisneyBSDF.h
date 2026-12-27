@@ -493,6 +493,7 @@ namespace DisneyBSDF{
 
         wm = wm.z<0.0f?-wm:wm;
         BRDFBasics::TintColors(mix(mat.basecolor, mat.sssColor, mat.subsurface), eta, mat.specularTint, mat.sheenTint, F0, Csheen, Cspec0);
+        if(mat.importedFresnel)Cspec0=vec3(mat.F0)*mat.specularColor;
         //material layer mix weight
         float dielectricWt = (1.0 - mat.metallic) * (1.0 - mat.specTrans);
         float metalWt = mat.metallic;
@@ -536,7 +537,7 @@ namespace DisneyBSDF{
         dterm = vec3(0.0f);
         sterm = vec3(0.0f);
         tterm = vec3(0.0f);
-        if(mat.isHair>0.5f)
+        if(mat.isHair)
         {
           vec3 wo_t = normalize(vec3(0.0f,wo.y,wo.z));
           vec3 wi_t = normalize(vec3(0.0f,wi.y,wi.z));
@@ -687,6 +688,16 @@ namespace DisneyBSDF{
     }
 
 
+    // Local to the surface hit. Direct light and sampled paths evaluate the
+    // same snow lobes without changing the material callable or ray payload.
+    struct SnowResponse {
+#ifdef ZENO_MESH_SNOW
+        float3 facet;
+        float sparkle;
+        float scatter;
+#endif
+    };
+
     static __inline__ __device__
         float3 EvaluateDisney3(
             vec3 illum,
@@ -705,13 +716,15 @@ namespace DisneyBSDF{
             vec3 &dterm,
             vec3 &sterm,
             vec3 &tterm,
+            const SnowResponse& snow,
             bool reflectance = false,
             bool reflection_fromCC = false)
 
     {
         RadiancePRD *prd = getPRD();
         mat.roughness = reflectance==false?max(0.011f, mat.roughness):mat.roughness;
-        mat.clearcoatRoughness  = reflectance==false?max(0.011f, mat.clearcoatRoughness):mat.clearcoatRoughness;
+        const float clearcoatRoughness = reflectance ? float(mat.clearcoatRoughness)
+                                                    : max(0.011f, float(mat.clearcoatRoughness));
         //bool sameside = (dot(wo, N)*dot(wo, N2))>0.0f;
 //        if(reflectance == true)
 //        {
@@ -744,6 +757,7 @@ namespace DisneyBSDF{
 
         wm = wm.z<0.0f?-wm:wm;
         BRDFBasics::TintColors(mix(mat.basecolor, mat.sssColor, mat.subsurface), eta, mat.specularTint, mat.sheenTint, F0, Csheen, Cspec0);
+        if(mat.importedFresnel)Cspec0=vec3(mat.F0)*mat.specularColor;
         //material layer mix weight
         float dielectricWt = (1.0f - mat.metallic) * (1.0f - mat.specTrans);
         float dispecular = (mat.specular==0&&mat.metallic==0)?0.0f:1.0f;
@@ -752,8 +766,8 @@ namespace DisneyBSDF{
         float ccWt = 0.25 * mat.clearcoat;
 
         vec3 rho_specular = vec3(1.0f);
-        Cspec0 = 0.04f * mat.specular * rho_specular;
-        vec3 specular_color = mix(0.04f * mat.specular * rho_specular, mat.basecolor, mat.metallic);
+        Cspec0 = (mat.importedFresnel?vec3(mat.F0)*mat.specularColor:vec3(0.04f)) * mat.specular * rho_specular;
+        vec3 specular_color = mix((mat.importedFresnel?vec3(mat.F0)*mat.specularColor:vec3(0.04f)) * mat.specular * rho_specular, mat.basecolor, mat.metallic);
 
         //dielectricWt *= (1.0f - mat.specular>0?RgbToY(SpecularColor(wo*vec3(-1,-1,1), wo, specular_color,  mat.ior)):0.0f);
         float diffPr = dielectricWt;
@@ -783,7 +797,7 @@ namespace DisneyBSDF{
         dterm = vec3(0.0f);
         sterm = vec3(0.0f);
         tterm = vec3(0.0f);
-        if(mat.isHair>0.5f)
+        if(mat.isHair)
         {
           vec3 wo_t = normalize(vec3(0.0f,wo.y,wo.z));
           vec3 wi_t = normalize(vec3(0.0f,wi.y,wi.z));
@@ -815,13 +829,35 @@ namespace DisneyBSDF{
             //vec3 d = EvaluateDiffuse(thin? mat.basecolor : mix(mat.basecolor,mat.sssColor,mat.subsurface), mat.subsurface, mat.roughness, mat.sheen,Csheen, wo, wi, wm, tmpPdf) * dielectricWt;
             vec3 d = BRDFBasics::EvalDisneyDiffuse(mat.basecolor, mat.subsurface, mat.roughness, mat.sheen,Csheen, wo, wi, wm, tmpPdf);
             d = d * (1.0f - sssp) * dielectricWt;
+#ifdef ZENO_MESH_SNOW
+            // An open snow sheet has no exit interface for a volume walk.
+            // Approximate shallow multiple scattering with a broad, reciprocal
+            // diffuse lobe. Longer paths preferentially lose red light.
+            if(snow.scatter>0.f) {
+                const float l=1.f-fabsf(wi.z), v=1.f-fabsf(wo.z);
+                const float path=l*l+v*v;
+                const float wrap=.86f+.42f*path;
+                const vec3 tint=vec3(1.f)-vec3(.108f,.045f,.004f)*(.5f+.65f*path);
+                d=d*(vec3(1.f-snow.scatter)+tint*(snow.scatter*wrap));
+            }
+            if(snow.sparkle>0.f) {
+                // A compact cone around the crystal's mirror direction.
+                // Use the actual lighting sample and its existing visibility.
+                const float3 h=float3(wi_world+wo_world);
+                const float cosine=dot(h,snow.facet)*rsqrtf(fmaxf(dot(h,h),1.e-10f));
+                const float spot=__saturatef(1.f-130.f*(1.f-cosine));
+                const vec3 glint=vec3(snow.sparkle*spot*spot*spot*dielectricWt);
+                sterm=sterm+glint;
+                f=f+glint;
+            }
+#endif
             dterm = dterm + d;
             f = f + d;
             fPdf += tmpPdf * (1.0f - sssp) * diffPr;
           }
           if(metalPr>0.0f){
             float dielectricF = BRDFBasics::SchlickDielectic(abs(dot(wm, wo)), mat.ior);
-            vec3 C0 = 0.04f * mat.specular * rho_specular * (1.0f - mat.metallic) + mat.metallic * mat.basecolor;
+            vec3 C0 = Cspec0 * (1.0f - mat.metallic) + mat.metallic * mat.basecolor;
             vec3 F = mix(C0, vec3(1.0), BRDFBasics::SchlickWeight(HoV));
             float ax, ay;
             BRDFBasics::CalculateAnisotropicParams(mat.roughness,mat.anisotropic,ax,ay);
@@ -836,17 +872,17 @@ namespace DisneyBSDF{
           if(ccPr>0.0f){
             vec3 wm = normalize(wi + wo);
             float ax, ay;
-            BRDFBasics::CalculateAnisotropicParams(mat.clearcoatRoughness,0,ax,ay);
+            BRDFBasics::CalculateAnisotropicParams(clearcoatRoughness,0,ax,ay);
             //ior related clearCt
             float F = BRDFBasics::SchlickDielectic(abs(dot(wm, wo)), mat.clearcoatIOR);
 //            vec3 s = mix(vec3(0.04f), vec3(1.0f), F) *
-//                     BRDFBasics::EvalClearcoat(mat.clearcoatRoughness, wo, wi,
+//                     BRDFBasics::EvalClearcoat(clearcoatRoughness, wo, wi,
 //                                               wm, tmpPdf) * clearCtPr;
             vec3 s = BRDFBasics::EvalMicrofacetReflection(ax, ay, wo, wi, wm,
                                           mix(vec3(0.04), vec3(1.0f), F),
                                           tmpPdf) * ccWt;
 
-            tmpPdf *= (mat.clearcoatRoughness<=0.01 && reflectance==false)? 0.0f:1.0f;
+            tmpPdf *= (clearcoatRoughness<=0.01 && reflectance==false)? 0.0f:1.0f;
             sterm = sterm + s;
             f =  f + s;
             fPdf += tmpPdf * ccPr;
@@ -866,7 +902,7 @@ namespace DisneyBSDF{
               float F = BRDFBasics::DielectricFresnel(abs(dot(wm, wo)), entering?mat.ior:1.0f/mat.ior);
               float Fp = mix(mat.F0,1.0,F);
               vec3 s = BRDFBasics::EvalMicrofacetReflection(ax, ay, wo, wi, wm,
-                                                            mix(mix(vec3(mat.F0), mat.diffractColor, mat.diffraction), vec3(1.0f), F) * mat.specular,
+                                                            mix(mix(vec3(mat.F0)*(mat.importedFresnel?mat.specularColor:vec3(1.f)), mat.diffractColor, mat.diffraction), vec3(1.0f), F) * mat.specular,
                                             tmpPdf) * glassWt;
               tmpPdf *= (mat.roughness<=0.01 && reflectance==false)? 0.0f:Fp;
               s = s * (tmpPdf>0.0f? 1.0f:0.0f);
@@ -892,7 +928,7 @@ namespace DisneyBSDF{
                                                                  ax, ay,
                                                                  entering? mat.ior:1.0f/mat.ior,
                                                                  wo, wi, wm,
-                                                                 mix(mix(vec3(mat.F0), mat.diffractColor, mat.diffraction), vec3(1.0f), F) * mat.specular,
+                                                                 mix(mix(vec3(mat.F0)*(mat.importedFresnel?mat.specularColor:vec3(1.f)), mat.diffractColor, mat.diffraction), vec3(1.0f), F) * mat.specular,
                                                                  tmpPdf);
 
                 vec3 t = brdf * glassWt;
@@ -1023,6 +1059,7 @@ namespace DisneyBSDF{
         float F0;
 
         BRDFBasics::TintColors(mix(mat.basecolor, mat.sssColor, mat.subsurface), eta, mat.specularTint, mat.sheenTint, F0, Csheen, Cspec0);
+        if(mat.importedFresnel)Cspec0=vec3(mat.F0)*mat.specularColor;
 
         //material layer mix weight
         float dielectricWt = (1.0f - mat.metallic) * (1.0f - mat.specTrans);
@@ -1076,7 +1113,7 @@ namespace DisneyBSDF{
         tbn.m_tangent = T;
         tbn.m_binormal = B;
         prd->fromDiff = false;
-        if(mat.isHair>0.5f){
+        if(mat.isHair){
           prd->fromDiff = true;
           wi = SampleScatterDirection(prd->seed) ;
           vec3 wo_t = normalize(vec3(0.0f,woo.y,woo.z));
@@ -1269,9 +1306,13 @@ namespace DisneyBSDF{
         bool& isDiff,
         bool& isSS,
         bool& isTrans,
-        float& minSpecRough
+        float& minSpecRough,
+        float minGlassReflection,
+        float& branchWeight,
+        const SnowResponse& snow
     )
     {
+        branchWeight = 1.f;
         vec3 w_eval;
         bool reflection_fromCC = false;
         auto woo = normalize(wo);
@@ -1294,6 +1335,7 @@ namespace DisneyBSDF{
         float F0;
 
         BRDFBasics::TintColors(mix(mat.basecolor, mat.sssColor, mat.subsurface), eta, mat.specularTint, mat.sheenTint, F0, Csheen, Cspec0);
+        if(mat.importedFresnel)Cspec0=vec3(mat.F0)*mat.specularColor;
 
         //material layer mix weight
         float dielectricWt = (1.0f - mat.metallic) * (1.0f - mat.specTrans);
@@ -1303,8 +1345,8 @@ namespace DisneyBSDF{
         float ccWt = 0.25 * mat.clearcoat;
 
         vec3 rho_specular = vec3(1.0f);
-        Cspec0 = 0.04f * mat.specular * rho_specular;
-        vec3 specular_color = mix(0.04f * mat.specular * rho_specular, mat.basecolor, mat.metallic);
+        Cspec0 = (mat.importedFresnel?vec3(mat.F0)*mat.specularColor:vec3(0.04f)) * mat.specular * rho_specular;
+        vec3 specular_color = mix((mat.importedFresnel?vec3(mat.F0)*mat.specularColor:vec3(0.04f)) * mat.specular * rho_specular, mat.basecolor, mat.metallic);
 
 
         //dielectricWt *= (1.0f - mat.specular>0?RgbToY(SpecularColor(woo*vec3(-1,-1,1), woo, specular_color,  mat.ior)):0.0f);
@@ -1331,7 +1373,7 @@ namespace DisneyBSDF{
         tbn.m_tangent = T;
         tbn.m_binormal = B;
         prd->fromDiff = false;
-        if(mat.isHair>0.5f){
+        if(mat.isHair){
             prd->hair_depth += 1;
           prd->fromDiff = true;
           //wi = SampleScatterDirection(prd->seed) ;
@@ -1370,7 +1412,7 @@ namespace DisneyBSDF{
         if(r3<p0){
           prd->hit_type = DIFFUSE_HIT;
           isDiff = true;
-          if(mat.thin<0.5 && woo.z<0 && mat.subsurface>0)//inside, scattering, go out for sure
+          if(!mat.thin && woo.z<0 && mat.subsurface>0)//inside, scattering, go out for sure
           {
 //            float minr = min(min(mat.sssParam.x, mat.sssParam.y), mat.sssParam.z);
 //            float c = (log(1.0f/minr) - log(1.0/0.01))/(log(1.0f/0.0001) - log(1.0f/0.01));
@@ -1394,7 +1436,7 @@ namespace DisneyBSDF{
             mat_new.subsurface = 0;
             mat_new.basecolor = vec3(1.0f);
             reflectance = EvaluateDisney3(vec3(1.0f), mat_new, w_eval, -wo, T, B, N, N2, thin,
-                                          is_inside, pdf, pdf2, 0, rd, rs, rt, true, reflection_fromCC);
+                                          is_inside, pdf, pdf2, 0, rd, rs, rt, snow, true, reflection_fromCC);
             fPdf = pdf>1e-5f?pdf:0.0f;
             reflectance = pdf>1e-5f? (F>1?0:1) * reflectance:vec3(0.0f);
             //            reflectance = vec3(F);
@@ -1458,7 +1500,7 @@ namespace DisneyBSDF{
               MatOutput mat_new = mat;
 
               reflectance = EvaluateDisney3(vec3(1.0f), mat_new, w_eval, wo, T, B, N, N2, thin,
-                                            is_inside, pdf, pdf2, 0, rd, rs, rt, true, reflection_fromCC);
+                                            is_inside, pdf, pdf2, 0, rd, rs, rt, snow, true, reflection_fromCC);
               fPdf = pdf>1e-5f?pdf:0.0f;
               reflectance = pdf>1e-5f?reflectance:vec3(0.0f);
               return true;
@@ -1502,7 +1544,23 @@ namespace DisneyBSDF{
           float F = BRDFBasics::DielectricFresnel(abs(dot(wm, woo)), entering?mat.ior:1.0f/mat.ior);
           float Fp = mix(mat.F0,1.0,F);
 
-          if(r5<Fp)//reflection
+          // Keep the original Fresnel PDF for the paired MIS weights. Only
+          // the branch draw changes, compensated after the throughput clamp.
+          const float probability = Fp > 0.f ? fmaxf(Fp, minGlassReflection) : Fp;
+          float branch = r5;
+          if (minGlassReflection > 0.f) {
+              // Conditional on selecting glass, the remapped lobe draw is
+              // uniform. Keep its stratum through a chain of wave reflections
+              // and jitter inside that stratum with each fresh lobe draw.
+              branch = fminf((r3 - p3) / (p4 - p3), 0x1.fffffep-1f);
+              if (prd->oceanStratum)
+                  branch = fminf((prd->oceanStratum - 1 + branch) / 255.f, 0x1.fffffep-1f);
+              if (branch < probability)
+                  prd->oceanStratum = 1 + min(254, int(255.f * branch / probability));
+          }
+          if (probability > Fp)
+              branchWeight = branch < probability ? Fp / probability : (1.f - Fp) / (1.f - probability);
+          if (branch < probability) // reflection
           {
             wi = normalize(reflect(-normalize(woo),wm));
           }else //refraction
@@ -1550,7 +1608,7 @@ namespace DisneyBSDF{
         float pdf, pdf2;
         vec3 rd, rs, rt;
         reflectance = EvaluateDisney3(vec3(1.0f), mat, w_eval, wo, T, B, N, N2, thin,
-                                      is_inside, pdf, pdf2, 0, rd, rs, rt, true, reflection_fromCC);
+                                      is_inside, pdf, pdf2, 0, rd, rs, rt, snow, true, reflection_fromCC);
         fPdf = pdf>1e-5f?pdf:0.0f;
         reflectance = pdf>1e-5f?reflectance:vec3(0.0f);
         return true;
@@ -1755,14 +1813,14 @@ namespace DisneyBSDF{
         {
             bsdf.enable_specular = true;
             bsdf.specular_weight = weight * _specular_weight;
-            bsdf.ior = (2.0f / (1.0f - sqrtf(0.08f * saturate(mat.specular)))) - 1.0f;
+            bsdf.ior = mat.importedFresnel?mat.ior:(2.0f / (1.0f - sqrtf(0.08f * saturate(mat.specular)))) - 1.0f;
             float aspect = sqrtf(1.0f - mat.anisotropic * 0.9f);
             float roughness2 = mat.roughness * mat.roughness;
             bsdf.alpha_x = roughness2 / aspect;
             bsdf.alpha_y = roughness2 * aspect;
 
             vec3 rho_specular = RgbToY(mat.basecolor)>0.0f?mat.basecolor/RgbToY(mat.basecolor):vec3(0);
-            bsdf.specular_color = mix(0.08f * mat.specular * rho_specular, mat.basecolor, mat.metallic);
+            bsdf.specular_color = mix(mat.importedFresnel?vec3(mat.F0)*mat.specularColor*mat.specular:0.08f * mat.specular * rho_specular, mat.basecolor, mat.metallic);
         }
 
         bsdf.enable_clearcoat = false;

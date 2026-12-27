@@ -198,6 +198,7 @@ void CameraControl::click_id_activate_matnode(std::optional<std::tuple<std::stri
             }
 
             QList<SEARCH_RESULT> resLst = pGraphsModel->search("ShaderFinalize", SEARCH_NODECLS, SEARCH_MATCH_EXACTLY, {});
+            resLst += pGraphsModel->search("ShaderWater", SEARCH_NODECLS, SEARCH_MATCH_EXACTLY, {});
             for (auto item : resLst)
             {
                 INPUT_SOCKETS inputs = item.targetIdx.data(ROLE_INPUTS).value<INPUT_SOCKETS>();

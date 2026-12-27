@@ -835,14 +835,14 @@ struct RectShape {
         if (!SpreadClampRect(v,frame.axisX,lenX,frame.axisY,lenY,frame.normal,shadingP,spread,scale,offset) ||
             !(lenX>0 && lenY>0)) return;
         SphericalRect squad;
-        const bool small=spread <= SmallRectSpread;
-        if (!small) SphericalRectInit(squad,shadingP,v,frame.axisX,lenX,frame.axisY,lenY);
-        const bool spherical=!small && isfinite(squad.S) && squad.S>MinSphericalSampleArea;
+        const bool smallSpread=spread <= SmallRectSpread;
+        if (!smallSpread) SphericalRectInit(squad,shadingP,v,frame.axisX,lenX,frame.axisY,lenY);
+        const bool spherical=!smallSpread && isfinite(squad.S) && squad.S>MinSphericalSampleArea;
         const float2 local=spherical ? SphericalRectSample(squad,u.x,u.y) : u;
         lsr->uv=offset+local*scale;
         lsr->p=frame.geometry.point(lsr->uv);
         lsr->n=normalize(frame.normal);
-        lsr->dir=small ? v+(u.x*lenX)*frame.axisX+(u.y*lenY)*frame.axisY : lsr->p-shadingP;
+        lsr->dir=smallSpread ? v+(u.x*lenX)*frame.axisX+(u.y*lenY)*frame.axisY : lsr->p-shadingP;
         const float dist2=dot(lsr->dir,lsr->dir);
         lsr->dist=sqrtf(dist2);
         if (!(lsr->dist>0)) return;

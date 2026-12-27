@@ -1,6 +1,7 @@
 #pragma once
 
 #include <zenovis/Scene.h>
+#include <zenovis/SceneChanges.h>
 #include <zeno/utils/MapStablizer.h>
 #include <zeno/utils/PolymorphicMap.h>
 #include <zeno/utils/disable_copy.h>
@@ -18,6 +19,9 @@ struct ObjectsManager : zeno::disable_copy {
     std::unordered_map<std::string, std::shared_ptr<zeno::IObject>> cached_mesh;
     std::map<std::string, std::shared_ptr<zeno::IObject>> lightObjects;
     bool needUpdateLight = true;
+    SceneChanges changes;
+    std::map<std::string,SceneChanges::Kind> resourceKinds;
+    std::map<std::string,std::string> shaderObjectKeys;
 
     template <class T = void>
     auto pairs() const {
@@ -32,7 +36,7 @@ struct ObjectsManager : zeno::disable_copy {
     ObjectsManager();
     ~ObjectsManager();
     void clear_objects();
-    bool load_objects(std::map<std::string, std::shared_ptr<zeno::IObject>> const &objs, std::string& runtype);
+    bool load_objects(std::map<std::string, std::shared_ptr<zeno::IObject>> const &objs, std::string& runtype, bool packMatrices=false);
 
     std::optional<zeno::IObject*> get(std::string nid);
 };

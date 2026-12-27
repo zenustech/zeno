@@ -18,17 +18,8 @@ vec3 ImportanceSampleEnv(float* env_cdf, int* env_start, int nx, int ny, float p
         pdf = 1.0f;
         return vec3(0);
     }
-    int start = 0; int end = nx*ny-1;
-    while(start<end-1)
-    {
-        int mid = (start + end)/2;
-        if(__ldg(env_cdf+mid) < p)
-            start = mid;
-        else
-            end = mid;
-    }
+    const int start = LightSelection::environmentTexel(env_cdf, env_start, nx*ny, p);
     pdf = 1.0f;
-    start = __ldg(env_start+start);
     int i = start%nx;
     int j = start/nx;
 
@@ -460,10 +451,51 @@ namespace detail {
     };
 }
 
+#ifdef ZENO_SURFACE_SUN
+// Aim the receiver leg using the mean interface. Resolve its end against the
+// displaced triangles, so a boat above water and a fish below it cast shadows
+// along different directions. Ordinary shadow programs still own cutouts.
+static __forceinline__ __device__ float bendWaterSun(ShadowPRD& shadow,float3& light) {
+    using namespace zeno_water_device;
+    const auto world=shadow.origin+params.cam.eye;
+    auto remaining=params.water.sunMask;
+    float nearest=FLT_MAX;
+    float3 underwater{};
+    float weight=1.f;
+    while(remaining) {
+        const unsigned slot=__ffsll(remaining)-1;
+        remaining&=remaining-1;
+        const auto& s=params.water.objects[slot].interfaceSun;
+        if(dot(s.sun,light)<s.cosAngle)continue;
+        const auto n=make_float3(s.plane.x,s.plane.y,s.plane.z);
+        const float ci=dot(n,light),depth=-dot(n,world)-s.plane.w;
+        if(!(ci>.02f && depth>.001f && depth<s.maxDepth))continue;
+        const float ct=sqrtf(fmaxf(0.f,1.f-s.eta*s.eta*(1.f-ci*ci)));
+        const float distance=depth/ct;
+        if(distance>=nearest)continue;
+        const float3 ray=s.eta*light+(ct-s.eta*ci)*n;
+        const float4 q=make_float4(world+distance*ray,1.f);
+        const float x=dot(s.x,q),z=dot(s.z,q);
+        if((s.ellipse?x*x+z*z:fmaxf(fabsf(x),fabsf(z)))>1.f)continue;
+        nearest=distance;
+        underwater=ray;
+        // The cached gain measures horizontal flux. Let the actual receiver
+        // BSDF supply its own cosine with the underwater direction.
+        weight=ci/ct;
+    }
+    if(nearest==FLT_MAX)return 1.f;
+    shadow.airDirection=light;
+    shadow.waterLeg=true;
+    light=underwater;
+    return weight;
+}
+#endif
+
 template<bool _MIS_, bool CHEAP_BXDF=false, typename TypeEvalBxDF, typename TypeAux = void, typename TypeMnee = void>
 static __forceinline__ __device__
 void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir, 
-                    TypeEvalBxDF& evalBxDF, TypeAux* taskAux=nullptr, TypeMnee* taskMnee=nullptr) {
+                    TypeEvalBxDF& evalBxDF, TypeAux* taskAux=nullptr, const float3* oppositeOrigin=nullptr,
+                    TypeMnee* taskMnee=nullptr) {
 
     const float3 wo = normalize(-ray_dir);
 
@@ -476,6 +508,9 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
 
     if (selection.group == LightSelection::Group::Local) {
 
+#if defined(ZENO_NO_LOCAL_LIGHTS)
+        return;
+#else
         if (params.num_lights == 0u || params.lightTreeSampler == 0u) return;
 
         auto lightTree = reinterpret_cast<pbrt::LightTreeSampler*>(params.lightTreeSampler);
@@ -776,6 +811,8 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
         }
 
         lsr.p -= params.cam.eye;
+        if (oppositeOrigin && dot(lsr.dir, shadowPRD.ShadowNormal) < 0.f)
+            shadowPRD.origin = *oppositeOrigin;
         lsr.dist = length(lsr.p - shadowPRD.origin);
 
         if (!cihouMaxDistanceContinue(lsr, light)) { return; }
@@ -842,6 +879,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
                 prd->radiance += radianceNoShadow * light_attenuation; // with shadow
         } 
     
+#endif
     }
     else{
         auto dlights = reinterpret_cast<const DistantLightList*>(params.dlights_ptr);
@@ -865,6 +903,10 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             if (dlight.intensity <= 0) return;
 
             lsr.dir = BRDFBasics::halfPlaneSample(prd->seed, dlight_dir, dlight.angle/180.0f);
+            // halfPlaneSample uses GGX with alpha = (angle/180)^2. Match
+            // its median tangent to a uniform disk, in radians for small suns.
+            const float extent=dlight.angle/180.f;
+            shadowPRD.sunRadius=1.41421356f*extent*extent;
             lsr.PDF = pick.pmf;
             lsr.intensity = dlight.intensity;
             lcolor = dlight.color;
@@ -886,6 +928,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
                 //color = (vec3)texture2D(params.sky_texture, vec2(suv.x, suv.y));
         } 
         else { // SKY
+            shadowPRD.sunRadius=params.skySunRadius;
             float2 skyuv = {};
             float envpdf = 1.0f;
             if(prd->samplerPixel!=0xffffffffu) {
@@ -929,10 +972,25 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
 
         shadowPRD.attanuation = vec3(1.0);
         shadowPRD.maxDistance = FLT_MAX;
-        traceOcclusion(params.handle, shadowPRD.origin, lsr.dir,
-                        0, FLT_MAX,
-                        &shadowPRD, ~LightMatMask & EverythingMask);
-            
+#ifndef ZENO_WATER_ONLY
+        // A wave shadowing another wave is not an underwater receiver.
+        shadowPRD.sunCandidate = selection.group == LightSelection::Group::Distant ||
+                                 selection.group == LightSelection::Group::Environment;
+#endif
+        if (oppositeOrigin && dot(lsr.dir, shadowPRD.ShadowNormal) < 0.f)
+            shadowPRD.origin = *oppositeOrigin;
+#ifdef ZENO_SURFACE_SUN
+        float gain=1.f;
+        if(shadowPRD.sunCandidate && params.water.sunMask && shadowPRD.fog_tmax<=0.f)
+            gain=bendWaterSun(shadowPRD,lsr.dir);
+        traceOcclusion<true>(params.handle,shadowPRD.origin,lsr.dir,0,FLT_MAX,
+                             &shadowPRD,~LightMatMask & EverythingMask);
+        if(shadowPRD.waterLeg)shadowPRD.attanuation*=gain;
+        else if(gain!=1.f)lsr.dir=shadowPRD.airDirection;
+#else
+        traceOcclusion(params.handle,shadowPRD.origin,lsr.dir,0,FLT_MAX,
+                       &shadowPRD,~LightMatMask & EverythingMask);
+#endif
         if (lengthSquared(shadowPRD.attanuation)==0) return;
 
         if constexpr (!CHEAP_BXDF) {

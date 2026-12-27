@@ -914,6 +914,7 @@ QString SubGraphModel::mtlid()
         QVector<SubGraphModel*> vec;
         vec << this;
         QList<SEARCH_RESULT> resLst = m_pGraphsModel->search("ShaderFinalize", SEARCH_NODECLS, SEARCH_MATCH_EXACTLY, vec);
+        resLst += m_pGraphsModel->search("ShaderWater", SEARCH_NODECLS, SEARCH_MATCH_EXACTLY, vec);
         if (resLst.size() == 1)
         {
             SEARCH_RESULT result = resLst.first();

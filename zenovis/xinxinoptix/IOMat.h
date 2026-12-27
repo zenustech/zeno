@@ -6,62 +6,76 @@
 #include <optix_device.h>
 #include <zeno/types/AlternativeAttribute.h>
 
+// Keep the callable return value compact without changing arithmetic in the BSDF.
+// CUDA half and half3 operators would also evaluate expressions at half precision.
 struct MatOutput {
-    vec3 basecolor;
+    struct Scalar {
+        __half value;
+        __forceinline__ __device__ Scalar& operator=(float v) {
+            value = __float2half_rn(v);
+            return *this;
+        }
+        __forceinline__ __device__ operator float() const { return __half2float(value); }
+    };
+
+    struct Color {
+        Scalar x, y, z;
+        __forceinline__ __device__ Color& operator=(vec3 v) {
+            x = v.x;
+            y = v.y;
+            z = v.z;
+            return *this;
+        }
+        __forceinline__ __device__ operator vec3() const { return vec3(x, y, z); }
+    };
+
+    // Keep path selection, distance, normal and HDR emission in full precision.
     float roughness;
     float opacity;
-    float thin;
-    float flatness;
-    float doubleSide;
-    float anisotropic;
-    float anisoRotation;
     float ior;
-    vec3 reflectance;
-
-    float metallic;
-    vec3 metalColor;
-
-    float specular;
-    float specularTint;
-    float sheen;
-    float sheenTint;
-
-    float clearcoat;
-    vec3 clearcoatColor;
-    float clearcoatRoughness;
     float clearcoatIOR;
-
     float specTrans;
-    float F0;
-    vec3 transColor;
-    vec3 transTint;
     float transTintDepth;
-    float transDistance;
-    vec3 transScatterColor;
-
-    float diffraction;
-    vec3  diffractColor;
-
-    float subsurface;
-    vec3  sssColor;
-    vec3  sssParam;
-    bool sssFxiedRadius;
+    vec3 sssParam;
     float scatterDistance;
-    float scatterStep;
-    float smoothness;
-    float displacement;
-    float shadowReceiver;
     float shadowTerminatorOffset;
-    float emissionOnly;
-    float isHair;
-    float hair_rough2;
-    float m0_rough;
-    float hairAmp;
-    vec3  mask_value;
-
     vec3 nrm;
     vec3 emission;
-};
+
+    Color basecolor;
+    Scalar anisotropic;
+    Scalar anisoRotation;
+    Scalar metallic;
+    Scalar specular;
+    Scalar specularTint;
+    Scalar sheen;
+    Scalar sheenTint;
+    Scalar clearcoat;
+    Scalar clearcoatRoughness;
+    Scalar F0;
+    Color transColor;
+    Color transTint;
+    Scalar diffraction;
+    Color diffractColor;
+    Scalar subsurface;
+    Color sssColor;
+    Scalar smoothness;
+    Scalar hair_rough2;
+    Scalar m0_rough;
+    // Imported glTF has a colored dielectric F0 independent of the base color.
+    Color specularColor{{1.f}, {1.f}, {1.f}};
+
+    bool sssFxiedRadius : 1;
+    bool importedFresnel : 1;
+    bool flatness : 1;
+    bool shadowReceiver : 1;
+    bool emissionOnly : 1;
+    bool isHair : 1;
+    bool scatterStep : 1;
+    bool doubleSide : 1;
+    bool thin : 1;
+    };
+static_assert(sizeof(MatOutput) == 136, "Material callable return layout");
 
 __forceinline__ float3 transformPoint(float3 p, const float4* matrix) {
     const auto& m0 = *(matrix+0);
@@ -86,6 +100,7 @@ __forceinline__ float3 transformNormal(float3 n, const float4* matrix) {
 
 struct MatInput {
     OptixPrimitiveType ptype;
+    float waterFoam=0.f;
     uint64_t gas;
     uint32_t sbtIdx;
     
@@ -107,6 +122,9 @@ struct MatInput {
     float2 barys2;
     float3* vertices;
     uint3 vertex_idx;
+    float waterBubbles=0.f;
+    // Optional corner UVs for procedural triangles without mesh GAS metadata.
+    const float2* triangleUVs=nullptr;
 
     float4 objectToWorld[3];
     float4 worldToObject[3];
@@ -118,6 +136,7 @@ struct MatInput {
     float rayLength;
     bool isBackFace  : 1;
     bool isShadowRay : 1;
+    bool proceduralTriangle : 1;
     
     vec3 reflectance;
 
@@ -141,6 +160,7 @@ struct TriangleInput : MatInput {
     }
 
     inline vec3 interpNorm(float smooth=1.0f) const {
+        if(proceduralTriangle)return smooth==0.f?vec3(wldNorm):N;
         let gas_ptr = getGasPointer();
         let nrm_ptr = reinterpret_cast<const ushort3*>(*(gas_ptr-4) );
         if (nrm_ptr == nullptr) { return wldNorm; }
@@ -166,6 +186,7 @@ struct TriangleInput : MatInput {
     }
 
     inline vec3 interpTang() const {
+        if(proceduralTriangle)return T;
         let gas_ptr = getGasPointer();
         let tan_ptr = reinterpret_cast<const ushort3*>(*(gas_ptr-5) );
         if (tan_ptr == nullptr) { return {}; }
@@ -181,6 +202,7 @@ struct TriangleInput : MatInput {
     }
 
     inline const float2* uvPtr() const {
+        if(proceduralTriangle)return triangleUVs;
         let gas_ptr = getGasPointer();
         let uv_ptr  = reinterpret_cast<const float2*>( *(gas_ptr-2) );
         return uv_ptr;
@@ -188,7 +210,7 @@ struct TriangleInput : MatInput {
     
     template<class T, zeno::MeshAttributeScalar Scalar=zeno::MeshAttributeScalar::Float32>
     inline bool attributeValues(zeno::MeshAttributeSemantic semantic, unsigned alter,T &v0,T &v1,T &v2) const {
-        if(!alter || alter>zeno::MeshAttributeAlterCount) return false;
+        if(proceduralTriangle || !alter || alter>zeno::MeshAttributeAlterCount) return false;
         const auto gas_ptr=getGasPointer();
         const auto semanticIndex=unsigned(semantic);
         if(semanticIndex>=unsigned(zeno::MeshAttributeSemantic::Count)) return false;
@@ -219,8 +241,7 @@ struct TriangleInput : MatInput {
             const auto tmp = interp(barys2, a, b, c); return {tmp.x, tmp.y, 0};
         }
 
-        let gas_ptr = getGasPointer();
-        let uv_ptr  = reinterpret_cast<const float2*>( *(gas_ptr-2) );
+        const auto uv_ptr=uvPtr();
         if (uv_ptr == nullptr) { return {}; }
 
         const auto& uv0 = uv_ptr[ vertex_idx.x ];
@@ -256,6 +277,7 @@ struct TriangleInput : MatInput {
             if(!attributeValues(zeno::MeshAttributeSemantic::Color, alter, a, b, c)) return {};
             return interp(barys2, a, b, c);
         }
+        if(proceduralTriangle)return {};
         let gas_ptr = getGasPointer();
         let clr_ptr = reinterpret_cast<const ushort3*>(*(gas_ptr-3) );
         if (clr_ptr == nullptr) { return {}; }

@@ -867,9 +867,7 @@ void ZenoMainWindow::onRunTriggered(runType runtype)
         launchParam.endFrame = endFrame;
         launchParam.runtype = runtype;
         launchParam.always = false;
-        QString path = pModel->filePath();
-        path = path.left(path.lastIndexOf("/"));
-        launchParam.zsgPath = path;
+        launchParam.zsgPath = zsgDirectoryFromFilePath(pModel->filePath());
         auto main = zenoApp->getMainWindow();
         ZASSERT_EXIT(main);
         launchParam.projectFps = main->timelineInfo().timelinefps;

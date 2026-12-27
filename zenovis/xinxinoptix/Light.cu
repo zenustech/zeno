@@ -214,7 +214,9 @@ extern "C" __global__ void __closesthit__radiance()
         lsr.intensity *= light_spread_attenuation(lsr, light);
     }
 
-    if (!cihouMaxDistanceContinue(lsr, light)) { return; }
+    // Range limits illumination. A primary ray sees the emitter at its
+    // visible intensity even when the camera is outside that range.
+    if (prd->depth > 0 && !cihouMaxDistanceContinue(lsr, light)) { return; }
     const auto rgba = cihouLightEmission(lsr, light, prd->depth);
     if (rgba.w<=0.0f || (rgba.w<1.0f && prd->rndf()>=rgba.w)) {
         prd->alphaHit = true;

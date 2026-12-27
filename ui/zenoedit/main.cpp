@@ -30,6 +30,18 @@ PyMODINIT_FUNC PyInit_spam(void);
 
 int main(int argc, char *argv[]) 
 {
+#ifdef ZENO_CAMERA_RECORDING_UI_TEST
+    const bool cameraRecordingUiTest = qEnvironmentVariableIsSet("ZENO_TEST_CAMERA_RECORDING_GRAPH");
+    if (cameraRecordingUiTest) {
+        const auto root = qEnvironmentVariable("ZENO_CAMERA_CAPTURE_ROOT");
+        if (root.isEmpty()) return 2;
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, root + "/settings");
+        QSettings::setPath(QSettings::IniFormat, QSettings::SystemScope, root + "/settings-system");
+    }
+#else
+    constexpr bool cameraRecordingUiTest = false;
+#endif
     ZenoApplication a(argc, argv);
 
     qRegisterMetaType<std::vector<std::shared_ptr<zeno::IObject>>>();
@@ -86,7 +98,7 @@ int main(int argc, char *argv[])
         return runner_main(a);
     }
 
-    startUp(true);
+    startUp(!cameraRecordingUiTest);
 
     if (argc >= 3 && !strcmp(argv[1], "-optix")) {
         //MessageBox(0, "runner", "runner", MB_OK);
@@ -141,6 +153,12 @@ int main(int argc, char *argv[])
     }
 
     ZenoMainWindow mainWindow;
+#ifdef ZENO_CAMERA_RECORDING_UI_TEST
+    if (cameraRecordingUiTest) {
+        extern int runCameraRecordingUiTest(ZenoMainWindow&);
+        return runCameraRecordingUiTest(mainWindow);
+    }
+#endif
     zeno::getSession().eventCallbacks->triggerEvent("editorConstructed");
     mainWindow.showMaximized();
     if (argc >= 2) {

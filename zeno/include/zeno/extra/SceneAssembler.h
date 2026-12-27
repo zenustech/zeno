@@ -208,7 +208,7 @@ struct SceneObject : IObjectClone<SceneObject> {
         return new_scene_obj;
     }
 
-    std::string to_json() {
+    std::string to_json(PrimitiveObject* payload = nullptr) {
         Json json;
         json["root_name"] = root_name;
         json["type"] = type;
@@ -234,6 +234,34 @@ struct SceneObject : IObjectClone<SceneObject> {
         {
             Json mat_json;
             for (auto const &[path, mats]: node_to_matrix) {
+                // Intermediate particle lists can carry the affine columns in
+                // the SceneTree primitive. Keep one index per transform so
+                // SetNodeXform can still replace any slot with a JSON matrix.
+                // to_structure() always exports the full ordinary scene JSON.
+                bool pack = false;
+                if (payload && mats.size() >= 64 && path.size() > 2) {
+                    const auto node = scene_tree.find(path.substr(0, path.size()-2));
+                    if (node != scene_tree.end() && node->second.matrix == path && node->second.meshes.size() == 1) {
+                        const auto prim = prim_list.find(node->second.meshes.front());
+                        pack = prim != prim_list.end() && prim->second &&
+                               prim->second->userData().get2<int>("packedInstanceTransforms",0);
+                    }
+                }
+                if (pack) {
+                    auto& vertices = payload->verts;
+                    const auto base = vertices.size();
+                    vertices.resize(base + 4 * mats.size());
+                    auto& indices = mat_json[path] = Json::array();
+                    for (size_t m = 0; m < mats.size(); ++m) {
+                        const auto offset = base + 4*m;
+                        indices.push_back(offset);
+                        for (int i = 0; i < 4; ++i) {
+                            const auto& v = mats[m][i];
+                            vertices[offset+i] = vec3f(v[0], v[1], v[2]);
+                        }
+                    }
+                    continue;
+                }
                 for (auto const& mat: mats) {
                     Json matrix = Json::array();
                     for (auto i = 0; i < 4; i++) {
@@ -262,7 +290,7 @@ struct SceneObject : IObjectClone<SceneObject> {
         Json json = Json::parse(json_str);
         from_json(json);
     }
-    void from_json(Json const &json) {
+    void from_json(Json const &json, const PrimitiveObject* payload = nullptr) {
         root_name = json["root_name"];
         type = json["type"];
         matrixMode = json["matrixMode"];
@@ -272,8 +300,19 @@ struct SceneObject : IObjectClone<SceneObject> {
             for (auto &[path, mats_json]: mat_json.items()) {
                 auto count = mats_json.size();
                 for (auto idx = 0; idx < count; idx++) {
-                    auto mat_json = mats_json[idx];
+                    const auto& mat_json = mats_json[idx];
                     auto matrix = glm::mat4(1);
+                    if (mat_json.is_number_unsigned()) {
+                        const auto offset = mat_json.get<size_t>();
+                        if (!payload || offset % 4 || offset > payload->verts.size() || payload->verts.size()-offset < 4)
+                            throw std::runtime_error("Invalid SceneTree transform offset");
+                        for (int i=0; i<4; ++i) {
+                            const auto& v = payload->verts[offset+i];
+                            matrix[i] = {v[0],v[1],v[2],float(i==3)};
+                        }
+                        node_to_matrix[path].push_back(matrix);
+                        continue;
+                    }
                     for (auto i = 0; i < 4; i++) {
                         for (auto j = 0; j < 3; j++) {
                             int index = i * 3 + j;
@@ -343,6 +382,7 @@ struct SceneObject : IObjectClone<SceneObject> {
         }
 
         prim->userData().set2("ResourceType", "Matrixes");
+        prim->userData().set2("objRunType", "matrix");
         if (use_static) {
             prim->userData().set2("stamp-change", "UnChanged");
         } else {
@@ -388,24 +428,22 @@ struct SceneObject : IObjectClone<SceneObject> {
             auto scene_descriptor = std::make_shared<PrimitiveObject>();
             auto &ud = scene_descriptor->userData();
             ud.set2("ResourceType", std::string("SceneDescriptor"));
+            if (use_static) {
+                ud.set2("stamp-change", std::string("UnChanged"));
+            }
             Json json;
             json["type"] = use_static ? "static" : "dynamic";
             Json BasicRenderInstances = Json();
             for (const auto &[path, prim]: prim_list) {
                 BasicRenderInstances[path]["Geom"] = path;
-                BasicRenderInstances[path]["Material"] = "Default";
-
-                const bool vbox = prim->userData().get2<bool>("vbox", false);
-                if (vbox) {
-                    auto mtlid = prim->userData().get2<std::string>("mtlid", "");
-                    BasicRenderInstances[path]["Material"] = mtlid;
-                }
-                const bool is_curve = prim->userData().has("curve")||prim->userData().has("cyhair");
-                if(is_curve )
-                {
-                    auto mtlid = prim->userData().get2<std::string>("mtlid", "");
-                    BasicRenderInstances[path]["Material"] = mtlid;
-                }
+                const auto& data = prim->userData();
+                const bool usesInstanceMaterial = data.get2<bool>("vbox", false) ||
+                    data.has("curve") || data.has("cyhair");
+                // Native spheres share a unit GAS and have no per-triangle
+                // material slots. Carry the binding on the instance.
+                BasicRenderInstances[path]["Material"] = usesInstanceMaterial || data.has("sphere_center")
+                    ? data.get2<std::string>("mtlid", usesInstanceMaterial ? "" : "Default")
+                    : "Default";
             }
             json["BasicRenderInstances"] = BasicRenderInstances;
 
@@ -449,6 +487,9 @@ struct SceneObject : IObjectClone<SceneObject> {
                 for (const auto & child: scene_tree[entry].children) {
                     RenderGroups[entry][child].clear();
                 }
+                for (const auto & mesh: scene_tree[entry].meshes) {
+                    RenderGroups[entry][mesh].clear();
+                }
             }
             if (use_static) {
                 json["StaticRenderGroups"] = RenderGroups;
@@ -465,6 +506,9 @@ struct SceneObject : IObjectClone<SceneObject> {
             st->userData().set2("json", to_json());
             st->userData().set2("ResourceType", std::string("SceneTree"));
             st->userData().set2("SceneTreeType", this->type);
+            if (use_static) {
+                st->userData().set2("stamp-change", std::string("UnChanged"));
+            }
             scene->arr.push_back(st);
         }
         return scene;
@@ -543,8 +587,11 @@ struct SceneObject : IObjectClone<SceneObject> {
         }
 
         auto st = std::make_shared<PrimitiveObject>();
-        st->userData().set2("json", to_json());
+        st->userData().set2("json", to_json(st.get()));
         st->userData().set2("ResourceType", std::string("SceneTree"));
+        if (type == "static") {
+            st->userData().set2("stamp-change", std::string("UnChanged"));
+        }
         scene->arr.push_back(st);
         return scene;
     }
@@ -556,10 +603,15 @@ static std::shared_ptr <SceneObject> get_scene_tree_from_list2(std::shared_ptr <
         auto &ud = list_obj->arr[i]->userData();
         auto resource_type = ud.get2("ResourceType", std::string("None"));
         if (resource_type == "SceneTree") {
-            scene_tree->from_json(ud.get2<std::string>("json"));
+            scene_tree->from_json(Json::parse(ud.get2<std::string>("json")),
+                                  dynamic_cast<const PrimitiveObject*>(list_obj->arr[i].get()));
         }
-        else if (resource_type == "Mesh") {
+        else if (resource_type == "Mesh" || resource_type == "WaterSurface" || resource_type == "Precipitation" || resource_type == "ClusterAsset" ||
+                 resource_type == "MegaGeometrySurface") {
             auto prim = std::static_pointer_cast<PrimitiveObject>(list_obj->arr[i]);
+            // Prefixing a scene must not rename the source descriptor retained
+            // by an ONCE node or by a different scene placement.
+            if(resource_type!="Mesh")prim=std::make_shared<PrimitiveObject>(*prim);
             auto object_name = ud.get2<std::string>("ObjectName");
             scene_tree->prim_list[object_name] = prim;
         }
