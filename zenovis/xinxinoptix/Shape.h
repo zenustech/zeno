@@ -601,6 +601,8 @@ struct PointShape {
 
         auto vector = p - shadingP;
         auto dist2 = dot(vector, vector);
+        // The radius bounds intensity, but a coincident point has no direction.
+        if (!(dist2 > 0.0f) || !isfinite(dist2)) { lsr->PDF = 0.0f; return; }
         auto dist = sqrtf(dist2);
 
         lsr->dist = dist;
@@ -870,6 +872,7 @@ struct ConeShape {
     inline void sample(LightSampleRecord* lsr, const float2& uu, const float3& shadingP) {
         auto vector = p - shadingP;
         auto dist2 = dot(vector, vector);
+        if (!(dist2 > 0.0f) || !isfinite(dist2)) { lsr->PDF = 0.0f; return; }
         auto dist = sqrtf(dist2);
 
         lsr->dir = vector / dist;

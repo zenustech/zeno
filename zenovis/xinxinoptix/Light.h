@@ -160,7 +160,7 @@ static __inline__ __device__ void sampleSphereIES(LightSampleRecord& lsr, const 
     float3 vector = center - shadingP;
     float dist2 = dot(vector, vector);
 
-    if (dist2 < radius * radius) {
+    if (!(dist2 > radius * radius) || !isfinite(dist2)) {
         lsr.PDF = 0.0f;
         return; 
     }
@@ -649,7 +649,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
             light.cone.sample(&lsr, {0,0}, shadingP);
             lsr.isDelta = true;
             
-            if (lsr.intensity <= 0) { return; }
+            if (lsr.PDF <= 0.0f || lsr.intensity <= 0) { return; }
 
             auto n_len = dot(-lsr.dir, light.N);
             auto t_len = dot(-lsr.dir, light.T);
@@ -665,6 +665,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
         else if (light.type == zeno::LightType::Projector) {
 
             light.point.SampleAsLight(&lsr, {}, shadingP);
+            if (lsr.PDF <= 0.0f) return;
             lsr.isDelta = true;
 
             auto n_len = dot(-lsr.dir, light.N);
@@ -691,6 +692,7 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
         }
         else if(light.shape == zeno::LightShape::Point) {
             light.point.SampleAsLight(&lsr, {}, shadingP);
+            if (lsr.PDF <= 0.0f) return;
         }
         else if (light.type == zeno::LightType::Direction) {
 
@@ -747,7 +749,8 @@ void DirectLighting(ShadowPRD& shadowPRD, float3 shadingP, const float3& ray_dir
                     break;
                 }   
                 case zeno::LightShape::Sphere: {
-                    light.sphere.SampleAsLight(&lsr, uu, shadingP, light.spreadMajor); 
+                    light.sphere.SampleAsLight(&lsr, uu, shadingP, light.spreadMajor);
+                    if (lsr.PDF <= 0.0f) return;
                     cihouSphereLightUV(lsr, light);
                     break; 
                 }   

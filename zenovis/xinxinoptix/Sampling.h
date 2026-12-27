@@ -39,16 +39,16 @@ using ushort = unsigned short;
 #endif
 
 struct LightSampleRecord {
-    float3 p;
-    float PDF;
+    float3 p{};
+    float PDF = 0.0f;
 
-    float3 n;
-    float NoL;
+    float3 n{};
+    float NoL = 0.0f;
 
-    float3 dir;
-    float dist;
+    float3 dir{};
+    float dist = 0.0f;
 
-    float2 uv;
+    float2 uv{0.5f, 0.5f}; // Texture center for emitters without a UV mapping.
 
     float intensity = 1.0f;
     bool isDelta = false;
