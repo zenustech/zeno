@@ -1579,10 +1579,19 @@ struct GraphicsManager {
         return result;
     }
 
-    template<class Required> bool has_dirty_material(const Required& required) const {
-        for (const auto& [name, key] : materialWinners) {
-            if (!required.count(name)) continue;
-            const auto graphic = graphics.m_curr.find(key);
+    template<class Required, class Cache>
+    bool has_dirty_material(const Required& required, const Cache& cache) const {
+        for (const auto& [name, marks] : required) {
+            const auto winner = materialWinners.find(name);
+            if (winner == materialWinners.end()) {
+                // A mesh can keep its binding after the last material node is removed.
+                for (const auto mark : marks) {
+                    const auto shader = cache.find(std::make_tuple(name, mark));
+                    if (shader != cache.end() && shader->second && shader->second->fromMaterial) return true;
+                }
+                continue;
+            }
+            const auto graphic = graphics.m_curr.find(winner->second);
             if (graphic != graphics.m_curr.end() && std::get<DetMaterial>(graphic->second->det).dirty) return true;
         }
         return false;
@@ -2621,8 +2630,8 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
         if (contentChanged && !matNeedUpdate) {
             OptixScene::GeometryShaderSet geometryShaders;
             const auto shaderNames = defaultScene.prepareShaderSet(&geometryShaders);
-            matNeedUpdate = graphicsMan->has_dirty_material(required_shader_names) ||
-                shaderNames != required_shader_names || geometryShaders != required_geometry_shaders;
+            matNeedUpdate = shaderNames != required_shader_names || geometryShaders != required_geometry_shaders ||
+                graphicsMan->has_dirty_material(required_shader_names, cached_shaders);
         }
         if (scene->drawOptions->updateMatlOnly)
         {
@@ -2900,7 +2909,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                         
                         if (is_default) {
                             auto shader_ref = cached_shaders[shader_key];
-                            if (shader_ref==nullptr) {
+                            if (!shader_ref || shader_ref->fromMaterial) {
                                 cached_shaders[shader_key] = make_default_shader(mark);
                                 ShaderDirty = true;
                             }
@@ -2943,9 +2952,8 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                 }
 
                 // A point light has no GAS, but it can become a rect or sphere
-                // during RunLightCamera. Reserve both hit groups, their SBT
-                // slots, and the sphere builtin IS as soon as any finite light
-                // exists, so later shape changes do not relink the pipeline.
+                // during RunLightCamera. Reserve both light hit groups and
+                // their SBT slots so later shape changes need no relink.
                 if (!xinxinoptix::get_lightdats().empty()) {
                     requireTriangLight = true;
                     requireSphereLight = true;
@@ -3026,6 +3034,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                         shaderP.parameters = mtldet->parameters;
 
                         shaderP.matid = mtldet->mtlidkey;
+                        shaderP.fromMaterial = true;
                         shaderP.texs.reserve(mtldet->tex2Ds.size());
 
                         for (auto tex : mtldet->tex2Ds)
@@ -3221,7 +3230,7 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
                     usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
                 if (requireSphereObj)
                     usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_SPHERE;
-                if (requireVolumeObj || requireSphereLight)
+                if (requireVolumeObj)
                     usesPrimitiveTypeFlags |= OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
                 if (usesCurveTypeFlags)
                     usesPrimitiveTypeFlags |= usesCurveTypeFlags;

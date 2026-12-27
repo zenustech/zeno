@@ -324,8 +324,10 @@ inline bool configPipeline(OptixPrimitiveTypeFlags usesPrimitiveTypeFlags, bool 
     pipeline_compile_options.pipelineLaunchParamsVariableName = "params";
 
     pipeline_compile_options.exceptionFlags = OPTIX_EXCEPTION_FLAG_STACK_OVERFLOW | OPTIX_EXCEPTION_FLAG_TRACE_DEPTH | OPTIX_EXCEPTION_FLAG_USER;
-    //pipeline_compile_options.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM | usesPrimitiveTypeFlags;
-    pipeline_compile_options.usesPrimitiveTypeFlags = usesPrimitiveTypeFlags;
+    // Sphere lights use a custom intersection program. Allow it up front so
+    // adding the first light does not invalidate every scene module. Keep
+    // CachedPrimitiveTypeFlags specific to geometry for volume specialization.
+    pipeline_compile_options.usesPrimitiveTypeFlags = usesPrimitiveTypeFlags | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM;
     pipeline_compile_options.allowOpacityMicromaps = true;
     pipeline_compile_options.allowClusteredGeometry = clusteredGeometry;
 
@@ -760,7 +762,7 @@ inline bool createModule(
 
     std::string flat_macros = "";
     if (module_kind == CompileModuleKind::Raygen &&
-        !(pipeline_compile_options.usesPrimitiveTypeFlags & OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM)) {
+        !(CachedPrimitiveTypeFlags & OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM)) {
         const char* option = "--define-macro=ZENO_NO_VOLUME_PRIMITIVES=1";
         compilerOptions.push_back(option);
         flat_macros += std::string(option) + "\n";

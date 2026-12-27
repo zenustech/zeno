@@ -1042,8 +1042,9 @@ extern "C" __global__ void __closesthit__radiance()
     // sphere center (q.x, q.y, q.z), sphere radius q.w
     optixGetSphereData(&q);
     float3& sphere_center = *(float3*)&q;
-    const float3 localOrigin = optixGetObjectRayOrigin() - sphere_center;
-    const float3 localDirection = optixGetObjectRayDirection();
+    // Closest hit only exposes the world ray. Preserve its t under nonuniform scale.
+    const float3 localOrigin = optixTransformPointFromWorldToObjectSpace(ray_orig) - sphere_center;
+    const float3 localDirection = optixTransformVectorFromWorldToObjectSpace(ray_dir);
     float3 localPos = make_float3(__fmaf_rn(attrs.rayLength, localDirection.x, localOrigin.x),
                                  __fmaf_rn(attrs.rayLength, localDirection.y, localOrigin.y),
                                  __fmaf_rn(attrs.rayLength, localDirection.z, localOrigin.z));

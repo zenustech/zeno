@@ -2167,19 +2167,17 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         if (!best || (program.layout == best->layout && !program.reduced.empty())) best = &program;
     }
 
-    // Warm the fallback and unrestricted BSDF for future edits without
-    // delaying the first frame. Mixed scenes may need all variants at once.
+    // A new light can introduce surface variants even on an incremental
+    // update. Only wait for variants used by the current material bindings.
     std::set<ShaderCoreKey> required;
-    if (refresh) {
-        for (size_t i = 0; i < shaders.size(); ++i) {
-            auto key = shaderCoreKey(bases[i]);
-            const auto& program = programs[i];
-            if (!program.layout.empty() && selected.at(key.first)->layout == program.layout) {
-                key.second |= program.reduced.empty() ? OptixUtil::ShaderFeatureMaterialChannels
-                                                      : OptixUtil::ShaderFeatureReducedBsdf;
-            }
-            required.insert(std::move(key));
+    for (size_t i = 0; i < shaders.size(); ++i) {
+        auto key = shaderCoreKey(bases[i]);
+        const auto& program = programs[i];
+        if (!program.layout.empty() && selected.at(key.first)->layout == program.layout) {
+            key.second |= program.reduced.empty() ? OptixUtil::ShaderFeatureMaterialChannels
+                                                  : OptixUtil::ShaderFeatureReducedBsdf;
         }
+        required.insert(std::move(key));
     }
     auto queueSurface = [&](ShaderCoreKey key, unsigned index, std::vector<std::string> macros) {
         if (!refresh && (pendingSurfacePrograms.count(key) || findShaderCore(key))) return;
@@ -2188,7 +2186,7 @@ void updateShaders(std::vector<std::shared_ptr<ShaderPrepared>> &shaders,
         auto enqueue = [&](unsigned feature, std::string layout) {
             auto variant = key;
             variant.second |= feature;
-            const bool background = refresh && !required.count(variant);
+            const bool background = !required.count(variant);
             auto shaderMacros = macros;
             if (std::get<2>(variant.first) == MegaGeometryKind::Water && feature == OptixUtil::ShaderFeatureReducedBsdf)
                 shaderMacros.emplace_back("--define-macro=ZENO_WATER_EARLY_BSDF=1");

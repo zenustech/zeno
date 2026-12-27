@@ -89,6 +89,7 @@ enum class MegaGeometryKind { None, Indexed, Water, Surface };
 
 struct ShaderPrepared {
     bool dirty = true;
+    bool fromMaterial = false;
 
     ShaderMark mark;
     MegaGeometryKind megaGeometry = MegaGeometryKind::None;
