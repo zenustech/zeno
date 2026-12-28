@@ -393,11 +393,12 @@ void DlssDenoiser::beginFrame(const CameraInfo &c, bool reset, DlssLaunchParamet
     if (s.hasPrevious)
     {
         const auto &p = s.previous;
-        const float3 delta = {c.eye.x - p.eye.x, c.eye.y - p.eye.y, c.eye.z - p.eye.z};
+        // Translation has no scene-scale-independent cut threshold. In
+        // particular, an inactive DoF focus distance says nothing about camera
+        // motion. Reprojection handles translation; real cuts use reset.
         reset |= c.width != p.width || c.height != p.height || c.focal_length != p.focal_length ||
                  c.horizontal_shift != p.horizontal_shift || c.vertical_shift != p.vertical_shift ||
-                 dot3(c.front, p.front) < .5f || dot3(c.up, p.up) < .5f ||
-                 dot3(delta, delta) > std::pow(std::fmax(1.f, c.focal_distance * .5f), 2.f);
+                 dot3(c.front, p.front) < .5f || dot3(c.up, p.up) < .5f;
     }
     s.reset |= reset;
     previous = s.hasPrevious && !s.reset ? s.previous : c;
