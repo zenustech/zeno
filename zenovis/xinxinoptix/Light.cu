@@ -12,6 +12,7 @@
 #include "Light.h"
 #include "Sampling.h"
 #include "LightTree.h"
+#include "DlssReflection.h"
 
 static __inline__ __device__ bool isPlaneLightGAS(uint instanceId) {
     return ( instanceId == 1 );
@@ -231,7 +232,31 @@ extern "C" __global__ void __closesthit__radiance()
     }
 
     if (visible && 0==prd->depth ) {
-                
+        if (prd->denoise) {
+            float3 normal = lsr.n;
+            const float normalLength2 = dot(normal, normal);
+            if (!(normalLength2 > 0.f) || !isfinite(normalLength2)) normal = light.N;
+            normal = normalize(normal);
+            if (dot(normal, ray_dir) > 0.f) normal = -normal;
+            // A visible emitter has no reflective BRDF, but still has a surface
+            // normal, depth and motion for reconstruction and disocclusion.
+            prd->denoiser_albedo = denoiserPack3(make_float3(0.f));
+            prd->denoiser_normal = denoiserPack3(normal);
+            if (params.dlss.enabled) {
+                const auto pixel = optixGetLaunchIndex();
+                const unsigned image = pixel.y * params.width + pixel.x;
+                const unsigned guide = (params.height - 1 - pixel.y) * params.width + pixel.x;
+                params.normal_buffer[image].w = denoiserHalf(1.f);
+                if (params.dlss.historyValid) {
+                    // Light edits invalidate RR history on the host. Between
+                    // edits, the world-space emitter is static; only the
+                    // camera-relative origin changes. Subtract eyes first.
+                    const float3 previous = P + (params.cam.eye - params.dlss_previous_camera.eye);
+                    params.dlss.motion[guide] = make_float2(previous.x, previous.y);
+                    params.dlss.depth[guide] = previous.z;
+                }
+            }
+        }
         prd->radiance = emission;
         if (lightShape == zeno::LightShape::Sphere)
             prd->radiance *= lsr.NoL > _FLT_EPL_ ? lsr.intensity : 0.0f;
@@ -248,6 +273,16 @@ extern "C" __global__ void __closesthit__radiance()
         prd->_tmin_ = optixGetRayTmax();
         prd->maxDistance = FLT_MAX;
         return;
+    }
+
+    if (params.dlss.enabled && params.dlss.reflectionMotion && prd->denoise &&
+        prd->depth == 1 && lsr.NoL > _FLT_EPL_) {
+        const auto pixel = optixGetLaunchIndex();
+        const unsigned image = pixel.y * params.width + pixel.x;
+        const unsigned guide = (params.height - 1 - pixel.y) * params.width + pixel.x;
+        const float3 previous = P + (params.cam.eye - params.dlss_previous_camera.eye);
+        dlssWriteReflection(params, guide, image, ray_orig, P, previous, true);
+        prd->denoise = false;
     }
 
     if (light.falloffExponent != 2.0f) {
