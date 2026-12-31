@@ -55,6 +55,7 @@
 #include <iostream>
 #include <mutex>
 #include <string>
+#include <tuple>
 #include <vector>
 #include <map>
 #include <unordered_map>
@@ -139,6 +140,112 @@ std::optional<sutil::CUDAOutputBuffer<uchar4>> output_buffer_o;
 std::optional<sutil::CUDAOutputBuffer<uchar4>> dlss_output_buffer_o;
 using Vertex = float3;
 
+using LightEntry = std::map<std::string, LightDat>::value_type;
+
+// ToView appends :frame:session. Keep the node, list path and session so
+// lights can change frame and GPU index without exchanging histories.
+static std::string lightMotionKey(std::string key)
+{
+    constexpr std::string_view marker = ":TOVIEW:";
+    const auto view = key.find(marker);
+    if (view == std::string::npos) return key; // custom name
+    const auto session = key.rfind(':');
+    const auto frame = key.rfind(':', session - 1);
+    if (frame < view + marker.size() - 1) return key;
+    const auto numeric = [](std::string_view s) {
+        return !s.empty() && s.find_first_not_of("0123456789") == std::string_view::npos;
+    };
+    const std::string_view name(key);
+    auto number = name.substr(frame + 1, session - frame - 1);
+    if (!number.empty() && number.front() == '-') number.remove_prefix(1);
+    if (numeric(number) && numeric(name.substr(session + 1)))
+        key.erase(frame, session - frame);
+    return key;
+}
+
+static bool sameEmitter(const LightDat &a, const LightDat &b)
+{
+    const auto properties = [](const LightDat &l) {
+        return std::tie(l.shape, l.type, l.color, l.intensity, l.vIntensity, l.fluxFixed,
+                        l.spreadMajor, l.spreadMinor, l.maxDistance, l.falloffExponent,
+                        l.visible, l.doubleside, l.mask, l.profileKey, l.textureKey, l.textureGamma);
+    };
+    if (properties(a) != properties(b)) return false;
+    // Edge vectors (and thus the normal) come from translated float vertices.
+    // Allow subtraction roundoff at their world coordinates, not a size change.
+    for (int k = 0; k < 3; ++k) {
+        if (!std::isfinite(a.v0[k] - b.v0[k])) return false;
+        const float scale = std::max({std::abs(a.v0[k]), std::abs(b.v0[k]),
+                                     std::abs(a.v1[k]), std::abs(a.v2[k])});
+        const float tolerance = 4.f * FLT_EPSILON * scale;
+        if (!std::isfinite(scale) || !(std::abs(a.v1[k] - b.v1[k]) <= tolerance) ||
+            !(std::abs(a.v2[k] - b.v2[k]) <= tolerance)) return false;
+    }
+    return true;
+}
+
+struct DlssLightMotion {
+    std::map<std::string, LightDat> previous, pending;
+    std::vector<float3> offsets;
+    raii<CUdeviceptr> device;
+    bool changed = false, compatible = false, moved = false;
+    bool previousAmbiguous = false, pendingAmbiguous = false;
+
+    void stage(const std::vector<LightEntry *> &lights)
+    {
+        pending.clear();
+        offsets.clear();
+        changed = true;
+        compatible = !previousAmbiguous;
+        pendingAmbiguous = moved = false;
+        for (const auto *entry : lights) {
+            const auto &[key, light] = *entry;
+            // Analytic shapes form a contiguous prefix in Params::lights.
+            // Mesh emitters retain the full object comparison in RenderEngineOptx.
+            if (light.shape == uint8_t(zeno::LightShape::TriMesh)) break;
+            auto [it, inserted] = pending.emplace(lightMotionKey(key), light);
+            if (!inserted) pendingAmbiguous = true;
+            auto old = previous.find(it->first);
+            if (old == previous.end() || !sameEmitter(old->second, light)) {
+                compatible = false;
+                continue;
+            }
+            const auto &prev = old->second.v0;
+            const auto &cur = light.v0;
+            const float3 delta{prev[0] - cur[0], prev[1] - cur[1], prev[2] - cur[2]};
+            offsets.push_back(delta);
+            moved |= delta.x != 0 || delta.y != 0 || delta.z != 0;
+        }
+        compatible &= !pendingAmbiguous && pending.size() == previous.size();
+    }
+
+    bool prepare(DlssLaunchParameters &launch)
+    {
+        launch.lightPreviousMinusCurrent = nullptr;
+        if (!changed) return true;
+        if (!compatible) {
+            if (const char *d = std::getenv("ZENO_DLSS_DIAGNOSTICS"); d && d[0] == '1')
+                std::clog << "DLSS history: analytic light edit or unmatched identity\n";
+            return false;
+        }
+        if (moved) {
+            device.resize(offsets.size() * sizeof(float3));
+            CUDA_CHECK(cudaMemcpy(reinterpret_cast<void *>(device.handle), offsets.data(),
+                                  offsets.size() * sizeof(float3), cudaMemcpyHostToDevice));
+            launch.lightPreviousMinusCurrent = reinterpret_cast<const float3 *>(device.handle);
+        }
+        return true;
+    }
+
+    void commit()
+    {
+        if (!changed) return;
+        previous.swap(pending);
+        previousAmbiguous = pendingAmbiguous;
+        changed = false;
+    }
+};
+
 struct PathTracerState
 {
     raii<CUdeviceptr>              d_uniforms;
@@ -163,6 +270,7 @@ struct PathTracerState
     unsigned dlssTargetWidth = 0, dlssTargetHeight = 0;
     bool dlssWasRequested = false;
     bool dlssWasActive = false;
+    DlssLightMotion dlssLights;
     int dlssRequestedPreset = 5;
     bool dlssSharcEnabled = false;
     unsigned dlssMaxBounce = 0;
@@ -1320,6 +1428,14 @@ static bool sameLightGeometry(const std::vector<T>& lhs, const std::vector<T>& r
         && (lhs.empty() || std::memcmp(lhs.data(), rhs.data(), lhs.size() * sizeof(T)) == 0);
 }
 
+static bool dlssRequested()
+{
+    const char *backend = std::getenv("ZENO_OPTIX_DENOISER");
+    const auto &ud = zeno::getSession().userData();
+    return !ud.has("optix_image_path") &&
+        (ud.get2<bool>("optix-dlss", false) || (backend && std::string_view(backend) == "dlss"));
+}
+
 void buildLightTree() {
     state.lightSelectionDirty = true;
     camera_changed = true;
@@ -1344,18 +1460,17 @@ void buildLightTree() {
     lightsWrapper.lightIasBuffer = std::move(previousLights.lightIasBuffer);
     lightsWrapper.lightIasHandle = previousLights.lightIasHandle;
 
-    std::vector<LightDat*> sortedLights; 
+    std::vector<LightEntry *> sortedLights;
     sortedLights.reserve(lightdats.size());
 
-    for(const auto& [_, dat] : lightdats) {
-        auto ldp = (LightDat*)&dat;
-        sortedLights.push_back(std::move(ldp));
-    }
+    for (auto &entry : lightdats) sortedLights.push_back(&entry);
 
     std::sort(sortedLights.begin(), sortedLights.end(), 
         [](const auto& a, const auto& b) {
-            return a->shape < b->shape;
+            return a->second.shape < b->second.shape;
         });
+    if (dlssRequested()) state.dlssLights.stage(sortedLights);
+    else state.dlssLights = {};
 
     {
         auto byte_size = triangleLightNormals.size() * sizeof(float3);
@@ -1375,15 +1490,13 @@ void buildLightTree() {
         state.params.triangleLightCoordsBuffer = lightsWrapper.triangleLightCoords.handle;
     }
 
-    uint32_t idx = 0u;
-
     uint32_t firstRectLightIdx = UINT_MAX;
     uint32_t firstSphereLightIdx = UINT_MAX;
     uint32_t firstTriangleLightIdx = UINT_MAX;
 
     for(uint32_t idx=0u; idx<sortedLights.size(); ++idx) {
 
-        auto& dat = *sortedLights.at(idx);
+        auto& dat = sortedLights.at(idx)->second;
         auto& light = lightsWrapper.g_lights.emplace_back();
 
         uint8_t config = zeno::LightConfigNull; 
@@ -2419,9 +2532,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         ud.set2("optix-dlss-reset",false);
     }
     if (samples <= 0 || ud.get2<bool>("viewport-optix-pause", false)) return;
-    const char* backend = std::getenv("ZENO_OPTIX_DENOISER");
-    const bool requested = denoise && !ud.has("optix_image_path") &&
-        (ud.get2<bool>("optix-dlss", false) || (backend && std::string_view(backend)=="dlss"));
+    const bool requested = denoise && dlssRequested();
     const int requestedPreset = ud.get2<int>("optix-dlss-preset", 5);
     if (requested != state.dlssWasRequested || requestedPreset != state.dlssRequestedPreset) {
         state.dlssFailed = false;
@@ -2498,6 +2609,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         ud.get2<int>("optix-max-bounce", 4), 1, 255));
     if (useDlss) {
         state.dlssReset |= !defaultScene.prepareDlssMotion(state.params.cam,state.params.dlss);
+        state.dlssReset |= !state.dlssLights.prepare(state.params.dlss);
         state.dlss->beginFrame(state.params.cam,
             state.dlssReset || state.dlssMaxBounce!=state.params.max_bounce,
             state.params.dlss,state.params.dlss_previous_camera);
@@ -2583,6 +2695,7 @@ void optixrender(int fbo, int samples, bool denoise, bool simpleRender) {
         }
         if (useDlss) {
             defaultScene.dlssMotion.commit();
+            state.dlssLights.commit();
             defaultScene.dlssSceneChanged = false;
         } else state.denoiser.exec();
         if (!state.denoiserDisplay) state.denoiserDisplay=std::make_unique<DenoiserDisplay>();
@@ -2756,6 +2869,7 @@ void optixCleanup() {
     state.params.plights_ptr = 0u;
 
     defaultScene.lightsWrapper.reset();
+    state.dlssLights = {};
     state.finite_lights_ptr.reset();
     
     state.params.sky_strength = 1.0f;

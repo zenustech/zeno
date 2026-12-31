@@ -231,6 +231,14 @@ extern "C" __global__ void __closesthit__radiance()
         lsr.NoL = abs(lsr.NoL);
     }
 
+    const auto previousLightPoint = [&]() {
+        // P and the previous hit are relative to their respective cameras.
+        float3 previous = P + (params.cam.eye - params.dlss_previous_camera.eye);
+        if (params.dlss.lightPreviousMinusCurrent && lightShape != zeno::LightShape::TriMesh)
+            previous += params.dlss.lightPreviousMinusCurrent[light_index];
+        return previous;
+    };
+
     if (visible && 0==prd->depth ) {
         if (prd->denoise) {
             float3 normal = lsr.n;
@@ -248,10 +256,7 @@ extern "C" __global__ void __closesthit__radiance()
                 const unsigned guide = (params.height - 1 - pixel.y) * params.width + pixel.x;
                 params.normal_buffer[image].w = denoiserHalf(1.f);
                 if (params.dlss.historyValid) {
-                    // Light edits invalidate RR history on the host. Between
-                    // edits, the world-space emitter is static; only the
-                    // camera-relative origin changes. Subtract eyes first.
-                    const float3 previous = P + (params.cam.eye - params.dlss_previous_camera.eye);
+                    const float3 previous = previousLightPoint();
                     params.dlss.motion[guide] = make_float2(previous.x, previous.y);
                     params.dlss.depth[guide] = previous.z;
                 }
@@ -280,7 +285,7 @@ extern "C" __global__ void __closesthit__radiance()
         const auto pixel = optixGetLaunchIndex();
         const unsigned image = pixel.y * params.width + pixel.x;
         const unsigned guide = (params.height - 1 - pixel.y) * params.width + pixel.x;
-        const float3 previous = P + (params.cam.eye - params.dlss_previous_camera.eye);
+        const float3 previous = previousLightPoint();
         dlssWriteReflection(params, guide, image, ray_orig, P, previous, true);
         prd->denoise = false;
     }

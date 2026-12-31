@@ -22,4 +22,5 @@ struct DlssLaunchParameters
     uint32_t enabled;
     uint32_t materialGuides;
     uint32_t reflectionMotion; // specularHitDistance storage becomes RG16F flow
+    const float3 *lightPreviousMinusCurrent; // world displacement by analytic light index, null on holds
 };

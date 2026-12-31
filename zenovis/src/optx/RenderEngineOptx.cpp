@@ -2222,6 +2222,14 @@ struct RenderEngineOptx : RenderEngine, zeno::disable_copy {
             std::vector<std::vector<char>> lights;
             bool encoded = true;
             for (const auto &[key, object] : scene->objectsMan->lightObjects) {
+                // Analytic lights are compared in renderer space when the tree
+                // is built. Their preview meshes include the animated position.
+                if (auto *prim = dynamic_cast<zeno::PrimitiveObject *>(object.get())) {
+                    const auto &data = prim->userData();
+                    const int shape = data.get2<int>("shape", 0);
+                    if (data.get2<int>("isRealTimeObject", 0) && data.get2<int>("isL", 0) == 1 &&
+                        shape >= 0 && shape <= int(zeno::LightShape::Point)) continue;
+                }
                 // Cache stamps describe how an object was loaded, not its
                 // radiance. TotalChange advances stamp-base on every frame,
                 // even when an HDRSky (or finite light) is unchanged.
