@@ -3,6 +3,7 @@
 #include "DlssReflectance.h"
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -55,6 +56,40 @@ int main()
         constexpr unsigned w = 640, h = 360;
         const float3 point = {0,0,-5};
         expect(dlssReproject(camera,camera,point,point,w,h),0,0);
+        {
+            auto checkCut = [&](CameraInfo changed, bool cut) {
+                if (xinxinoptix::dlssProjectionCut(changed, camera) != cut ||
+                    xinxinoptix::dlssProjectionCut(camera, changed) != cut)
+                    throw std::runtime_error("DLSS projection history mismatch");
+                ++checks;
+            };
+            checkCut(camera, false);
+            auto zoom = camera;
+            zoom.focal_length *= 1.01f;
+            checkCut(zoom, false);
+            const float3 offAxis{1.f, .5f, -5.f};
+            expect(dlssReproject(zoom,camera,offAxis,offAxis,w,h),-.8f,.4f);
+            expect(dlssReproject(camera,zoom,offAxis,offAxis,w,h),.8f,-.4f);
+            zoom.focal_length = camera.focal_length * 1.019f;
+            checkCut(zoom, false);
+            zoom.focal_length = camera.focal_length * 1.021f;
+            checkCut(zoom, true);
+            zoom.focal_length = 0.f;
+            checkCut(zoom, true);
+            zoom.focal_length = std::numeric_limits<float>::quiet_NaN();
+            checkCut(zoom, true);
+            auto shifted = camera;
+            shifted.horizontal_shift = .1f;
+            checkCut(shifted, true);
+            auto shiftedZoom = shifted;
+            shiftedZoom.focal_length *= 1.019f;
+            if (!xinxinoptix::dlssProjectionCut(shiftedZoom, shifted))
+                throw std::runtime_error("DLSS off-center zoom exceeds edge budget");
+            ++checks;
+            auto resized = camera;
+            resized.height *= 2.f;
+            checkCut(resized, true);
+        }
         // A surface moving right/up maps back left/down in top-left pixels.
         expect(dlssReproject(camera,camera,{.1f,0,-5},point,w,h),-8,0);
         expect(dlssReproject(camera,camera,{0,.1f,-5},point,w,h),0,8);

@@ -416,8 +416,7 @@ void DlssDenoiser::beginFrame(const CameraInfo &c, bool reset, DlssLaunchParamet
         const auto &p = s.previous;
         // Translation is covered by reprojection. Lens focus distance does
         // not measure scene scale and cannot distinguish travel from a cut.
-        reset |= c.width != p.width || c.height != p.height || c.focal_length != p.focal_length ||
-                 c.horizontal_shift != p.horizontal_shift || c.vertical_shift != p.vertical_shift ||
+        reset |= dlssProjectionCut(c, p) ||
                  dot3(c.front, p.front) < .5f || dot3(c.up, p.up) < .5f;
     }
     s.reset |= reset;

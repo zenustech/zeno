@@ -1,8 +1,24 @@
 #pragma once
 #include "RenderCamera.h"
+#include <cmath>
 
 namespace xinxinoptix
 {
+// dlssReproject uses both focal lengths. Keep history for a smooth zoom,
+// but treat a jump of more than 1% of the frame at a sensor edge as a cut.
+// Check both directions so reversing playback gives the same decision.
+inline bool dlssProjectionCut(const CameraInfo &c, const CameraInfo &p)
+{
+    if (c.width != p.width || c.height != p.height ||
+        c.horizontal_shift != p.horizontal_shift || c.vertical_shift != p.vertical_shift)
+        return true;
+    const float f = c.focal_length, prev = p.focal_length;
+    if (!(f > 0.f && prev > 0.f) || !std::isfinite(f) || !std::isfinite(prev))
+        return true;
+    const float extent = .5f + std::fmax(std::abs(c.horizontal_shift), std::abs(c.vertical_shift));
+    return std::abs(f - prev) * extent > .01f * std::fmin(f, prev);
+}
+
 struct DlssCameraMatrices
 {
     float worldToView[16];
